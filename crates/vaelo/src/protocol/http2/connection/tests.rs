@@ -518,6 +518,59 @@ async fn dropping_both_stream_halves_sends_cancel_after_headers_reach_wire() {
 }
 
 #[tokio::test]
+async fn endpoint_drop_keeps_queued_end_stream_when_peer_finishes_during_the_same_turn() {
+    for explicit_cancel in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let socket = TcpSocket::resource_pool()
+            .acquire_with_init(|| TcpSocket::new(TcpTransport::new(client)))
+            .unwrap();
+        let connection = H2Connection::new(ConnectionRole::Client, socket);
+        let stream = connection.open_stream().await.unwrap();
+        let shared = stream.shared.clone();
+        let (mut send, recv) = stream.split();
+        send.send_headers(request_headers(), false).ok().unwrap();
+        let mut handshake = vec![0; CLIENT_HANDSHAKE_SIZE];
+        peer.read_exact(&mut handshake).await.unwrap();
+        assert_eq!(read_wire_frame(&mut peer).await.header.kind, FrameKind::Headers);
+
+        while connection
+            .owner
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            tokio::task::yield_now().await;
+        }
+        let cancel = send.cancel_handle();
+        send.send_data(payload(b"final data"), true).ok().unwrap();
+        drop(send);
+        drop(recv);
+        // The connection owner finishes handling the peer's terminal frame
+        // after the application has already released both of its endpoints.
+        shared.state.fetch_or(STREAM_REMOTE_CLOSED, Ordering::AcqRel);
+        if explicit_cancel {
+            cancel.cancel();
+        }
+        connection.owner.store(false, Ordering::Release);
+        H2Connection::try_drive(connection.clone(), DriveQuota::INLINE);
+
+        let frame =
+            tokio::time::timeout(Duration::from_secs(2), read_wire_frame(&mut peer)).await.unwrap();
+        assert_eq!(frame.header.stream_id, shared.id);
+        if explicit_cancel {
+            assert_eq!(frame.header.kind, FrameKind::RstStream);
+            assert_eq!(flatten(&frame.payload), (ErrorCode::Cancel as u32).to_be_bytes());
+        } else {
+            assert_eq!(frame.header.kind, FrameKind::Data);
+            assert!(frame.header.flags.contains(FrameFlags::END_STREAM));
+            assert_eq!(flatten(&frame.payload), b"final data");
+        }
+        connection.close();
+    }
+}
+
+#[tokio::test]
 async fn abandoning_before_headers_reach_the_batch_emits_nothing() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

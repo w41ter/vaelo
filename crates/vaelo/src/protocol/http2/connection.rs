@@ -8,6 +8,7 @@
 //! the current owner combine it into the same write batch.
 
 use std::cell::UnsafeCell;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::{self, IoSlice, IoSliceMut};
@@ -112,7 +113,7 @@ pub(crate) struct H2Connection {
     commands: ArrayQueue<ConnectionCommand>,
     accepted_streams: ArrayQueue<AcceptedStream>,
     accept_waker: Mutex<Option<Waker>>,
-    abandoned_streams: SegQueue<StreamId>,
+    stream_closes: SegQueue<StreamClose>,
     ready_streams: SegQueue<Resource<H2StreamShared>>,
     ready_credits: SegQueue<Resource<H2StreamShared>>,
     recv_consumed: AtomicUsize,
@@ -150,6 +151,11 @@ struct H2Core {
     connection_recv_window: i64,
     max_body_size: Option<usize>,
     max_peer_streams: usize,
+}
+
+enum StreamClose {
+    EndpointsDropped(StreamId),
+    Cancel(StreamId),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -639,7 +645,7 @@ impl H2Connection {
                 commands: ArrayQueue::new(PENDING_COMMANDS),
                 accepted_streams: ArrayQueue::new(PENDING_COMMANDS),
                 accept_waker: Mutex::new(None),
-                abandoned_streams: SegQueue::new(),
+                stream_closes: SegQueue::new(),
                 ready_streams: SegQueue::new(),
                 ready_credits: SegQueue::new(),
                 recv_consumed: AtomicUsize::new(0),
@@ -786,6 +792,19 @@ impl H2Connection {
         }
     }
 
+    fn request_stream_close(connection: Resource<Self>, close: StreamClose) {
+        if connection.state.load(Ordering::Acquire) == CONNECTION_CLOSED {
+            return;
+        }
+        connection.stream_closes.push(close);
+        connection.mark_work();
+        if !connection.write_waiting.load(Ordering::Acquire) {
+            Self::try_drive(connection, DriveQuota::INLINE);
+        } else {
+            connection.wake_driver();
+        }
+    }
+
     fn publish_ready(&self, stream: Resource<H2StreamShared>) {
         if !self.enqueue_ready(stream) {
             return;
@@ -895,7 +914,7 @@ impl H2Connection {
             return DriveOutcome::Closed;
         }
         Self::drain_receive_credits(core, self);
-        Self::drain_abandoned_streams(core, self);
+        self.drain_stream_closes(core);
         self.reap_terminal_streams(core);
         core.pending_opens.retain(PendingOpen::is_active);
 
@@ -1825,10 +1844,20 @@ impl H2Connection {
         }
     }
 
-    fn drain_abandoned_streams(core: &mut H2Core, connection: &Self) {
-        while let Some(stream_id) = connection.abandoned_streams.pop() {
-            let Some(stream) = core.streams.remove(&stream_id) else { continue };
-            let state = stream.state.load(Ordering::Acquire);
+    fn drain_stream_closes(&self, core: &mut H2Core) {
+        while let Some(close) = self.stream_closes.pop() {
+            let (stream_id, endpoints_dropped) = match close {
+                StreamClose::EndpointsDropped(id) => (id, true),
+                StreamClose::Cancel(id) => (id, false),
+            };
+            let Entry::Occupied(entry) = core.streams.entry(stream_id) else { continue };
+            let state = entry.get().state.load(Ordering::Acquire);
+            // A peer END_STREAM can become visible after the endpoint drop,
+            // while the owner is still processing inbound frames.
+            if endpoints_dropped && !should_abandon_stream(state) {
+                continue;
+            }
+            let stream = entry.remove();
             if state & (STREAM_FAILED | STREAM_WIRE_OPEN) == STREAM_WIRE_OPEN
                 && state & (STREAM_LOCAL_CLOSED | STREAM_REMOTE_CLOSED)
                     != STREAM_LOCAL_CLOSED | STREAM_REMOTE_CLOSED
@@ -1837,7 +1866,7 @@ impl H2Connection {
             }
             stream.fail_receiver(RecvStreamError::Reset(ErrorCode::Cancel as u32));
         }
-        connection.release_next_wire_stream(core);
+        self.release_next_wire_stream(core);
     }
 
     fn reap_terminal_streams(&self, core: &mut H2Core) {
@@ -2288,7 +2317,7 @@ impl H2Connection {
         self.notified.load(Ordering::Acquire)
             || self.read_ready.load(Ordering::Acquire)
             || !self.commands.is_empty()
-            || !self.abandoned_streams.is_empty()
+            || !self.stream_closes.is_empty()
             || !self.ready_streams.is_empty()
             || !self.ready_credits.is_empty()
     }
@@ -2622,26 +2651,11 @@ impl H2StreamShared {
         if dropped != SEND_ENDPOINT_DROPPED | RECV_ENDPOINT_DROPPED {
             return;
         }
-        let state = self.state.load(Ordering::Acquire);
-        if state & STREAM_FAILED != 0
-            || state & (STREAM_LOCAL_CLOSED | STREAM_REMOTE_CLOSED)
-                == STREAM_LOCAL_CLOSED | STREAM_REMOTE_CLOSED
-            || state & (STREAM_SEND_CLOSED | STREAM_REMOTE_CLOSED)
-                == STREAM_SEND_CLOSED | STREAM_REMOTE_CLOSED
-        {
+        if !should_abandon_stream(self.state.load(Ordering::Acquire)) {
             return;
         }
         let Some(connection) = H2Connection::resource_pool().get(self.connection) else { return };
-        if connection.state.load(Ordering::Acquire) == CONNECTION_CLOSED {
-            return;
-        }
-        connection.abandoned_streams.push(self.id);
-        connection.mark_work();
-        if !connection.write_waiting.load(Ordering::Acquire) {
-            H2Connection::try_drive(connection, DriveQuota::INLINE);
-        } else {
-            connection.wake_driver();
-        }
+        H2Connection::request_stream_close(connection, StreamClose::EndpointsDropped(self.id));
     }
 }
 
@@ -2945,17 +2959,14 @@ impl H2StreamCancel {
         let Some(connection) = H2Connection::resource_pool().get(self.connection) else {
             return;
         };
-        if connection.state.load(Ordering::Acquire) == CONNECTION_CLOSED {
-            return;
-        }
-        connection.abandoned_streams.push(self.stream_id);
-        connection.mark_work();
-        if !connection.write_waiting.load(Ordering::Acquire) {
-            H2Connection::try_drive(connection, DriveQuota::INLINE);
-        } else {
-            connection.wake_driver();
-        }
+        H2Connection::request_stream_close(connection, StreamClose::Cancel(self.stream_id));
     }
+}
+
+fn should_abandon_stream(state: u8) -> bool {
+    state & STREAM_FAILED == 0
+        && (state & STREAM_REMOTE_CLOSED == 0
+            || state & (STREAM_SEND_CLOSED | STREAM_LOCAL_CLOSED) == 0)
 }
 
 impl H2RecvStream {
