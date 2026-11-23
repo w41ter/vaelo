@@ -6,11 +6,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use tokio::sync::Notify;
+
 use crate::foundation::intrusive_forward_list::{
     IntrusiveForwardList, IntrusiveForwardListAdapter, IntrusiveForwardListLink,
 };
 use crate::transport::inflight::CallContext;
-use crate::{Resource, ResourceId, StaticResource};
+use crate::{Resource, ResourceId, ResourcePoolError, StaticResource};
 
 const TIMER_BUCKETS: usize = 64;
 const NEAR_WINDOW: Duration = Duration::from_secs(1);
@@ -30,12 +32,31 @@ pub(crate) struct TimeScheduler {
 }
 
 struct TimerBucket {
-    list: IntrusiveForwardList<TimerBucketAdapter>,
+    calls: IntrusiveForwardList<CallBucketAdapter>,
+    deadlines: IntrusiveForwardList<DeadlineBucketAdapter>,
     wakeup_tick: AtomicU64,
 }
 
-#[derive(Clone, Copy, Default)]
-struct TimerBucketAdapter;
+struct CallBucketAdapter;
+struct DeadlineBucketAdapter;
+
+#[derive(StaticResource)]
+struct DeadlineState {
+    deadline: Instant,
+    active: AtomicBool,
+    elapsed: Notify,
+    timer_link: IntrusiveForwardListLink<Self>,
+}
+
+struct DeadlineRegistration {
+    state: Resource<DeadlineState>,
+}
+
+impl Drop for DeadlineRegistration {
+    fn drop(&mut self) {
+        self.state.active.store(false, Ordering::Release);
+    }
+}
 
 struct TimerThread {
     near_heap: BinaryHeap<Reverse<TimerEntry>>,
@@ -45,12 +66,18 @@ struct TimerThread {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct TimerEntry {
     deadline: Instant,
-    context_id: ResourceId<CallContext>,
+    target: TimerTarget,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TimerTarget {
+    Call(ResourceId<CallContext>),
+    Deadline(ResourceId<DeadlineState>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct WheelEntry {
-    context_id: ResourceId<CallContext>,
+    target: TimerTarget,
     remaining_rounds: u64,
 }
 
@@ -76,12 +103,37 @@ impl TimeScheduler {
 
         let scheduler = Self::global();
         scheduler.ensure_thread();
-        let wakeup_tick = scheduler.encode_instant(deadline);
         let bucket = &scheduler.buckets[bucket_index(context.id())];
-        bucket.push(context);
+        bucket.calls.push(context);
+        scheduler.wake_for_registration(bucket, deadline);
+    }
 
-        if bucket.relax_wakeup(wakeup_tick) {
-            scheduler.notify_thread();
+    /// Waits for a deadline without tying expiry to client call completion.
+    /// Dropping the wait invalidates the registration.
+    pub(crate) async fn wait_until(deadline: Instant) -> Result<(), ResourcePoolError> {
+        if deadline <= Instant::now() {
+            return Ok(());
+        }
+
+        let state = DeadlineState::resource_pool().acquire_with_init(|| DeadlineState {
+            deadline,
+            active: AtomicBool::new(true),
+            elapsed: Notify::new(),
+            timer_link: IntrusiveForwardListLink::new(),
+        })?;
+        let registration = DeadlineRegistration { state };
+        let scheduler = Self::global();
+        scheduler.ensure_thread();
+        let bucket = &scheduler.buckets[bucket_index(registration.state.id())];
+        bucket.deadlines.push(registration.state.clone());
+        scheduler.wake_for_registration(bucket, deadline);
+        registration.state.elapsed.notified().await;
+        Ok(())
+    }
+
+    fn wake_for_registration(&self, bucket: &TimerBucket, deadline: Instant) {
+        if bucket.relax_wakeup(self.encode_instant(deadline)) {
+            self.notify_thread();
         }
     }
 
@@ -153,15 +205,11 @@ impl TimeScheduler {
 
 impl TimerBucket {
     fn new() -> Self {
-        Self { list: IntrusiveForwardList::new(), wakeup_tick: AtomicU64::new(NO_WAKEUP) }
-    }
-
-    fn push(&self, context: Resource<CallContext>) {
-        self.list.push(context);
-    }
-
-    fn take(&self) -> impl Iterator<Item = Resource<CallContext>> + '_ {
-        self.list.take()
+        Self {
+            calls: IntrusiveForwardList::new(),
+            deadlines: IntrusiveForwardList::new(),
+            wakeup_tick: AtomicU64::new(NO_WAKEUP),
+        }
     }
 
     fn prepare_drain(&self) {
@@ -208,11 +256,19 @@ impl TimerBucket {
     }
 }
 
-impl IntrusiveForwardListAdapter for TimerBucketAdapter {
+impl IntrusiveForwardListAdapter for CallBucketAdapter {
     type Value = CallContext;
 
     fn link(value: &Self::Value) -> &IntrusiveForwardListLink<Self::Value> {
         value.timer_link()
+    }
+}
+
+impl IntrusiveForwardListAdapter for DeadlineBucketAdapter {
+    type Value = DeadlineState;
+
+    fn link(value: &Self::Value) -> &IntrusiveForwardListLink<Self::Value> {
+        &value.timer_link
     }
 }
 
@@ -235,21 +291,35 @@ impl TimerThread {
     fn drain_buckets(&mut self, scheduler: &TimeScheduler, now: Instant) {
         for bucket in &scheduler.buckets {
             bucket.prepare_drain();
-            for context in bucket.take() {
+            for context in bucket.calls.take() {
                 let Some(deadline) = context.deadline() else {
                     continue;
                 };
                 if !context.is_active() {
                     continue;
                 }
-                self.insert_entry(TimerEntry { deadline, context_id: context.id() }, now);
+                self.insert_entry(
+                    TimerEntry { deadline, target: TimerTarget::Call(context.id()) },
+                    now,
+                );
+            }
+            for state in bucket.deadlines.take() {
+                if state.active.load(Ordering::Acquire) {
+                    self.insert_entry(
+                        TimerEntry {
+                            deadline: state.deadline,
+                            target: TimerTarget::Deadline(state.id()),
+                        },
+                        now,
+                    );
+                }
             }
         }
     }
 
     fn insert_entry(&mut self, entry: TimerEntry, now: Instant) {
         if entry.deadline <= now {
-            complete_timeout(entry.context_id);
+            entry.target.expire();
             return;
         }
 
@@ -267,7 +337,7 @@ impl TimerThread {
                 .pop()
                 .expect("near timer heap must contain entry after successful peek")
                 .0;
-            complete_timeout(entry.context_id);
+            entry.target.expire();
         }
 
         while self.wheel.should_advance(now) {
@@ -315,7 +385,7 @@ impl TimerWheel {
         let offset = (ticks_after_next % WHEEL_SLOTS as u128) as usize + 1;
         let remaining_rounds = (ticks_after_next / WHEEL_SLOTS as u128) as u64;
         let slot = (self.cursor + offset) % WHEEL_SLOTS;
-        self.slots[slot].push(WheelEntry { context_id: timer.context_id, remaining_rounds });
+        self.slots[slot].push(WheelEntry { target: timer.target, remaining_rounds });
         self.entries += 1;
     }
 
@@ -327,9 +397,9 @@ impl TimerWheel {
         self.entries -= slot.len();
         slot.retain_mut(|entry| {
             if entry.remaining_rounds == 0 {
-                complete_timeout(entry.context_id);
+                entry.target.expire();
                 false
-            } else if is_timer_live(entry.context_id) {
+            } else if entry.target.is_live() {
                 entry.remaining_rounds -= 1;
                 true
             } else {
@@ -347,7 +417,7 @@ impl Ord for TimerEntry {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.deadline
             .cmp(&other.deadline)
-            .then_with(|| self.context_id.as_u64().cmp(&other.context_id.as_u64()))
+            .then_with(|| self.target.order_key().cmp(&other.target.order_key()))
     }
 }
 
@@ -357,19 +427,45 @@ impl PartialOrd for TimerEntry {
     }
 }
 
-fn bucket_index(id: ResourceId<CallContext>) -> usize {
+fn bucket_index<T>(id: ResourceId<T>) -> usize {
     id.as_u64() as usize & (TIMER_BUCKETS - 1)
 }
 
-fn is_timer_live(id: ResourceId<CallContext>) -> bool {
-    CallContext::resource_pool().get(id).is_some_and(|context| context.is_active())
-}
+impl TimerTarget {
+    fn order_key(self) -> (u64, bool) {
+        match self {
+            Self::Call(id) => (id.as_u64(), false),
+            Self::Deadline(id) => (id.as_u64(), true),
+        }
+    }
 
-fn complete_timeout(context_id: ResourceId<CallContext>) {
-    let Some(context) = CallContext::resource_pool().get(context_id) else {
-        return;
-    };
-    let _ = context.complete_deadline_exceeded();
+    fn is_live(self) -> bool {
+        match self {
+            Self::Call(id) => {
+                CallContext::resource_pool().get(id).is_some_and(|call| call.is_active())
+            }
+            Self::Deadline(id) => DeadlineState::resource_pool()
+                .get(id)
+                .is_some_and(|state| state.active.load(Ordering::Acquire)),
+        }
+    }
+
+    fn expire(self) {
+        match self {
+            Self::Call(id) => {
+                if let Some(call) = CallContext::resource_pool().get(id) {
+                    call.complete_deadline_exceeded();
+                }
+            }
+            Self::Deadline(id) => {
+                if let Some(state) = DeadlineState::resource_pool().get(id)
+                    && state.active.swap(false, Ordering::AcqRel)
+                {
+                    state.elapsed.notify_one();
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -410,7 +506,7 @@ mod tests {
         let call = CallContext::resource_pool()
             .acquire_with_init(|| CallContext::new(Some(deadline), false))
             .unwrap();
-        let entry = TimerEntry { deadline, context_id: call.id() };
+        let entry = TimerEntry { deadline, target: TimerTarget::Call(call.id()) };
         let mut timer = TimerThread::new(start);
         timer.insert_entry(entry, now);
         let rounded = start + NEAR_WINDOW + WHEEL_TICK * 2;
@@ -435,7 +531,7 @@ mod tests {
             .unwrap();
         let mut timer = TimerThread::new(now);
         for call in [&active, &inactive] {
-            timer.insert_entry(TimerEntry { deadline, context_id: call.id() }, now);
+            timer.insert_entry(TimerEntry { deadline, target: TimerTarget::Call(call.id()) }, now);
         }
         inactive.complete_deadline_exceeded();
 

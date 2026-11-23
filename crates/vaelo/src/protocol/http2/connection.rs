@@ -2672,6 +2672,10 @@ impl Drop for H2RecvStream {
 }
 
 impl H2SendStream {
+    pub(crate) fn has_sent_headers(&self) -> bool {
+        self.shared.headers_sent.load(Ordering::Acquire)
+    }
+
     pub(crate) fn cancel_handle(&self) -> H2StreamCancel {
         H2StreamCancel { connection: self.shared.connection, stream_id: self.shared.id }
     }
