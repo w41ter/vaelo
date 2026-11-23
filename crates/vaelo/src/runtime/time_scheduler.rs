@@ -13,8 +13,8 @@ use crate::transport::inflight::CallContext;
 use crate::{Resource, ResourceId, StaticResource};
 
 const TIMER_BUCKETS: usize = 64;
-const NEAR_WINDOW: Duration = Duration::from_secs(60);
-const WHEEL_TICK: Duration = Duration::from_secs(1);
+const NEAR_WINDOW: Duration = Duration::from_secs(1);
+const WHEEL_TICK: Duration = Duration::from_millis(100);
 const WHEEL_SLOTS: usize = 256;
 const WAKEUP_SENT: u64 = 0;
 const NO_WAKEUP: u64 = u64::MAX;
@@ -50,8 +50,8 @@ struct TimerEntry {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct WheelEntry {
-    timer: TimerEntry,
-    remaining_rounds: usize,
+    context_id: ResourceId<CallContext>,
+    remaining_rounds: u64,
 }
 
 struct TimerWheel {
@@ -249,7 +249,7 @@ impl TimerThread {
 
     fn insert_entry(&mut self, entry: TimerEntry, now: Instant) {
         if entry.deadline <= now {
-            complete_timeout(entry);
+            complete_timeout(entry.context_id);
             return;
         }
 
@@ -261,26 +261,17 @@ impl TimerThread {
     }
 
     fn fire_expired(&mut self, now: Instant) {
-        let mut expired = Vec::new();
-        let mut near = Vec::new();
         while matches!(self.near_heap.peek(), Some(Reverse(entry)) if entry.deadline <= now) {
             let entry = self
                 .near_heap
                 .pop()
                 .expect("near timer heap must contain entry after successful peek")
                 .0;
-            expired.push(entry);
+            complete_timeout(entry.context_id);
         }
 
         while self.wheel.should_advance(now) {
-            self.wheel.advance(now, &mut expired, &mut near);
-        }
-        for entry in near.drain(..) {
-            self.near_heap.push(Reverse(entry));
-        }
-
-        for entry in expired {
-            complete_timeout(entry);
+            self.wheel.advance();
         }
     }
 
@@ -314,42 +305,40 @@ impl TimerWheel {
         if self.entries == 0 && self.next_tick <= now {
             self.next_tick = now + WHEEL_TICK;
         }
-        let ticks = timer
+        // Anchor to the wheel's next tick so a deadline rounds only upward,
+        // including when registration happens between ticks.
+        let ticks_after_next = timer
             .deadline
-            .saturating_duration_since(now)
+            .saturating_duration_since(self.next_tick)
             .as_nanos()
-            .div_ceil(WHEEL_TICK.as_nanos())
-            .max(1) as usize;
-        let offset = ((ticks - 1) % WHEEL_SLOTS) + 1;
-        let remaining_rounds = (ticks - 1) / WHEEL_SLOTS;
+            .div_ceil(WHEEL_TICK.as_nanos());
+        let offset = (ticks_after_next % WHEEL_SLOTS as u128) as usize + 1;
+        let remaining_rounds = (ticks_after_next / WHEEL_SLOTS as u128) as u64;
         let slot = (self.cursor + offset) % WHEEL_SLOTS;
-        self.slots[slot].push(WheelEntry { timer, remaining_rounds });
+        self.slots[slot].push(WheelEntry { context_id: timer.context_id, remaining_rounds });
         self.entries += 1;
     }
 
-    fn advance(&mut self, now: Instant, expired: &mut Vec<TimerEntry>, near: &mut Vec<TimerEntry>) {
+    fn advance(&mut self) {
         self.cursor = (self.cursor + 1) % WHEEL_SLOTS;
         self.next_tick += WHEEL_TICK;
 
-        let mut slot = std::mem::take(&mut self.slots[self.cursor]);
+        let slot = &mut self.slots[self.cursor];
         self.entries -= slot.len();
-        for mut entry in slot.drain(..) {
-            if !is_timer_live(entry.timer.context_id) {
-                continue;
-            }
-            if entry.remaining_rounds > 0 {
+        slot.retain_mut(|entry| {
+            if entry.remaining_rounds == 0 {
+                complete_timeout(entry.context_id);
+                false
+            } else if is_timer_live(entry.context_id) {
                 entry.remaining_rounds -= 1;
-                self.slots[self.cursor].push(entry);
-                self.entries += 1;
-                continue;
-            }
-            if entry.timer.deadline <= now {
-                expired.push(entry.timer);
-            } else if entry.timer.deadline.saturating_duration_since(now) <= NEAR_WINDOW {
-                near.push(entry.timer);
+                true
             } else {
-                self.insert(entry.timer, now);
+                false
             }
+        });
+        self.entries += slot.len();
+        if slot.len() <= slot.capacity() / 4 {
+            slot.shrink_to(slot.len().saturating_mul(2));
         }
     }
 }
@@ -376,8 +365,8 @@ fn is_timer_live(id: ResourceId<CallContext>) -> bool {
     CallContext::resource_pool().get(id).is_some_and(|context| context.is_active())
 }
 
-fn complete_timeout(entry: TimerEntry) {
-    let Some(context) = CallContext::resource_pool().get(entry.context_id) else {
+fn complete_timeout(context_id: ResourceId<CallContext>) {
+    let Some(context) = CallContext::resource_pool().get(context_id) else {
         return;
     };
     let _ = context.complete_deadline_exceeded();
@@ -411,5 +400,50 @@ mod tests {
         assert!(bucket.publish_wakeup(NO_WAKEUP));
         bucket.prepare_drain();
         assert!(!bucket.publish_wakeup(NO_WAKEUP));
+    }
+
+    #[test]
+    fn wheel_deadline_rounds_up_without_entering_the_near_heap() {
+        let start = Instant::now();
+        let now = start + WHEEL_TICK / 2;
+        let deadline = now + NEAR_WINDOW + WHEEL_TICK * 3 / 4;
+        let call = CallContext::resource_pool()
+            .acquire_with_init(|| CallContext::new(Some(deadline), false))
+            .unwrap();
+        let entry = TimerEntry { deadline, context_id: call.id() };
+        let mut timer = TimerThread::new(start);
+        timer.insert_entry(entry, now);
+        let rounded = start + NEAR_WINDOW + WHEEL_TICK * 2;
+        timer.fire_expired(rounded - Duration::from_millis(1));
+        assert!(timer.near_heap.is_empty());
+        assert!(call.is_active());
+        timer.fire_expired(rounded);
+        assert!(!call.is_active());
+        assert!(timer.next_wait_until().is_none());
+    }
+
+    #[test]
+    fn wheel_reclaims_inactive_timers_when_revisiting_a_slot() {
+        let now = Instant::now();
+        let first_visit = now + WHEEL_TICK * 2;
+        let deadline = first_visit + WHEEL_TICK * WHEEL_SLOTS as u32;
+        let active = CallContext::resource_pool()
+            .acquire_with_init(|| CallContext::new(Some(deadline), false))
+            .unwrap();
+        let inactive = CallContext::resource_pool()
+            .acquire_with_init(|| CallContext::new(Some(deadline), false))
+            .unwrap();
+        let mut timer = TimerThread::new(now);
+        for call in [&active, &inactive] {
+            timer.insert_entry(TimerEntry { deadline, context_id: call.id() }, now);
+        }
+        inactive.complete_deadline_exceeded();
+
+        timer.fire_expired(first_visit);
+        assert_eq!(timer.wheel.entries, 1);
+        assert!(active.is_active());
+        timer.fire_expired(deadline);
+        assert!(!active.is_active());
+        assert!(timer.next_wait_until().is_none());
     }
 }
