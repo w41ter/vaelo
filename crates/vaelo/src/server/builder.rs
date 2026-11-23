@@ -14,6 +14,7 @@ use super::{
     HttpServerOptions, RegisterService, RpcAcceptor, RpcAcceptorOptions, ServiceRegistryBuilder,
 };
 use crate::protocol::ProtocolSet;
+use crate::protocol::grpc::GrpcServerOptions;
 use crate::{ObservationPolicy, Protocol, RpcProtocol, http};
 
 /// TCP listener configuration applied while binding.
@@ -61,7 +62,7 @@ pub struct ServerBuilder {
     services: ServiceRegistryBuilder,
     http_routes: HttpRegistryBuilder,
     http_options: HttpServerOptions,
-    grpc_options: crate::GrpcOptions,
+    grpc_options: GrpcServerOptions,
     tcp_options: TcpOptions,
     builtins: Option<BuiltinServices>,
     observation: ObservationPolicy,
@@ -75,7 +76,7 @@ impl Default for ServerBuilder {
             services: ServiceRegistryBuilder::default(),
             http_routes: HttpRegistryBuilder::default(),
             http_options: HttpServerOptions::default(),
-            grpc_options: crate::GrpcOptions::default(),
+            grpc_options: GrpcServerOptions::default(),
             tcp_options: TcpOptions::default(),
             builtins: None,
             observation: ObservationPolicy::Disabled,
@@ -113,7 +114,18 @@ impl ServerBuilder {
 
     /// Configures per-message limits for gRPC requests and responses.
     pub fn grpc_options(mut self, options: crate::GrpcOptions) -> Self {
-        self.grpc_options = options;
+        self.grpc_options.limits = options;
+        self
+    }
+
+    /// Controls whether started unary gRPC handlers keep running after the
+    /// client cancels or the RPC deadline expires. Defaults to `true`.
+    ///
+    /// The handler can observe cancellation through the request context. Its
+    /// result is discarded once the RPC ends. Set this to `false` to drop
+    /// the handler future on cancellation or expiry.
+    pub fn continue_unary_on_cancel(mut self, enabled: bool) -> Self {
+        self.grpc_options.continue_unary_on_cancel = enabled;
         self
     }
 
@@ -208,7 +220,8 @@ impl ServerBuilder {
             RpcAcceptorOptions { allowed_protocols: allowed, ..RpcAcceptorOptions::default() },
         )
         .with_http(self.http_routes.build(), self.http_options)
-        .with_grpc(self.grpc_options);
+        .with_grpc(self.grpc_options.limits)
+        .continue_unary_on_cancel(self.grpc_options.continue_unary_on_cancel);
         if let Some(builtins) = self.builtins {
             acceptor = acceptor.with_builtin(builtins);
         }

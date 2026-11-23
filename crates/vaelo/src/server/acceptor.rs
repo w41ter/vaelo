@@ -75,7 +75,7 @@ pub struct RpcAcceptor {
     http_registry: super::HttpRegistry,
     builtin_registry: super::HttpRegistry,
     http_options: super::HttpServerOptions,
-    grpc_options: crate::GrpcOptions,
+    grpc_options: crate::protocol::grpc::GrpcServerOptions,
 }
 
 #[derive(Clone, Debug)]
@@ -108,7 +108,7 @@ impl RpcAcceptor {
             http_registry: super::HttpRegistry::default(),
             builtin_registry: super::HttpRegistry::default(),
             http_options: super::HttpServerOptions::default(),
-            grpc_options: crate::GrpcOptions::default(),
+            grpc_options: crate::protocol::grpc::GrpcServerOptions::default(),
         }
     }
 
@@ -129,7 +129,14 @@ impl RpcAcceptor {
 
     /// Configures per-message limits for gRPC connections accepted here.
     pub fn with_grpc(mut self, options: crate::GrpcOptions) -> Self {
-        self.grpc_options = options;
+        self.grpc_options.limits = options;
+        self
+    }
+
+    /// Applies the unary gRPC cancellation policy to all methods accepted here.
+    /// See [`super::ServerBuilder::continue_unary_on_cancel`].
+    pub fn continue_unary_on_cancel(mut self, enabled: bool) -> Self {
+        self.grpc_options.continue_unary_on_cancel = enabled;
         self
     }
 
@@ -166,7 +173,7 @@ fn spawn_protocol_detection(
     http_registry: super::HttpRegistry,
     builtin_registry: super::HttpRegistry,
     http_options: super::HttpServerOptions,
-    grpc_options: crate::GrpcOptions,
+    grpc_options: crate::protocol::grpc::GrpcServerOptions,
 ) {
     tokio::spawn(async move {
         detect_protocol(
@@ -192,7 +199,7 @@ async fn detect_protocol(
     http_registry: super::HttpRegistry,
     builtin_registry: super::HttpRegistry,
     http_options: super::HttpServerOptions,
-    grpc_options: crate::GrpcOptions,
+    grpc_options: crate::protocol::grpc::GrpcServerOptions,
 ) {
     let mut input = IoBuf::new();
     loop {

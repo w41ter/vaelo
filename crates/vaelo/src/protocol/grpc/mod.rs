@@ -53,6 +53,18 @@ impl Default for GrpcOptions {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct GrpcServerOptions {
+    pub(crate) limits: GrpcOptions,
+    pub(crate) continue_unary_on_cancel: bool,
+}
+
+impl Default for GrpcServerOptions {
+    fn default() -> Self {
+        Self { limits: GrpcOptions::default(), continue_unary_on_cancel: true }
+    }
+}
+
 pub(crate) fn status_from_h2_reset(code: u32) -> Status {
     let Some(error) = ErrorCode::from_u32(code) else {
         return Status::new(StatusCode::Unknown, format!("gRPC stream reset: UNKNOWN ({code})"));

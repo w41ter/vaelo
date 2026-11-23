@@ -17,7 +17,7 @@ use super::metadata::{
     append_metadata, append_metadata_unchecked, encode_grpc_message, encode_status_details,
     metadata_from_headers, validate_metadata,
 };
-use super::{GrpcOptions, status_from_h2_reset};
+use super::{GrpcOptions, GrpcServerOptions, status_from_h2_reset};
 use crate::protocol::http2::connection::{
     FlowCredit, H2RecvStream, H2SendStream, ReceivedEvent, RecvStreamError, SendHeadersError,
 };
@@ -142,13 +142,15 @@ pub(crate) async fn handle_grpc_request_headers(
     mut recv: H2RecvStream,
     headers: HeaderBlock,
     end_stream: bool,
-    config: GrpcOptions,
+    config: GrpcServerOptions,
 ) -> Result<(), Status> {
     let (method, context) = match resolve_request(remote_addr, &services, &headers) {
         Ok(resolved) => resolved,
         Err(status) => {
             log::warn!("gRPC request rejected: remote={remote_addr}, status={status}");
-            send_response(&mut send, ServerResponse::failed(status), config).finish().await?;
+            send_response(&mut send, ServerResponse::failed(status), config.limits)
+                .finish()
+                .await?;
             return Ok(());
         }
     };
@@ -159,8 +161,9 @@ pub(crate) async fn handle_grpc_request_headers(
     let deadline = context.deadline;
     let cancellation = context.cancellation.clone();
     recv.set_cancellation(cancellation.clone());
+    let mut execution = None;
     let work = async {
-        let mut execution = GrpcCallExecution::resource_pool()
+        let resource = GrpcCallExecution::resource_pool()
             .acquire_with_init(|| {
                 GrpcCallExecution::new(
                     services,
@@ -169,15 +172,15 @@ pub(crate) async fn handle_grpc_request_headers(
                     context,
                     recv,
                     end_stream,
-                    config.max_decoding_message_size,
+                    config.limits.max_decoding_message_size,
                 )
             })
             .map_err(|_| Status::resource_exhausted("gRPC call resources exhausted"))?;
-        let state = GrpcCallExecution::unique_mut(&mut execution);
+        let state = GrpcCallExecution::unique_mut(execution.insert(resource));
         let response =
             std::future::poll_fn(|cx| state.poll(cx)).await.unwrap_or_else(ServerResponse::failed);
-        drop(execution);
-        send_response(&mut send, response, config).finish().await
+        drop(execution.take());
+        send_response(&mut send, response, config.limits).finish().await
     };
     let wait_for_deadline = async {
         match deadline {
@@ -199,7 +202,22 @@ pub(crate) async fn handle_grpc_request_headers(
         result = work => return result,
     };
 
-    if expired { send_deadline_exceeded(&mut send) } else { Ok(()) }
+    let started_unary = if kind == MethodKind::Unary && config.continue_unary_on_cancel {
+        execution
+            .as_mut()
+            .and_then(|execution| GrpcCallExecution::unique_mut(execution).take_call())
+    } else {
+        None
+    };
+    drop(execution);
+    let result = if expired { send_deadline_exceeded(&mut send) } else { Ok(()) };
+    drop(send);
+    if let Some(call) = started_unary {
+        // The RPC has ended. Reuse its task to finish the handler after releasing
+        // transport state.
+        drop(call.finish().await);
+    }
+    result
 }
 
 #[derive(vaelo_derive::StaticResource)]
@@ -225,6 +243,13 @@ impl GrpcCallExecution {
     fn unique_mut(resource: &mut Resource<Self>) -> &mut Self {
         // SAFETY: the server task keeps the only handle and never publishes its ID.
         unsafe { resource.get_mut_unchecked() }.expect("gRPC call execution unexpectedly shared")
+    }
+
+    fn take_call(&mut self) -> Option<ServerCall> {
+        match std::mem::replace(&mut self.state, GrpcCallExecutionState::Complete) {
+            GrpcCallExecutionState::Running(call) => Some(call),
+            _ => None,
+        }
     }
 
     fn new(
@@ -725,43 +750,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grpc_server_deadline_applies_before_dispatch_and_during_response() {
+    async fn grpc_unary_cancellation_policy_controls_started_work() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (started, mut calls) = mpsc::unbounded_channel();
-            let builder = Server::builder()
-                .rpc_protocols([RpcProtocol::Grpc])
-                .add_service(UnaryCancellationService(started));
-            let server = builder.bind("127.0.0.1:0").await.unwrap();
-            let socket = TcpStream::connect(server.local_addr()).await.unwrap();
-            let handle = server.handle();
-            let serving = tokio::spawn(server.serve());
-            let socket = TcpSocket::resource_pool()
-                .acquire_with_init(|| TcpSocket::new(TcpTransport::new(socket)))
-                .unwrap();
-            let connection = H2Connection::new(ConnectionRole::Client, socket);
+            for continues in [true, false] {
+                let (started, mut calls) = mpsc::unbounded_channel();
+                let builder = Server::builder()
+                    .rpc_protocols([RpcProtocol::Grpc])
+                    .add_service(UnaryCancellationService(started));
+                let builder =
+                    if continues { builder } else { builder.continue_unary_on_cancel(false) };
+                let server = builder.bind("127.0.0.1:0").await.unwrap();
+                let socket = TcpStream::connect(server.local_addr()).await.unwrap();
+                let handle = server.handle();
+                let serving = tokio::spawn(server.serve());
+                let socket = TcpSocket::resource_pool()
+                    .acquire_with_init(|| TcpSocket::new(TcpTransport::new(socket)))
+                    .unwrap();
+                let connection = H2Connection::new(ConnectionRole::Client, socket);
 
-            let (_send, mut recv) = send_test_call(&connection, UNARY_PATH, Some(b"250m")).await;
-            let StartedUnary { cancelled, finish, finished } = calls.recv().await.unwrap();
-            assert_deadline_response(&mut recv).await;
-            assert!(cancelled.await.is_err());
-            assert!(finished.await.is_err());
-            drop(finish);
+                for timeout in [None, Some(b"250m".as_slice())] {
+                    let (send, mut recv) = send_test_call(&connection, UNARY_PATH, timeout).await;
+                    let StartedUnary { cancelled, finish, finished } = calls.recv().await.unwrap();
+                    if timeout.is_some() {
+                        // An HTTP/2 peer without a client timer sees the server's status
+                        // even while the handler is still waiting to finish.
+                        assert_deadline_response(&mut recv).await;
+                    } else {
+                        send.cancel_handle().cancel();
+                    }
+                    if continues {
+                        cancelled.await.unwrap();
+                        finish.send(()).unwrap();
+                        finished.await.unwrap();
+                    } else {
+                        assert!(cancelled.await.is_err());
+                        assert!(finished.await.is_err());
+                    }
+                }
 
-            let (_send, mut recv) = send_test_call(&connection, UNARY_PATH, Some(b"0n")).await;
-            assert_deadline_response(&mut recv).await;
-            assert!(matches!(calls.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+                let (_send, mut recv) = send_test_call(&connection, UNARY_PATH, Some(b"0n")).await;
+                assert_deadline_response(&mut recv).await;
+                assert!(matches!(calls.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
 
-            let (_send, mut recv) =
-                send_test_call(&connection, b"/test.Cancellation/Stream", Some(b"250m")).await;
-            assert!(matches!(
-                recv.recv().await.unwrap(),
-                Some(ReceivedEvent::Headers { end_stream: false, .. })
-            ));
-            assert_deadline_response(&mut recv).await;
+                let (_send, mut recv) =
+                    send_test_call(&connection, b"/test.Cancellation/Stream", Some(b"250m")).await;
+                assert!(matches!(
+                    recv.recv().await.unwrap(),
+                    Some(ReceivedEvent::Headers { end_stream: false, .. })
+                ));
+                assert_deadline_response(&mut recv).await;
 
-            connection.close();
-            handle.shutdown();
-            serving.await.unwrap().unwrap();
+                connection.close();
+                handle.shutdown();
+                serving.await.unwrap().unwrap();
+            }
         })
         .await
         .unwrap();
