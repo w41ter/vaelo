@@ -78,7 +78,7 @@ pub(crate) enum ConnectionRole {
 pub(crate) struct H2ServerLimits {
     pub max_header_size: usize,
     pub max_body_size: usize,
-    pub max_concurrent_streams: usize,
+    pub max_concurrent_streams: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -150,7 +150,7 @@ struct H2Core {
     connection_send_window: i64,
     connection_recv_window: i64,
     max_body_size: Option<usize>,
-    max_peer_streams: usize,
+    max_peer_streams: Option<u32>,
 }
 
 enum StreamClose {
@@ -616,8 +616,7 @@ impl H2Connection {
         };
         let mut hpack_config = HpackConfig::default();
         if let Some(limits) = server_limits {
-            local_settings.max_concurrent_streams =
-                Some(limits.max_concurrent_streams.min(u32::MAX as usize) as u32);
+            local_settings.max_concurrent_streams = limits.max_concurrent_streams;
             local_settings.max_header_list_size =
                 Some(limits.max_header_size.min(u32::MAX as usize) as u32);
             hpack_config.max_header_block_size = limits.max_header_size;
@@ -673,7 +672,7 @@ impl H2Connection {
                     connection_recv_window: LOCAL_CONNECTION_RECV_WINDOW as i64,
                     max_body_size: server_limits.map(|limits| limits.max_body_size),
                     max_peer_streams: server_limits
-                        .map_or(PENDING_COMMANDS, |limits| limits.max_concurrent_streams.max(1)),
+                        .and_then(|limits| limits.max_concurrent_streams),
                 }),
             })
             .map_err(|_| RecvStreamError::ResourceExhausted)?;
@@ -1301,10 +1300,16 @@ impl H2Connection {
                 == (core.role == ConnectionRole::Client);
             let last_opened =
                 if local { core.last_local_stream_id } else { core.last_peer_stream_id };
-            if local && frame.header.stream_id.as_u32() <= last_opened {
+            if frame.header.stream_id.as_u32() <= last_opened {
                 return Self::discard_closed_headers(core, frame);
             }
-            self.open_peer_stream(core, frame.header.stream_id)?;
+            let stream_id = frame.header.stream_id;
+            if !self.open_peer_stream(core, stream_id)? {
+                Self::discard_closed_headers(core, frame)?;
+                core.control_frames
+                    .push_back(Self::reset_frame(stream_id, ErrorCode::RefusedStream));
+                return Ok(());
+            }
         }
         let Some(stream) = core.streams.get(&frame.header.stream_id) else {
             return Err(RecvStreamError::ProtocolError);
@@ -1496,13 +1501,17 @@ impl H2Connection {
             && !stream.accepted.swap(true, Ordering::AcqRel);
         if accepting {
             let connection = self.resource().ok_or(RecvStreamError::ConnectionClosed)?;
-            self.accepted_streams
-                .push(AcceptedStream {
-                    stream: H2Stream { shared: stream.clone(), connection, split: false },
-                    headers,
-                    end_stream,
-                })
-                .map_err(|_| RecvStreamError::ProtocolError)?;
+            let accepted = AcceptedStream {
+                stream: H2Stream { shared: stream.clone(), connection, split: false },
+                headers,
+                end_stream,
+            };
+            if self.accepted_streams.push(accepted).is_err() {
+                core.streams.remove(&stream_id);
+                core.control_frames
+                    .push_back(Self::reset_frame(stream_id, ErrorCode::RefusedStream));
+                return Ok(());
+            }
             if let Some(waker) = self.accept_waker.lock().unwrap().take() {
                 waker.wake();
             }
@@ -1571,24 +1580,25 @@ impl H2Connection {
         &self,
         core: &mut H2Core,
         stream_id: StreamId,
-    ) -> Result<(), RecvStreamError> {
-        if core.role != ConnectionRole::Server
-            || !stream_id.is_client_initiated()
-            || stream_id.as_u32() <= core.last_peer_stream_id
-            || core.streams.len() >= core.max_peer_streams
-        {
+    ) -> Result<bool, RecvStreamError> {
+        if core.role != ConnectionRole::Server || !stream_id.is_client_initiated() {
             return Err(RecvStreamError::ProtocolError);
         }
         core.last_peer_stream_id = stream_id.as_u32();
-        let stream = Self::new_stream_shared(
+        if core.max_peer_streams.is_some_and(|limit| core.streams.len() >= limit as usize) {
+            return Ok(false);
+        }
+        let Ok(stream) = Self::new_stream_shared(
             stream_id,
             self.resource_id(),
             core.peer_settings.initial_window_size,
             None,
-        )?;
+        ) else {
+            return Ok(false);
+        };
         stream.state.fetch_or(STREAM_WIRE_OPEN, Ordering::Release);
         core.streams.insert(stream_id, stream);
-        Ok(())
+        Ok(true)
     }
 
     fn handle_reset(core: &mut H2Core, frame: Frame) -> Result<(), RecvStreamError> {

@@ -262,7 +262,7 @@ fn window_update_core(role: ConnectionRole) -> H2Core {
         connection_send_window: INITIAL_WINDOW_SIZE,
         connection_recv_window: INITIAL_WINDOW_SIZE,
         max_body_size: None,
-        max_peer_streams: PENDING_COMMANDS,
+        max_peer_streams: None,
     }
 }
 
@@ -455,6 +455,74 @@ async fn max_concurrent_streams_parks_open_until_a_stream_finishes() {
     let second = tokio::time::timeout(Duration::from_secs(2), &mut second).await.unwrap().unwrap();
     assert_eq!(second.id().as_u32(), 3);
     connection.close();
+}
+
+#[tokio::test]
+async fn server_refuses_only_the_excess_stream() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for limit in [None, Some(1)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            let socket = TcpSocket::resource_pool()
+                .acquire_with_init(|| TcpSocket::new(TcpTransport::new(server)))
+                .unwrap();
+            let connection = H2Connection::new_server(
+                socket,
+                payload(CLIENT_PREFACE),
+                H2ServerLimits {
+                    max_header_size: 32 * 1024,
+                    max_body_size: 64 * 1024 * 1024,
+                    max_concurrent_streams: limit,
+                },
+            )
+            .unwrap();
+            let settings_frame = read_wire_frame(&mut peer).await;
+            assert_eq!(settings_frame.header.kind, FrameKind::Settings);
+            let mut settings = Settings::default();
+            settings.apply_payload(&settings_frame.payload).unwrap();
+            assert_eq!(settings.max_concurrent_streams, limit);
+
+            // With no advertised limit, fill the accept queue without polling it.
+            let accepted = limit.unwrap_or(PENDING_COMMANDS as u32);
+            let refused_id = 2 * accepted + 1;
+            let mut encoder = HpackEncoder::new(HpackConfig::default());
+            let mut wire = flatten(&frame::encode(Settings::default().frame(false)).unwrap());
+            for stream_id in (1..=refused_id).step_by(2) {
+                let content_type = (stream_id == refused_id).then_some(&b"application/grpc"[..]);
+                let headers = request_headers_frame(&mut encoder, stream_id, content_type);
+                wire.extend(flatten(&frame::encode(headers).unwrap()));
+            }
+            wire.extend(data_frames(refused_id, 1));
+            peer.write_all(&wire).await.unwrap();
+
+            let reset = loop {
+                let frame = read_wire_frame(&mut peer).await;
+                if frame.header.kind == FrameKind::RstStream {
+                    break frame;
+                }
+            };
+            assert_eq!(reset.header.stream_id.as_u32(), refused_id);
+            assert_eq!(flatten(&reset.payload), (ErrorCode::RefusedStream as u32).to_be_bytes());
+
+            let first = connection.accept_stream().await.unwrap();
+            assert_eq!(first.stream.id().as_u32(), 1);
+            let next_id = refused_id + 2;
+            let headers = request_headers_frame(&mut encoder, next_id, Some(b"application/grpc"));
+            let mut wire = flatten(&frame::encode(reset_frame(1)).unwrap());
+            wire.extend(flatten(&frame::encode(ping_frame([0; 8])).unwrap()));
+            peer.write_all(&wire).await.unwrap();
+            while read_wire_frame(&mut peer).await.header.kind != FrameKind::Ping {}
+            peer.write_all(&flatten(&frame::encode(headers).unwrap())).await.unwrap();
+            for stream_id in (3..refused_id).step_by(2).chain(std::iter::once(next_id)) {
+                let accepted = connection.accept_stream().await.unwrap();
+                assert_eq!(accepted.stream.id().as_u32(), stream_id);
+            }
+            connection.close();
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

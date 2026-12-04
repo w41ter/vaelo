@@ -224,6 +224,7 @@ pub struct HttpServerOptions {
     pub(crate) max_header_size: usize,
     pub(crate) max_body_size: usize,
     pub(crate) max_pipeline_depth: usize,
+    pub(crate) max_concurrent_streams: Option<u32>,
     pub(crate) rpc_mapping: Option<HttpRpcMapping>,
 }
 
@@ -233,6 +234,7 @@ impl Default for HttpServerOptions {
             max_header_size: 32 * 1024,
             max_body_size: 64 * 1024 * 1024,
             max_pipeline_depth: 128,
+            max_concurrent_streams: None,
             rpc_mapping: None,
         }
     }
@@ -249,8 +251,18 @@ impl HttpServerOptions {
         self
     }
 
+    /// Sets the HTTP/1 pipelining limit per connection.
     pub fn max_pipeline_depth(mut self, limit: usize) -> Self {
         self.max_pipeline_depth = limit;
+        self
+    }
+
+    /// Sets the maximum concurrent streams per HTTP/2 connection, including
+    /// gRPC.
+    ///
+    /// By default, no limit is advertised. Pass `None` to restore the default.
+    pub fn max_concurrent_streams(mut self, limit: impl Into<Option<u32>>) -> Self {
+        self.max_concurrent_streams = limit.into();
         self
     }
 
