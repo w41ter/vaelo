@@ -19,7 +19,8 @@ use super::metadata::{
 };
 use super::{GrpcOptions, GrpcServerOptions, status_from_h2_reset};
 use crate::protocol::http2::connection::{
-    FlowCredit, H2RecvStream, H2SendStream, ReceivedEvent, RecvStreamError, SendHeadersError,
+    AcceptedStream, FlowCredit, H2RecvStream, H2SendStream, ReceivedEvent, RecvStreamError,
+    SendHeadersError,
 };
 use crate::protocol::http2::hpack::{HeaderBlock, HeaderField, HeaderIndexing};
 use crate::runtime::TimeScheduler;
@@ -135,23 +136,21 @@ fn server_recv_status(error: RecvStreamError) -> Status {
     }
 }
 
-pub(crate) async fn handle_grpc_request_headers(
+pub(crate) async fn handle_grpc_request(
     remote_addr: SocketAddr,
     services: ServiceRegistry,
-    mut send: H2SendStream,
-    mut recv: H2RecvStream,
-    headers: HeaderBlock,
-    end_stream: bool,
+    accepted: AcceptedStream,
     config: GrpcServerOptions,
 ) -> Result<(), Status> {
+    let AcceptedStream { stream, headers, end_stream } = accepted;
+    let (mut send, mut recv) = stream.split();
     let (method, context) = match resolve_request(remote_addr, &services, &headers) {
         Ok(resolved) => resolved,
         Err(status) => {
             log::warn!("gRPC request rejected: remote={remote_addr}, status={status}");
-            send_response(&mut send, ServerResponse::failed(status), config.limits)
+            return send_response(&mut send, ServerResponse::failed(status), config.limits)
                 .finish()
-                .await?;
-            return Ok(());
+                .await;
         }
     };
     let kind = services
@@ -672,10 +671,11 @@ fn parse_grpc_path(path: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use tokio::net::TcpStream;
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::{Notify, mpsc, oneshot};
 
     use super::*;
     use crate::descriptor::Idempotency;
@@ -744,9 +744,91 @@ mod tests {
         }
     }
 
+    struct InlineUnaryService {
+        calls: AtomicUsize,
+        polls: mpsc::UnboundedSender<tokio::task::Id>,
+        release: Arc<Notify>,
+    }
+
+    impl RegisterService for InlineUnaryService {
+        fn register(self, registry: &mut ServiceRegistryBuilder) {
+            registry.register(
+                &UNARY,
+                UnaryProstMethod::new(
+                    Arc::new(self),
+                    |service: Arc<Self>, _: Request<Empty>| async move {
+                        let call = service.calls.fetch_add(1, Ordering::Relaxed);
+                        service.polls.send(tokio::task::id()).unwrap();
+                        if call == 1 {
+                            service.release.notified().await;
+                            service.polls.send(tokio::task::id()).unwrap();
+                        }
+                        assert_ne!(call, 3, "test unary panic");
+                        Ok(Response::new(Empty {}))
+                    },
+                ),
+            );
+        }
+    }
+
     #[test]
     fn pooled_call_execution_stays_compact() {
         assert!(std::mem::size_of::<GrpcCallExecution>() <= 512);
+    }
+
+    #[tokio::test]
+    async fn grpc_reader_handoff_keeps_a_pending_call_on_its_original_task() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (polls, mut tasks) = mpsc::unbounded_channel();
+            let release = Arc::new(Notify::new());
+            let server = Server::builder()
+                .rpc_protocols([RpcProtocol::Grpc])
+                .add_service(InlineUnaryService {
+                    calls: AtomicUsize::new(0),
+                    polls,
+                    release: release.clone(),
+                })
+                .bind("127.0.0.1:0")
+                .await
+                .unwrap();
+            let socket = TcpStream::connect(server.local_addr()).await.unwrap();
+            let handle = server.handle();
+            let serving = tokio::spawn(server.serve());
+            let socket = TcpSocket::resource_pool()
+                .acquire_with_init(|| TcpSocket::new(TcpTransport::new(socket)))
+                .unwrap();
+            let connection = H2Connection::new(ConnectionRole::Client, socket);
+
+            let (_send, mut recv) = send_test_call(&connection, UNARY_PATH, None).await;
+            assert_unary_success(&mut recv).await;
+            let first_task = tasks.recv().await.unwrap();
+
+            let (_slow_send, mut slow_recv) = send_test_call(&connection, UNARY_PATH, None).await;
+            let slow_task = tasks.recv().await.unwrap();
+            assert_ne!(slow_task, first_task);
+
+            let (_send, mut recv) = send_test_call(&connection, UNARY_PATH, None).await;
+            assert_unary_success(&mut recv).await;
+            assert_ne!(tasks.recv().await.unwrap(), slow_task);
+
+            release.notify_one();
+            assert_unary_success(&mut slow_recv).await;
+            assert_eq!(tasks.recv().await.unwrap(), slow_task);
+
+            let (_send, mut recv) = send_test_call(&connection, UNARY_PATH, None).await;
+            assert!(matches!(recv.recv().await, Err(RecvStreamError::Reset(_))));
+            let panicking_task = tasks.recv().await.unwrap();
+
+            let (_send, mut recv) = send_test_call(&connection, UNARY_PATH, None).await;
+            assert_unary_success(&mut recv).await;
+            assert_ne!(tasks.recv().await.unwrap(), panicking_task);
+
+            connection.close();
+            handle.shutdown();
+            serving.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -842,5 +924,15 @@ mod tests {
             panic!("expected a terminal gRPC deadline response");
         };
         assert_eq!(header_value(&headers, b"grpc-status"), Some(b"4".as_slice()));
+    }
+
+    async fn assert_unary_success(recv: &mut H2RecvStream) {
+        while let Some(event) = recv.recv().await.unwrap() {
+            if let ReceivedEvent::Headers { headers, end_stream: true, .. } = event {
+                assert_eq!(header_value(&headers, b"grpc-status"), Some(b"0".as_slice()));
+                return;
+            }
+        }
+        panic!("expected successful unary response trailers");
     }
 }

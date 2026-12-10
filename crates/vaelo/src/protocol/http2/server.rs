@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::{Pin, pin};
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 
@@ -15,6 +18,8 @@ use crate::server::http::{HttpResponse, dispatch};
 use crate::transport::tcp::TcpConnection;
 use crate::{IoBuf, Resource, StaticResource};
 
+const DISPATCH_BATCH: usize = 16;
+
 pub(super) fn new_session(
     connection: Resource<TcpConnection>,
     protocol: &'static Http2Protocol,
@@ -27,10 +32,8 @@ pub(super) fn new_session(
 
 /// HTTP/2 server session for one accepted TCP connection.
 ///
-/// HTTP/2 is a connection-level state machine. A session must not spawn an
-/// independent read continuation per completed request the way bRPC or HTTP/1
-/// can. SETTINGS, HPACK, flow control, GOAWAY, and stream transitions all share
-/// `Http2ConnectionState`.
+/// One reader at a time advances the connection and hands off socket reads
+/// before invoking services on the streams it accepted.
 #[derive(vaelo_derive::StaticResource)]
 pub(crate) struct ServerSession {
     connection: Resource<TcpConnection>,
@@ -39,11 +42,7 @@ pub(crate) struct ServerSession {
 }
 
 impl ServerSession {
-    /// Starts the single HTTP/2 connection driver.
-    ///
-    /// The driver owns the read buffer. When it reconstructs a complete request
-    /// stream, it may spawn a service task, but protocol state mutation must
-    /// re-enter `Http2ConnectionState` before response frames are encoded.
+    /// Starts the first reader using the input from protocol probing.
     pub(crate) fn handle_read_event(self: Resource<Self>, input: IoBuf) {
         tokio::spawn(self.run_connection(input));
     }
@@ -70,42 +69,93 @@ impl ServerSession {
                 return;
             }
         };
-        while let Some(accepted) = connection.accept_stream().await {
-            let context = self.context.clone();
-            if is_grpc(&accepted.headers) {
-                tokio::spawn(async move {
-                    let AcceptedStream { stream, headers, end_stream } = accepted;
-                    let (send, recv) = stream.split();
-                    if let Err(error) = crate::protocol::grpc::server::handle_grpc_request_headers(
-                        remote_addr,
-                        context.services,
-                        send,
-                        recv,
-                        headers,
-                        end_stream,
-                        context.grpc_options,
-                    )
-                    .await
-                    {
-                        log::warn!(
-                            "HTTP/2 gRPC stream failed: remote={remote_addr}, error={error}"
-                        );
-                    }
+        self.read_and_dispatch(connection).await;
+    }
+
+    fn resume_reader(self: Resource<Self>, connection: Resource<H2Connection>) {
+        tokio::spawn(self.read_and_dispatch(connection));
+    }
+
+    async fn read_and_dispatch(self: Resource<Self>, connection: Resource<H2Connection>) {
+        let Some(first) = H2Connection::read_server_stream(&connection).await else {
+            self.connection.close();
+            return;
+        };
+        let mut accepted = Vec::new();
+        for _ in 1..DISPATCH_BATCH {
+            let Some(stream) = connection.try_accept_stream() else { break };
+            accepted.push(stream);
+        }
+
+        // The successor takes over the unread input and socket readiness.
+        // Service futures stay on this task, including after they suspend.
+        self.clone().resume_reader(connection.clone());
+
+        let remote_addr = *self.connection.remote_addr();
+        let mut first = pin!(Some(self.handle_stream(remote_addr, first)));
+        let mut pending: Vec<Pin<Box<_>>> = Vec::new();
+        poll_fn(|cx| {
+            connection.batch_responses(|| {
+                if let Some(call) = first.as_mut().as_pin_mut()
+                    && poll_service(call, cx, remote_addr).is_ready()
+                {
+                    first.set(None);
+                }
+                pending.retain_mut(|call| {
+                    poll_service(Pin::as_mut(call), cx, remote_addr).is_pending()
                 });
+                for stream in accepted.drain(..) {
+                    let mut call = Box::pin(self.handle_stream(remote_addr, stream));
+                    if poll_service(call.as_mut(), cx, remote_addr).is_pending() {
+                        pending.push(call);
+                    }
+                }
+            });
+            if first.as_ref().get_ref().is_none() && pending.is_empty() {
+                Poll::Ready(())
             } else {
-                tokio::spawn(async move {
-                    let AcceptedStream { stream, headers, end_stream } = accepted;
-                    let (send, recv) = stream.split();
-                    if let Err(error) =
-                        handle_http_request(remote_addr, context, send, recv, headers, end_stream)
-                            .await
-                    {
-                        log::warn!("HTTP/2 stream failed: remote={remote_addr}, error={error}");
-                    }
-                });
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    async fn handle_stream(&self, remote_addr: SocketAddr, accepted: AcceptedStream) {
+        if is_grpc(&accepted.headers) {
+            if let Err(error) = crate::protocol::grpc::server::handle_grpc_request(
+                remote_addr,
+                self.context.services.clone(),
+                accepted,
+                self.context.grpc_options,
+            )
+            .await
+            {
+                log::warn!("HTTP/2 gRPC stream failed: remote={remote_addr}, error={error}");
+            }
+        } else {
+            let context = self.context.clone();
+            let AcceptedStream { stream, headers, end_stream } = accepted;
+            let (send, recv) = stream.split();
+            if let Err(error) =
+                handle_http_request(remote_addr, context, send, recv, headers, end_stream).await
+            {
+                log::warn!("HTTP/2 stream failed: remote={remote_addr}, error={error}");
             }
         }
-        self.connection.close();
+    }
+}
+
+fn poll_service(
+    call: Pin<&mut impl Future<Output = ()>>,
+    cx: &mut Context<'_>,
+    remote_addr: SocketAddr,
+) -> Poll<()> {
+    match catch_unwind(AssertUnwindSafe(|| call.poll(cx))) {
+        Ok(result) => result,
+        Err(_) => {
+            log::warn!("HTTP/2 service panicked: remote={remote_addr}");
+            Poll::Ready(())
+        }
     }
 }
 

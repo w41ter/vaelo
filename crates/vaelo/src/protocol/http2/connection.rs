@@ -7,7 +7,7 @@
 //! make progress inline. Contending producers publish immutable work and let
 //! the current owner combine it into the same write batch.
 
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -31,6 +31,10 @@ use crate::transport::tcp::TcpSocket;
 use crate::{IoBuf, IoBufBuilder, Resource, ResourceId, StaticResource, Transport, UninitResource};
 
 const NULL_ID: u64 = u64::MAX;
+
+thread_local! {
+    static WRITE_BATCH_CONNECTION: Cell<u64> = const { Cell::new(NULL_ID) };
+}
 
 const CONNECTION_OPEN: u8 = 1;
 const CONNECTION_DRAINING: u8 = 2;
@@ -86,13 +90,22 @@ struct DriveQuota {
     commands: usize,
     streams: usize,
     bytes: usize,
+    socket_reader: bool,
 }
 
 impl DriveQuota {
-    const INLINE: Self =
-        Self { commands: INLINE_COMMANDS, streams: INLINE_STREAMS, bytes: INLINE_BYTES };
-    const ASYNC: Self =
-        Self { commands: ASYNC_COMMANDS, streams: ASYNC_STREAMS, bytes: ASYNC_BYTES };
+    const INLINE: Self = Self {
+        commands: INLINE_COMMANDS,
+        streams: INLINE_STREAMS,
+        bytes: INLINE_BYTES,
+        socket_reader: false,
+    };
+    const ASYNC: Self = Self {
+        commands: ASYNC_COMMANDS,
+        streams: ASYNC_STREAMS,
+        bytes: ASYNC_BYTES,
+        socket_reader: true,
+    };
 }
 
 /// A physical HTTP/2 connection bound to exactly one TCP socket generation.
@@ -112,7 +125,6 @@ pub(crate) struct H2Connection {
     driver_notify: Notify,
     commands: ArrayQueue<ConnectionCommand>,
     accepted_streams: ArrayQueue<AcceptedStream>,
-    accept_waker: Mutex<Option<Waker>>,
     stream_closes: SegQueue<StreamClose>,
     ready_streams: SegQueue<Resource<H2StreamShared>>,
     ready_credits: SegQueue<Resource<H2StreamShared>>,
@@ -350,8 +362,7 @@ pub(crate) struct H2Stream {
 /// A peer-initiated server stream together with the initial request headers.
 ///
 /// Initial headers are decoded by the connection owner before publication so
-/// the server can classify HTTP and gRPC synchronously before spawning a
-/// protocol-specific handler task.
+/// the server can classify HTTP and gRPC synchronously.
 pub(crate) struct AcceptedStream {
     pub(crate) stream: H2Stream,
     pub(crate) headers: HeaderBlock,
@@ -433,8 +444,18 @@ pub(crate) struct OpenStreamFuture {
     completion: Arc<OpenCompletion>,
 }
 
-pub(crate) struct AcceptStreamFuture<'a> {
+struct ResponseBatch<'a> {
     connection: &'a H2Connection,
+    previous: u64,
+}
+
+impl Drop for ResponseBatch<'_> {
+    fn drop(&mut self) {
+        WRITE_BATCH_CONNECTION.set(self.previous);
+        if !self.connection.ready_streams.is_empty() {
+            self.connection.drive_published();
+        }
+    }
 }
 
 impl H2StreamDriver {
@@ -542,7 +563,9 @@ impl H2Connection {
         role: ConnectionRole,
         socket: Resource<TcpSocket>,
     ) -> Result<Resource<Self>, RecvStreamError> {
-        Self::with_input(role, socket, IoBuf::new(), None)
+        let connection = Self::with_input(role, socket, IoBuf::new(), None)?;
+        Self::start_driver(connection.clone());
+        Ok(connection)
     }
 
     fn resource(&self) -> Option<Resource<Self>> {
@@ -568,6 +591,7 @@ impl H2Connection {
         self.wake_driver();
     }
 
+    /// The server session supplies the reader for this connection.
     pub(crate) fn new_server(
         socket: Resource<TcpSocket>,
         input: IoBuf,
@@ -643,7 +667,6 @@ impl H2Connection {
                 driver_notify: Notify::new(),
                 commands: ArrayQueue::new(PENDING_COMMANDS),
                 accepted_streams: ArrayQueue::new(PENDING_COMMANDS),
-                accept_waker: Mutex::new(None),
                 stream_closes: SegQueue::new(),
                 ready_streams: SegQueue::new(),
                 ready_credits: SegQueue::new(),
@@ -682,12 +705,26 @@ impl H2Connection {
             connection.socket.id().as_u64()
         );
         Self::try_drive(connection.clone(), DriveQuota::INLINE);
-        Self::start_driver(connection.clone());
         Ok(connection)
     }
 
-    pub(crate) fn accept_stream(&self) -> AcceptStreamFuture<'_> {
-        AcceptStreamFuture { connection: self }
+    pub(crate) fn try_accept_stream(&self) -> Option<AcceptedStream> {
+        if self.state.load(Ordering::Acquire) == CONNECTION_CLOSED {
+            return None;
+        }
+        self.accepted_streams.pop()
+    }
+
+    /// Publish writes from one synchronous dispatch turn together. Other
+    /// threads can still drive the connection while requests are being polled.
+    pub(crate) fn batch_responses(&self, dispatch: impl FnOnce()) {
+        let previous = WRITE_BATCH_CONNECTION.replace(self.id.load(Ordering::Relaxed));
+        let _batch = ResponseBatch { connection: self, previous };
+        dispatch();
+    }
+
+    fn batching_responses(&self) -> bool {
+        WRITE_BATCH_CONNECTION.get() == self.id.load(Ordering::Relaxed)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -805,7 +842,11 @@ impl H2Connection {
     }
 
     fn publish_ready(&self, stream: Resource<H2StreamShared>) {
-        if !self.enqueue_ready(stream) {
+        // An early response must have a chance to reach the wire before the
+        // dropped endpoints cause a reset of the still-open request body.
+        let batched = self.batching_responses()
+            && stream.state.load(Ordering::Acquire) & STREAM_REMOTE_CLOSED != 0;
+        if !self.enqueue_ready(stream) || batched {
             return;
         }
         if !self.write_waiting.load(Ordering::Acquire) {
@@ -884,9 +925,6 @@ impl H2Connection {
             DriveOutcome::Closed => {
                 connection.fail_queued_commands();
                 while connection.accepted_streams.pop().is_some() {}
-                if let Some(waker) = connection.accept_waker.lock().unwrap().take() {
-                    waker.wake();
-                }
             }
         }
     }
@@ -898,7 +936,10 @@ impl H2Connection {
         }
         self.notified.store(false, Ordering::Release);
 
-        if self.read_ready.swap(false, Ordering::AcqRel)
+        // On a server, leave reads to the task that will dispatch the streams
+        // they produce. Response producers can still drive writes inline.
+        if (quota.socket_reader || core.role == ConnectionRole::Client)
+            && self.read_ready.swap(false, Ordering::AcqRel)
             && let Err(error) = self.read_available(core)
         {
             if error == RecvStreamError::ProtocolError {
@@ -1511,9 +1552,6 @@ impl H2Connection {
                 core.control_frames
                     .push_back(Self::reset_frame(stream_id, ErrorCode::RefusedStream));
                 return Ok(());
-            }
-            if let Some(waker) = self.accept_waker.lock().unwrap().take() {
-                waker.wake();
             }
         } else {
             self.deliver_event(
@@ -2339,22 +2377,30 @@ impl H2Connection {
     }
 
     fn start_driver(connection: Resource<Self>) {
-        tokio::spawn(Self::run_driver(connection));
+        tokio::spawn(async move {
+            Self::run_driver(&connection, false).await;
+        });
     }
 
-    /// Scheduling shell for one physical HTTP/2 connection.
-    ///
-    /// The task owns no protocol state across an await. Producers may still
-    /// acquire the owner and drive inline; this task only provides a stable
-    /// place to wait for socket readiness, fairness yields, and producer
-    /// notifications before re-entering the synchronous owner.
-    async fn run_driver(connection: Resource<Self>) {
+    /// The server reader stops at the next accepted stream. Its caller must
+    /// hand off the reader before polling application code.
+    pub(crate) async fn read_server_stream(connection: &Resource<Self>) -> Option<AcceptedStream> {
+        Self::run_driver(connection, true).await
+    }
+
+    // Wait for socket readiness and drive shared state without holding the
+    // connection baton across an await.
+    async fn run_driver(connection: &Resource<Self>, accept: bool) -> Option<AcceptedStream> {
         loop {
             if connection.state.load(Ordering::Acquire) == CONNECTION_CLOSED {
                 while !Self::try_drive(connection.clone(), DriveQuota::ASYNC) {
                     tokio::task::yield_now().await;
                 }
-                return;
+                return None;
+            }
+
+            if accept && let Some(stream) = connection.try_accept_stream() {
+                return Some(stream);
             }
 
             if connection.yield_requested.swap(false, Ordering::AcqRel) {
@@ -3088,30 +3134,6 @@ impl Future for OpenStreamFuture {
         match self.completion.result.lock().unwrap().take() {
             Some(result) => Poll::Ready(result),
             None => Poll::Pending,
-        }
-    }
-}
-
-impl Future for AcceptStreamFuture<'_> {
-    type Output = Option<AcceptedStream>;
-
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let connection = self.connection;
-        if connection.state.load(Ordering::Acquire) == CONNECTION_CLOSED {
-            return Poll::Ready(None);
-        }
-        if let Some(stream) = connection.accepted_streams.pop() {
-            return Poll::Ready(Some(stream));
-        }
-        *connection.accept_waker.lock().unwrap() = Some(context.waker().clone());
-        if connection.state.load(Ordering::Acquire) == CONNECTION_CLOSED {
-            connection.accept_waker.lock().unwrap().take();
-            Poll::Ready(None)
-        } else if let Some(stream) = connection.accepted_streams.pop() {
-            connection.accept_waker.lock().unwrap().take();
-            Poll::Ready(Some(stream))
-        } else {
-            Poll::Pending
         }
     }
 }

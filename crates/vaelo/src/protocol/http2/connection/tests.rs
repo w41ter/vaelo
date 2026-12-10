@@ -477,6 +477,7 @@ async fn server_refuses_only_the_excess_stream() {
                 },
             )
             .unwrap();
+            H2Connection::start_driver(connection.clone());
             let settings_frame = read_wire_frame(&mut peer).await;
             assert_eq!(settings_frame.header.kind, FrameKind::Settings);
             let mut settings = Settings::default();
@@ -505,17 +506,20 @@ async fn server_refuses_only_the_excess_stream() {
             assert_eq!(reset.header.stream_id.as_u32(), refused_id);
             assert_eq!(flatten(&reset.payload), (ErrorCode::RefusedStream as u32).to_be_bytes());
 
-            let first = connection.accept_stream().await.unwrap();
+            let first = connection.try_accept_stream().unwrap();
             assert_eq!(first.stream.id().as_u32(), 1);
             let next_id = refused_id + 2;
             let headers = request_headers_frame(&mut encoder, next_id, Some(b"application/grpc"));
-            let mut wire = flatten(&frame::encode(reset_frame(1)).unwrap());
-            wire.extend(flatten(&frame::encode(ping_frame([0; 8])).unwrap()));
-            peer.write_all(&wire).await.unwrap();
+            for frame in [reset_frame(1), ping_frame([0; 8])] {
+                peer.write_all(&flatten(&frame::encode(frame).unwrap())).await.unwrap();
+            }
             while read_wire_frame(&mut peer).await.header.kind != FrameKind::Ping {}
-            peer.write_all(&flatten(&frame::encode(headers).unwrap())).await.unwrap();
+            for frame in [headers, ping_frame([1; 8])] {
+                peer.write_all(&flatten(&frame::encode(frame).unwrap())).await.unwrap();
+            }
+            while read_wire_frame(&mut peer).await.header.kind != FrameKind::Ping {}
             for stream_id in (3..refused_id).step_by(2).chain(std::iter::once(next_id)) {
-                let accepted = connection.accept_stream().await.unwrap();
+                let accepted = connection.try_accept_stream().unwrap();
                 assert_eq!(accepted.stream.id().as_u32(), stream_id);
             }
             connection.close();
