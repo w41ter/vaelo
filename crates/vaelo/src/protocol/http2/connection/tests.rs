@@ -458,6 +458,51 @@ async fn max_concurrent_streams_parks_open_until_a_stream_finishes() {
 }
 
 #[tokio::test]
+async fn server_reader_dispatches_buffered_request_before_reading_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    let socket = TcpSocket::resource_pool()
+        .acquire_with_init(|| TcpSocket::new(TcpTransport::new(server)))
+        .unwrap();
+
+    let mut encoder = HpackEncoder::new(HpackConfig::default());
+    let mut request = |id| {
+        let headers = request_headers_frame(&mut encoder, id, None);
+        let mut wire = flatten(&frame::encode(headers).unwrap());
+        wire.extend(data_frames(id, 1));
+        wire
+    };
+    let mut input = CLIENT_PREFACE.to_vec();
+    input.extend(flatten(&frame::encode(Settings::default().frame(false)).unwrap()));
+    input.extend(request(1));
+    peer.write_all(&request(3)).await.unwrap();
+    socket.transport().readable().await.unwrap();
+
+    let connection = H2Connection::new_server(
+        socket,
+        payload(&input),
+        H2ServerLimits {
+            max_header_size: 32 * 1024,
+            max_body_size: 1024 * 1024,
+            max_concurrent_streams: None,
+        },
+    )
+    .unwrap();
+
+    let first = H2Connection::read_server_stream(&connection).await.unwrap();
+    assert_eq!(first.stream.id().as_u32(), 1);
+    assert!(connection.try_accept_stream().is_none());
+    let second =
+        tokio::time::timeout(Duration::from_secs(1), H2Connection::read_server_stream(&connection))
+            .await
+            .expect("the successor must see the socket's existing readability")
+            .unwrap();
+    assert_eq!(second.stream.id().as_u32(), 3);
+    connection.close();
+}
+
+#[tokio::test]
 async fn server_refuses_only_the_excess_stream() {
     tokio::time::timeout(Duration::from_secs(5), async {
         for limit in [None, Some(1)] {

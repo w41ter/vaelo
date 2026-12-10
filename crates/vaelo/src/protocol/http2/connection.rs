@@ -91,6 +91,7 @@ struct DriveQuota {
     streams: usize,
     bytes: usize,
     socket_reader: bool,
+    dispatch_requests: bool,
 }
 
 impl DriveQuota {
@@ -99,13 +100,16 @@ impl DriveQuota {
         streams: INLINE_STREAMS,
         bytes: INLINE_BYTES,
         socket_reader: false,
+        dispatch_requests: false,
     };
     const ASYNC: Self = Self {
         commands: ASYNC_COMMANDS,
         streams: ASYNC_STREAMS,
         bytes: ASYNC_BYTES,
         socket_reader: true,
+        dispatch_requests: false,
     };
+    const SERVER_READER: Self = Self { dispatch_requests: true, ..Self::ASYNC };
 }
 
 /// A physical HTTP/2 connection bound to exactly one TCP socket generation.
@@ -940,7 +944,7 @@ impl H2Connection {
         // they produce. Response producers can still drive writes inline.
         if (quota.socket_reader || core.role == ConnectionRole::Client)
             && self.read_ready.swap(false, Ordering::AcqRel)
-            && let Err(error) = self.read_available(core)
+            && let Err(error) = self.read_available(core, quota.dispatch_requests)
         {
             if error == RecvStreamError::ProtocolError {
                 log::warn!(
@@ -1054,9 +1058,25 @@ impl H2Connection {
         }
     }
 
-    fn read_available(&self, core: &mut H2Core) -> Result<(), RecvStreamError> {
+    fn read_available(
+        &self,
+        core: &mut H2Core,
+        dispatch_requests: bool,
+    ) -> Result<(), RecvStreamError> {
         let mut total = 0;
-        while total < READ_BYTES {
+        let mut frames = 0;
+        loop {
+            // Parse the previous reader's input or the latest readv before
+            // trying the socket again.
+            if dispatch_requests && !core.input.is_empty() {
+                self.decode_frames(core, &mut frames)?;
+                if !self.accepted_streams.is_empty() || frames == READ_FRAMES {
+                    break;
+                }
+            }
+            if total >= READ_BYTES {
+                break;
+            }
             let mut reservation = core.input.reserve::<READV_SLICES>();
             let result = {
                 let mut slices: [IoSliceMut<'_>; READV_SLICES] =
@@ -1084,8 +1104,24 @@ impl H2Connection {
             }
         }
 
-        let mut frames = 0;
-        while frames < READ_FRAMES {
+        if !dispatch_requests {
+            self.decode_frames(core, &mut frames)?;
+        }
+        // Reaching either cooperative budget means the socket may still be
+        // readable. We did not drive it to WouldBlock, so explicitly retain
+        // read work instead of relying on another readiness edge.
+        if total >= READ_BYTES || frames == READ_FRAMES {
+            self.read_ready.store(true, Ordering::Release);
+            self.mark_work();
+        }
+        if frames != 0 && profile::enabled() {
+            profile::record_event(ProfileEvent::H2ReadFrames, frames as u64);
+        }
+        Ok(())
+    }
+
+    fn decode_frames(&self, core: &mut H2Core, frames: &mut usize) -> Result<(), RecvStreamError> {
+        while *frames < READ_FRAMES {
             let Some(frame) = frame::decode(&mut core.input, Settings::default().max_frame_size)
                 .map_err(|error| {
                     log::warn!(
@@ -1111,17 +1147,7 @@ impl H2Connection {
                 );
                 return Err(error);
             }
-            frames += 1;
-        }
-        // Reaching either cooperative budget means the socket may still be
-        // readable. We did not drive it to WouldBlock, so explicitly retain
-        // read work instead of relying on another readiness edge.
-        if total >= READ_BYTES || frames == READ_FRAMES {
-            self.read_ready.store(true, Ordering::Release);
-            self.mark_work();
-        }
-        if frames != 0 && profile::enabled() {
-            profile::record_event(ProfileEvent::H2ReadFrames, frames as u64);
+            *frames += 1;
         }
         Ok(())
     }
@@ -2391,6 +2417,7 @@ impl H2Connection {
     // Wait for socket readiness and drive shared state without holding the
     // connection baton across an await.
     async fn run_driver(connection: &Resource<Self>, accept: bool) -> Option<AcceptedStream> {
+        let quota = if accept { DriveQuota::SERVER_READER } else { DriveQuota::ASYNC };
         loop {
             if connection.state.load(Ordering::Acquire) == CONNECTION_CLOSED {
                 while !Self::try_drive(connection.clone(), DriveQuota::ASYNC) {
@@ -2413,7 +2440,7 @@ impl H2Connection {
             // starves the peer's read side. Reads remain runnable so duplex
             // traffic can continue to release socket pressure.
             if connection.has_runnable_work() {
-                if !Self::try_drive(connection.clone(), DriveQuota::ASYNC) {
+                if !Self::try_drive(connection.clone(), quota) {
                     // An inline producer currently owns the state machine. It
                     // cannot await while holding the owner, so one cooperative
                     // yield is sufficient before checking the published work.
