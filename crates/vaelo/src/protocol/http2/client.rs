@@ -321,8 +321,6 @@ impl Http2ClientSession {
                 return;
             };
             cursor = next;
-            // Keep the same task across quota slices; yielding is sufficient.
-            tokio::task::yield_now().await;
         }
     }
 

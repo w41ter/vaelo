@@ -635,10 +635,10 @@ impl TcpConnection {
                 WriteQuota::ASYNC,
             ) {
                 WriteDrain::Done | WriteDrain::Failed => return,
-                WriteDrain::Yield { cursor: next } => {
-                    cursor = next;
-                    tokio::task::yield_now().await;
-                }
+                // Quota exhaustion only bounds one syscall batch. Keep writing
+                // while the socket accepts bytes; WouldBlock is the only
+                // suspension point.
+                WriteDrain::Yield { cursor: next } => cursor = next,
                 WriteDrain::WouldBlock { cursor: next } => {
                     cursor = next;
                     if Self::wait_writable(&connection, &socket).await.is_err() {
