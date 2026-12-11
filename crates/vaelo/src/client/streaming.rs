@@ -302,33 +302,33 @@ impl<RequestMessage, ResponseMessage> ClientStreamingCall<RequestMessage, Respon
         self.request.metadata_mut()
     }
 
-    pub fn start(mut self) -> ClientStreaming<RequestMessage, ResponseMessage> {
+    /// Submits the call and waits until its stream is established, so the
+    /// returned handle can `push` immediately. Connection failures and
+    /// stream-admission limits surface here.
+    pub async fn start(
+        mut self,
+    ) -> Result<ClientStreaming<RequestMessage, ResponseMessage>, Error> {
         let connection_tag = self.options.apply(&mut self.request);
-        let result = if self.method.kind != MethodKind::ClientStreaming {
-            Err(Status::new(
+        if self.method.kind != MethodKind::ClientStreaming {
+            return Err(Status::new(
                 StatusCode::InvalidArgument,
                 "client-streaming call requires a client-streaming method descriptor",
-            ))
-        } else {
-            super::grpc::start_streaming_owned(
-                &self.channel,
-                self.method,
-                self.request,
-                connection_tag,
-                None,
             )
-        };
-        match result {
-            Ok((Some(send), recv)) => ClientStreaming {
-                sender: SendStream::active(send),
-                response: CallHandle::from_streaming(self.method, recv),
-            },
-            Ok((None, _)) => unreachable!("client-streaming call must have a request sender"),
-            Err(status) => ClientStreaming {
-                sender: SendStream::failed(status.clone()),
-                response: CallHandle::ready_error(self.method, status),
-            },
+            .into());
         }
+        let (send, recv) = super::grpc::start_streaming_owned(
+            &self.channel,
+            self.method,
+            self.request,
+            connection_tag,
+            None,
+        )?;
+        let mut send = send.expect("client-streaming call must have a request sender");
+        send.open().await?;
+        Ok(ClientStreaming {
+            sender: SendStream::active(send),
+            response: CallHandle::from_streaming(self.method, recv),
+        })
     }
 }
 
@@ -365,33 +365,31 @@ impl<RequestMessage, ResponseMessage> BidiStreamingCall<RequestMessage, Response
         self.request.metadata_mut()
     }
 
-    pub fn start(mut self) -> BidiStreaming<RequestMessage, ResponseMessage> {
+    /// Submits the call and waits until its stream is established, so the
+    /// returned handle can `push` immediately. Connection failures and
+    /// stream-admission limits surface here.
+    pub async fn start(mut self) -> Result<BidiStreaming<RequestMessage, ResponseMessage>, Error> {
         let connection_tag = self.options.apply(&mut self.request);
-        let result = if self.method.kind != MethodKind::BidirectionalStreaming {
-            Err(Status::new(
+        if self.method.kind != MethodKind::BidirectionalStreaming {
+            return Err(Status::new(
                 StatusCode::InvalidArgument,
                 "bidirectional call requires a bidirectional-streaming method descriptor",
-            ))
-        } else {
-            super::grpc::start_streaming_owned(
-                &self.channel,
-                self.method,
-                self.request,
-                connection_tag,
-                None,
             )
-        };
-        match result {
-            Ok((Some(send), recv)) => BidiStreaming {
-                sender: SendStream::active(send),
-                response: StreamingCallHandle::active(recv),
-            },
-            Ok((None, _)) => unreachable!("bidirectional call must have a request sender"),
-            Err(status) => BidiStreaming {
-                sender: SendStream::failed(status.clone()),
-                response: StreamingCallHandle::failed(status),
-            },
+            .into());
         }
+        let (send, recv) = super::grpc::start_streaming_owned(
+            &self.channel,
+            self.method,
+            self.request,
+            connection_tag,
+            None,
+        )?;
+        let mut send = send.expect("bidirectional call must have a request sender");
+        send.open().await?;
+        Ok(BidiStreaming {
+            sender: SendStream::active(send),
+            response: StreamingCallHandle::active(recv),
+        })
     }
 }
 
@@ -402,18 +400,13 @@ impl<RequestMessage, ResponseMessage> BidiStreamingCall<RequestMessage, Response
 /// does not mean that the peer has received or processed the message. This
 /// contract does not prescribe an internal channel, queue or writer task.
 pub struct SendStream<T> {
-    inner: Option<GrpcClientSendStream>,
-    failure: Option<Status>,
+    inner: GrpcClientSendStream,
     _message: PhantomData<fn(T)>,
 }
 
 impl<T> SendStream<T> {
     fn active(inner: GrpcClientSendStream) -> Self {
-        Self { inner: Some(inner), failure: None, _message: PhantomData }
-    }
-
-    fn failed(status: Status) -> Self {
-        Self { inner: None, failure: Some(status), _message: PhantomData }
+        Self { inner, _message: PhantomData }
     }
 
     /// Transfers one message to the active RPC under transport backpressure.
@@ -421,44 +414,44 @@ impl<T> SendStream<T> {
     where
         T: Encode,
     {
-        if let Some(status) = &self.failure {
-            return Err(status.clone().into());
-        }
-        let max_message_size =
-            self.inner.as_ref().expect("active sender has H2 state").max_encoding_message_size();
+        let max_message_size = self.inner.max_encoding_message_size();
         let mut payload = Some(encode_request_message(&message, max_message_size)?);
-        std::future::poll_fn(|context| {
-            self.inner
-                .as_mut()
-                .expect("active sender has H2 state")
-                .poll_send(context, &mut payload)
-        })
-        .await
-        .map_err(Error::from)
+        std::future::poll_fn(|context| self.inner.poll_send(context, &mut payload))
+            .await
+            .map_err(Error::from)
+    }
+
+    /// Queues one message without waking the connection, so several messages
+    /// can leave in one write after [`flush`](Self::flush).
+    ///
+    /// Fails with `ResourceExhausted` when the internal queue is full; the
+    /// message is borrowed, so flush and push it again.
+    pub fn push(&mut self, message: &T) -> Result<(), Error>
+    where
+        T: Encode,
+    {
+        let payload = encode_request_message(message, self.inner.max_encoding_message_size())?;
+        self.inner.push(payload).map_err(Error::from)
+    }
+
+    /// Publishes all pushed messages and waits until the connection has
+    /// accepted them, under the same transport backpressure as `send`.
+    pub async fn flush(&mut self) -> Result<(), Error> {
+        std::future::poll_fn(|context| self.inner.poll_flush(context)).await.map_err(Error::from)
     }
 
     /// Closes the request half after all previously accepted messages.
     ///
     /// This is a local half-close, not an acknowledgement from the peer.
     pub async fn finish(&mut self) -> Result<(), Error> {
-        if let Some(status) = &self.failure {
-            return Err(status.clone().into());
-        }
         let mut payload = Some(IoBuf::new());
-        std::future::poll_fn(|context| {
-            self.inner
-                .as_mut()
-                .expect("active sender has H2 state")
-                .poll_finish(context, &mut payload)
-        })
-        .await
-        .map_err(Error::from)
+        std::future::poll_fn(|context| self.inner.poll_finish(context, &mut payload))
+            .await
+            .map_err(Error::from)
     }
 
     pub fn cancel(&self) {
-        if let Some(inner) = &self.inner {
-            inner.cancel();
-        }
+        self.inner.cancel();
     }
 }
 
@@ -473,6 +466,19 @@ pub struct ClientStreaming<RequestMessage, ResponseMessage> {
 }
 
 impl<RequestMessage, ResponseMessage> ClientStreaming<RequestMessage, ResponseMessage> {
+    /// See [`SendStream::push`].
+    pub fn push(&mut self, message: &RequestMessage) -> Result<(), Error>
+    where
+        RequestMessage: Encode,
+    {
+        self.sender.push(message)
+    }
+
+    /// See [`SendStream::flush`].
+    pub async fn flush(&mut self) -> Result<(), Error> {
+        self.sender.flush().await
+    }
+
     pub async fn send(&mut self, message: RequestMessage) -> Result<(), Error>
     where
         RequestMessage: Encode,
@@ -507,6 +513,19 @@ pub struct BidiStreaming<RequestMessage, ResponseMessage> {
 }
 
 impl<RequestMessage, ResponseMessage> BidiStreaming<RequestMessage, ResponseMessage> {
+    /// See [`SendStream::push`].
+    pub fn push(&mut self, message: &RequestMessage) -> Result<(), Error>
+    where
+        RequestMessage: Encode,
+    {
+        self.sender.push(message)
+    }
+
+    /// See [`SendStream::flush`].
+    pub async fn flush(&mut self) -> Result<(), Error> {
+        self.sender.flush().await
+    }
+
     pub async fn send(&mut self, message: RequestMessage) -> Result<(), Error>
     where
         RequestMessage: Encode,

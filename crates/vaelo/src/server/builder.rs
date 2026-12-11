@@ -996,8 +996,11 @@ mod tests {
         let handle = server.handle();
         let serving = tokio::spawn(server.serve());
         let channel = crate::RpcChannel::grpc(address).build().unwrap();
-        let mut call =
-            channel.client_streaming::<BlobMessage, CountMessage>(&LARGE_GRPC_UPLOAD).start();
+        let mut call = channel
+            .client_streaming::<BlobMessage, CountMessage>(&LARGE_GRPC_UPLOAD)
+            .start()
+            .await
+            .unwrap();
 
         for index in 0..MESSAGES {
             tokio::time::timeout(
@@ -1007,6 +1010,54 @@ mod tests {
             .await
             .unwrap_or_else(|_| panic!("client-streaming send {index} timed out"))
             .unwrap();
+        }
+        let response =
+            tokio::time::timeout(Duration::from_secs(5), call.finish()).await.unwrap().unwrap();
+        assert_eq!(response.into_inner().bytes, (MESSAGES * MESSAGE_SIZE) as u64);
+
+        handle.shutdown();
+        tokio::time::timeout(Duration::from_secs(2), serving).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn grpc_client_streaming_push_flush_applies_backpressure() {
+        const MESSAGES: usize = 200;
+        const MESSAGE_SIZE: usize = 1024;
+        let server = ServerBuilder::new()
+            .rpc_protocols([RpcProtocol::Grpc])
+            .http_versions([])
+            .add_service(LargeStreamingService)
+            .bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let address = server.local_addr();
+        let handle = server.handle();
+        let serving = tokio::spawn(server.serve());
+        let channel = crate::RpcChannel::grpc(address).build().unwrap();
+        let mut call = channel
+            .client_streaming::<BlobMessage, CountMessage>(&LARGE_GRPC_UPLOAD)
+            .start()
+            .await
+            .unwrap();
+
+        for _ in 0..MESSAGES {
+            let message = BlobMessage { data: vec![7; MESSAGE_SIZE] };
+            loop {
+                match call.push(&message) {
+                    Ok(()) => break,
+                    Err(error)
+                        if error
+                            .remote_status()
+                            .is_some_and(|s| s.code() == crate::StatusCode::ResourceExhausted) =>
+                    {
+                        tokio::time::timeout(Duration::from_secs(5), call.flush())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    }
+                    Err(error) => panic!("push failed: {error}"),
+                }
+            }
         }
         let response =
             tokio::time::timeout(Duration::from_secs(5), call.finish()).await.unwrap().unwrap();

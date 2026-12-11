@@ -1034,6 +1034,40 @@ impl GrpcClientSendStream {
         }
     }
 
+    /// Waits until the H2 stream is established.
+    pub(crate) async fn open(&mut self) -> Result<(), Status> {
+        std::future::poll_fn(|context| self.poll_open(context)).await
+    }
+
+    /// Queues one message without waking the connection owner. Fails with
+    /// `ResourceExhausted` when the queue is full; flush and retry.
+    pub(crate) fn push(&mut self, payload: IoBuf) -> Result<(), Status> {
+        if self.finished {
+            return Err(Status::new(
+                StatusCode::FailedPrecondition,
+                "gRPC request stream is already finished",
+            ));
+        }
+        self.h2
+            .as_mut()
+            .expect("request stream is opened before it is handed out")
+            .push_data(payload, false)
+            .map_err(send_stream_status)
+    }
+
+    pub(crate) fn poll_flush(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Status>> {
+        match self.poll_open(context) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(status)) => return Poll::Ready(Err(status)),
+            Poll::Pending => return Poll::Pending,
+        }
+        match self.h2.as_mut().unwrap().poll_flush(context) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(send_stream_status(error))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
     pub(crate) fn poll_finish(
         &mut self,
         context: &mut Context<'_>,
