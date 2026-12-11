@@ -4,6 +4,7 @@
 
 pub mod profile;
 pub(crate) mod rpc_variables;
+pub(crate) mod sched;
 pub(crate) mod time_scheduler;
 pub mod variables;
 

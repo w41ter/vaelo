@@ -15,5 +15,8 @@ tonic = { workspace = true }
 tonic-prost = { workspace = true }
 vaelo = { workspace = true }
 
+[features]
+patched-tokio = ["vaelo/patched-tokio"]
+
 [build-dependencies]
 tonic-prost-build = { workspace = true }

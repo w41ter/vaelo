@@ -169,36 +169,62 @@ impl OnConnected for BrpcOnConnected {
     fn on_connected(&self, connection: Resource<TcpConnection>, socket: Resource<TcpSocket>) {
         let protocol = self.protocol;
         let mode = self.mode;
-        tokio::spawn(async move { read_loop(connection, protocol, socket, mode).await });
+        start_reader(connection, protocol, socket, mode, IoBuf::new());
     }
 }
 
-/// Reads and completes bRPC responses for one connected TCP socket.
+// A non-async entry point keeps the recursive reader future `Send` checkable.
+fn start_reader(
+    connection: Resource<TcpConnection>,
+    protocol: &'static super::BrpcProtocol,
+    socket: Resource<TcpSocket>,
+    mode: BrpcClientConnectionMode,
+    input: IoBuf,
+) {
+    tokio::spawn(read_next_response(connection, protocol, socket, mode, input));
+}
+
+/// Reads one bRPC response, hands the remaining input to a successor reader,
+/// then completes the response on this task.
 ///
-/// The read loop decodes only bRPC protocol metadata. It must not decode the
+/// The reader decodes only bRPC protocol metadata. It must not decode the
 /// typed protobuf response, because the reader has no response type and must
 /// stay cheap enough to serve every call sharing this connection.
+///
+/// At any time exactly one task owns `input`. The successor is published
+/// before `complete`, so the wake of the caller may take the LIFO slot and
+/// push the successor to the stealable queue.
 ///
 /// A valid response whose correlation id no longer maps to an active
 /// `CallContext` is ignored. This covers cancellation, timeout, duplicate
 /// responses, and responses racing with connection failure. Malformed bRPC
 /// frames invalidate the socket.
-async fn read_loop(
+async fn read_next_response(
     connection: Resource<TcpConnection>,
     protocol: &'static super::BrpcProtocol,
     socket: Resource<TcpSocket>,
     mode: BrpcClientConnectionMode,
+    mut input: IoBuf,
 ) {
-    let mut input = IoBuf::new();
     let failure = loop {
         let decode_start = profile::enabled().then(Instant::now);
         match protocol.decode_response(&mut input) {
             Ok(Some(response)) => {
-                complete_response(response, decode_start);
                 if mode == BrpcClientConnectionMode::CloseAfterResponse {
+                    complete_response(response, decode_start);
                     connection.close();
                     return;
                 }
+                // With nothing buffered there is no parsing to hand off: completing
+                // is non-blocking, so keep reading on this task instead of paying
+                // for a successor that would only wait for readiness.
+                if input.is_empty() {
+                    complete_response(response, decode_start);
+                    continue;
+                }
+                start_reader(connection, protocol, socket, mode, input);
+                complete_response(response, decode_start);
+                return;
             }
             Ok(None) => match socket.read_more(&mut input).await {
                 Ok(0) => {
