@@ -234,7 +234,8 @@ async fn check_vaelo_client_streaming_client_to_tonic_server(
     let mut call = channel
         .client_streaming::<EchoRequest, EchoResponse>(&COLLECT_METHOD)
         .timeout(Duration::from_secs(3))
-        .start();
+        .start()
+        .await?;
     for request in requests.clone() {
         call.send(request).await?;
     }
@@ -257,6 +258,7 @@ async fn check_vaelo_bidi_streaming_client_to_tonic_server(
         .bidirectional_streaming::<EchoRequest, EchoResponse>(&CHAT_METHOD)
         .timeout(Duration::from_secs(3))
         .start()
+        .await?
         .into_parts();
     for request in requests.clone() {
         sender.send(request).await?;
@@ -885,7 +887,8 @@ async fn check_empty_messages_and_streams(
     let call = grpc_channel(tonic_address)
         .client_streaming::<EchoRequest, EchoResponse>(&COLLECT_METHOD)
         .timeout(Duration::from_secs(2))
-        .start();
+        .start()
+        .await?;
     let response = call.finish().await?;
     assert!(response.payload.is_empty());
 
@@ -898,6 +901,7 @@ async fn check_empty_messages_and_streams(
         .bidirectional_streaming::<EchoRequest, EchoResponse>(&CHAT_METHOD)
         .timeout(Duration::from_secs(2))
         .start()
+        .await?
         .into_parts();
     sender.finish().await?;
     let mut stream = response.await?.into_inner();
@@ -1582,6 +1586,7 @@ async fn check_client_streaming_observes_early_response(
         .client_streaming::<EchoRequest, EchoResponse>(&COLLECT_METHOD)
         .timeout(Duration::from_secs(1))
         .start()
+        .await?
         .into_parts();
     sender.send(EchoRequest { payload: EARLY_STREAM_RESPONSE_PAYLOAD.to_vec() }).await?;
     let response = tokio::time::timeout(Duration::from_secs(1), response).await??;

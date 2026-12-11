@@ -2955,6 +2955,20 @@ impl H2SendStream {
         payload: IoBuf,
         end_stream: bool,
     ) -> Result<(), SendStreamError> {
+        self.push_data(payload, end_stream)?;
+        self.publish();
+        Ok(())
+    }
+
+    /// Queues DATA without handing the stream to the connection owner. A
+    /// later `publish` or `poll_flush` makes all queued items visible as one
+    /// unit of connection work. The owner may still drain them earlier if the
+    /// stream is already scheduled.
+    pub(crate) fn push_data(
+        &mut self,
+        payload: IoBuf,
+        end_stream: bool,
+    ) -> Result<(), SendStreamError> {
         if self.shared.state.load(Ordering::Acquire) & (STREAM_SEND_CLOSED | STREAM_FAILED) != 0 {
             return Err(SendStreamError::Closed(payload));
         }
@@ -2974,10 +2988,43 @@ impl H2SendStream {
         if end_stream {
             self.shared.state.fetch_or(STREAM_SEND_CLOSED, Ordering::AcqRel);
         }
-        if !self.shared.write_ready.swap(true, Ordering::AcqRel) {
-            connection.publish_ready(self.shared.clone());
-        }
         Ok(())
+    }
+
+    /// Publishes queued items to the connection owner. No-op when empty.
+    pub(crate) fn publish(&self) {
+        if !self.shared.outbound().is_empty()
+            && !self.shared.write_ready.swap(true, Ordering::AcqRel)
+        {
+            self.connection.publish_ready(self.shared.clone());
+        }
+    }
+
+    /// Publishes queued items and completes once the connection owner has
+    /// taken all of them, which is the backpressure point for `push_data`.
+    pub(crate) fn poll_flush(
+        &mut self,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<(), SendStreamError>> {
+        loop {
+            if self.shared.state.load(Ordering::Acquire) & STREAM_FAILED != 0
+                || self.connection.state.load(Ordering::Acquire) == CONNECTION_CLOSED
+            {
+                return Poll::Ready(Err(SendStreamError::Closed(IoBuf::new())));
+            }
+            self.publish();
+            if self.shared.outbound().is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            *self.shared.send_waker.lock().unwrap() = Some(context.waker().clone());
+            self.shared.send_waiting.store(true, Ordering::Release);
+            if self.shared.outbound().is_empty() {
+                self.shared.send_waiting.store(false, Ordering::Release);
+                self.shared.send_waker.lock().unwrap().take();
+                continue;
+            }
+            return Poll::Pending;
+        }
     }
 
     pub(crate) fn poll_send_data(

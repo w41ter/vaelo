@@ -170,14 +170,6 @@ impl<Response> CallHandle<Response> {
             marker: std::marker::PhantomData,
         }
     }
-
-    pub(crate) fn ready_error(method: &'static MethodDescriptor, status: Status) -> Self {
-        Self {
-            state: RpcCallState::Ready(Some(status)),
-            variables: Some(rpc_variables::client_method(method).start_call()),
-            marker: std::marker::PhantomData,
-        }
-    }
 }
 
 impl<Response> CallHandle<Response>

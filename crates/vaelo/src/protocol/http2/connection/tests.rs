@@ -810,6 +810,50 @@ async fn idle_submitter_opens_stream_and_writes_data_inline() {
     assert_eq!(data.payload.chunks().flatten().copied().collect::<Vec<_>>(), b"hello");
 }
 
+#[tokio::test]
+async fn pushed_data_stays_queued_until_flush_then_leaves_together() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = TcpStream::connect(address).await.unwrap();
+    let (mut peer, _) = listener.accept().await.unwrap();
+    let socket = TcpSocket::resource_pool()
+        .acquire_with_init(|| TcpSocket::new(TcpTransport::new(client)))
+        .unwrap();
+    let connection = H2Connection::new(super::ConnectionRole::Client, socket);
+
+    let (mut send, _recv) = connection.open_stream().await.unwrap().split();
+    send.send_headers(request_headers(), false).unwrap_or_else(|_| panic!("send headers failed"));
+    let mut head = vec![0; CLIENT_HANDSHAKE_SIZE + 9 + 3];
+    tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut head))
+        .await
+        .unwrap()
+        .unwrap();
+
+    for body in [b"a", b"b", b"c"] {
+        send.push_data(payload(body), false).unwrap_or_else(|_| panic!("push failed"));
+    }
+    let mut byte = [0; 1];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), peer.read_exact(&mut byte)).await.is_err(),
+        "pushed data must not reach the wire before flush"
+    );
+
+    std::future::poll_fn(|cx| send.poll_flush(cx)).await.unwrap_or_else(|_| panic!("flush"));
+    let mut wire = vec![0; 3 * (9 + 1)];
+    tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut wire))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut input = payload(&wire);
+    for expected in *b"abc" {
+        let data = frame::decode(&mut input, super::super::frame::DEFAULT_MAX_FRAME_SIZE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(data.header.kind, FrameKind::Data);
+        assert_eq!(flatten(&data.payload), [expected]);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_stream_writers_are_combined_without_corrupting_frames() {
     const STREAMS: usize = 32;
