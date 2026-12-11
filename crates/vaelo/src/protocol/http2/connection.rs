@@ -123,7 +123,6 @@ pub(crate) struct H2Connection {
     state: AtomicU8,
     owner: AtomicBool,
     notified: AtomicBool,
-    yield_requested: AtomicBool,
     write_waiting: AtomicBool,
     read_ready: AtomicBool,
     driver_notify: Notify,
@@ -665,7 +664,6 @@ impl H2Connection {
                 state: AtomicU8::new(CONNECTION_OPEN),
                 owner: AtomicBool::new(false),
                 notified: AtomicBool::new(true),
-                yield_requested: AtomicBool::new(false),
                 write_waiting: AtomicBool::new(false),
                 read_ready: AtomicBool::new(input_ready),
                 driver_notify: Notify::new(),
@@ -916,7 +914,6 @@ impl H2Connection {
                 }
             }
             DriveOutcome::More => {
-                connection.yield_requested.store(true, Ordering::Release);
                 // `More` may be caused solely by bytes left in write_batch,
                 // which is owner-private and therefore invisible to
                 // has_immediate_work(). Publish an explicit drive signal.
@@ -2428,10 +2425,6 @@ impl H2Connection {
 
             if accept && let Some(stream) = connection.try_accept_stream() {
                 return Some(stream);
-            }
-
-            if connection.yield_requested.swap(false, Ordering::AcqRel) {
-                tokio::task::yield_now().await;
             }
 
             // Once a write reports WouldBlock, queued stream work is not

@@ -5,6 +5,7 @@ use std::io::{IoSlice, IoSliceMut};
 use std::net::{Shutdown, SocketAddr};
 
 use socket2::SockRef;
+use tokio::io::Interest;
 use tokio::net::TcpStream;
 
 use crate::Transport;
@@ -53,7 +54,27 @@ impl TcpTransport {
 impl Transport for TcpTransport {
     #[inline]
     fn try_read_vectored(&self, destination: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
-        self.stream.try_read_vectored(destination)
+        // `try_read_vectored` keeps readiness set after a successful read. A
+        // short read means the socket is drained, so clear readiness ourselves
+        // (as tokio's `poll_read` does); otherwise the next `readable()` returns
+        // immediately and costs a wasted `readv` that fails with EAGAIN. Tokio
+        // ignores the clear if a newer readiness event arrived in the meantime.
+        let capacity: usize = destination.iter().map(|slice| slice.len()).sum();
+        let mut read = 0;
+        let result = self.stream.try_io(Interest::READABLE, || {
+            read = self.stream.try_read_vectored(destination)?;
+            // Zero is EOF and must stay observable by the next read.
+            if read != 0 && read < capacity {
+                Err(io::ErrorKind::WouldBlock.into())
+            } else {
+                Ok(())
+            }
+        });
+        match result {
+            Ok(()) => Ok(read),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && read != 0 => Ok(read),
+            Err(error) => Err(error),
+        }
     }
 
     #[inline]
