@@ -195,7 +195,7 @@ impl CallContext {
             variables.finish(status_code);
         }
         if let Some(waker) = waker {
-            waker.wake();
+            crate::runtime::sched::wake_lifo(waker);
         }
         if let Some(notifier) = notifier {
             (notifier.notify)(notifier.token);

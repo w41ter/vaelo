@@ -27,6 +27,10 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tokio-stream = { workspace = true, features = ["time"] }
 vaelo-derive = { workspace = true }
 
+[features]
+# Use `spawn_continuation` / `wake_lifo` from `patches/tokio-lifo.patch`.
+patched-tokio = []
+
 [dev-dependencies]
 criterion = "0.5"
 
