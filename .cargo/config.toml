@@ -1,2 +1,5 @@
 [alias]
 xtask = "run --quiet --locked --package vaelo-xtask --"
+
+[net]
+git-fetch-with-cli = true

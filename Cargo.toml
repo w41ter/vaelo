@@ -12,6 +12,9 @@ members = [
 ]
 resolver = "3"
 
+[patch.crates-io]
+tokio = { git = "ssh://git@github.com/w41ter/tokio.git", rev = "d032710c6f14b5b29c8dbc9110dbc22747df3b45" }
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"

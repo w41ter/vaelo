@@ -165,8 +165,9 @@ def main():
     parser.add_argument("--repeat", type=positive)
     parser.add_argument("--iters", type=positive)
     parser.add_argument("--warmup", type=positive)
-    parser.add_argument("--threads", type=positive)
-    parser.add_argument("--server-threads", type=positive)
+    parser.add_argument("--client-workers", type=positive)
+    parser.add_argument("--server-workers", type=positive)
+    parser.add_argument("--concurrency", type=positive)
     parser.add_argument("--window", type=positive)
     parser.add_argument("--timeout-ms", type=positive)
     parser.add_argument("--timeout", type=positive, default=600,
@@ -196,7 +197,8 @@ def main():
         if not suite_path.is_file():
             parser.error(f"unknown performance suite: {args.suite}")
         suite = load_suite(suite_path, cases)
-        for field in ("repeat", "iters", "warmup", "threads", "server_threads", "window", "timeout_ms"):
+        for field in ("repeat", "iters", "warmup", "client_workers", "server_workers",
+                      "concurrency", "window", "timeout_ms"):
             if getattr(args, field) is None:
                 setattr(args, field, suite[field])
         if args.case and args.case not in {case["id"] for case in cases}:
@@ -290,8 +292,8 @@ def main():
         benchmarks = [s for s in steps if s["metrics"]]
         if benchmarks:
             lines += ["", "## Loopback performance", "",
-                      f"{args.threads} client workers, {args.server_threads} server workers; "
-                      f"{args.warmup} warmup calls per worker. "
+                      f"{args.client_workers} client workers, {args.server_workers} server workers, "
+                      f"{args.concurrency} client tasks; {args.warmup} total warmup calls. "
                       "Only successful-call latency is summarized; zero-error runs pass. "
                       "Per-run p99 values below are not a pooled percentile.", "",
                       "| Case | Run | Status | Throughput | CPU ns/op | p50 | p99 | Errors |",
@@ -339,7 +341,8 @@ def main():
     if args.profile in ("check", "interop", "all"):
         run("interop", cargo("run", "-p", "grpc-interop", "--locked"))
     if args.profile in ("perf", "all"):
-        if run("perf-build", cargo("build", "-p", "vaelo-perf", "--release", "--locked")):
+        if run("perf-build", cargo("build", "-p", "vaelo-perf", "--release", "--locked",
+                                   "--features", "patched-tokio")):
             # Ask Cargo for the actual target directory, including local configuration overrides.
             info = json.loads(capture(cargo("metadata", "--format-version", "1", "--no-deps", "--locked")))
             binary = str(Path(info["target_directory"]) / "release" / "vaelo-perf")
@@ -352,13 +355,14 @@ def main():
                     name = f"{protocol}-{case['id']}-{connections}-run{repeat}"
                     command = [binary, "--protocol", protocol, "--scenario", scenario,
                                "--payload-size", str(request_size), "--response-size", str(response_size),
-                               "--connections", connections, "--threads", str(args.threads),
-                               "--server-threads", str(args.server_threads), "--iters", str(args.iters),
+                               "--connections", connections, "--client-workers", str(args.client_workers),
+                               "--server-workers", str(args.server_workers),
+                               "--concurrency", str(args.concurrency), "--iters", str(args.iters),
                                "--window", str(args.window), "--warmup", str(args.warmup),
                                "--timeout-ms", str(args.timeout_ms)]
                     if args.diagnostic:
                         command += ["--log-level", "debug"]
-                    run(name, command, expected_operations=args.iters * args.threads)
+                    run(name, command, expected_operations=args.iters)
     write_report()
     print(f"Report: {out / 'report.md'}", flush=True)
     return int(any(step["status"] != "PASS" for step in steps))

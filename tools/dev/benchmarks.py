@@ -55,8 +55,8 @@ def load_cases(path):
 
 def load_suite(path, cases):
     suite = json.loads(path.read_text())
-    required = {"name", "cases", "repeat", "iters", "warmup", "threads",
-                "server_threads", "window", "timeout_ms"}
+    required = {"name", "cases", "repeat", "iters", "warmup", "client_workers",
+                "server_workers", "concurrency", "window", "timeout_ms"}
     if not isinstance(suite, dict) or set(suite) != required:
         raise ValueError(f"suite fields must be {', '.join(sorted(required))}")
     if suite["name"] != path.stem:

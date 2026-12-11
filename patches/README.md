@@ -12,22 +12,22 @@ local queue.
 
 The existing `MAX_LIFO_POLLS_PER_TICK` cap still applies.
 
-## Using it in a binary
+## Using it in this workspace
 
 ```sh
-cp -R ~/.cargo/registry/src/*/tokio-1.53.1 vendor/tokio
-patch -p1 -d vendor/tokio < patches/tokio-lifo.patch
+cargo check -p vaelo-perf --features patched-tokio --locked
 ```
 
-```toml
-# binary workspace Cargo.toml
-[patch.crates-io]
-tokio = { path = "vendor/tokio" }
+The root `Cargo.toml` redirects the crates.io dependency to the pinned
+`w41ter/tokio` commit that contains this patch. The fork is based on Tokio
+1.54.x and keeps the patch history separate from this repository.
 
-[dependencies]
-vaelo = { ..., features = ["patched-tokio"] }
+The perf verification entry point enables the feature automatically:
+
+```sh
+cargo xtask perf run --suite quick --offline
 ```
 
-Enable `patched-tokio` only together with the patch. Without the feature vaelo
-falls back to `Waker::wake`, which is correct but keeps stock
-LIFO behavior.
+Other binaries can opt into `patched-tokio` through their dependency features.
+Without the feature vaelo falls back to `Waker::wake`, which is correct but
+keeps stock LIFO behavior.

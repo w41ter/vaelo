@@ -125,15 +125,16 @@ struct Config {
     connections: ConnectionPlan,
     server: ServerTarget,
     listen: SocketAddr,
-    threads: usize,
-    iters_per_thread: usize,
+    client_workers: usize,
+    concurrency: usize,
+    iterations: usize,
     window: usize,
     payload_size: usize,
     response_size: Option<usize>,
     warmup: usize,
     timeout: Option<Duration>,
     server_delay: Duration,
-    server_threads: usize,
+    server_workers: usize,
     profile_sample: u64,
     coalesce_small_frames: bool,
     count_allocations: bool,
@@ -215,7 +216,7 @@ impl RegisterService for EchoService {
 }
 
 #[derive(Debug)]
-struct ThreadReport {
+struct TaskReport {
     operations: usize,
     errors: usize,
     warmup_errors: usize,
@@ -279,7 +280,7 @@ impl Config {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "-h" | "--help" => {
-                    config.threads = 0;
+                    config.client_workers = 0;
                     return Ok(config);
                 }
                 "--mode" => config.mode = parse_mode(&next_value(&arg, &mut args)?)?,
@@ -290,8 +291,9 @@ impl Config {
                 }
                 "--server" => config.server = parse_server(&next_value(&arg, &mut args)?)?,
                 "--listen" => config.listen = next_value(&arg, &mut args)?.parse()?,
-                "--threads" => config.threads = parse_usize(&arg, &mut args)?,
-                "--iters" => config.iters_per_thread = parse_usize(&arg, &mut args)?,
+                "--client-workers" => config.client_workers = parse_usize(&arg, &mut args)?,
+                "--concurrency" => config.concurrency = parse_usize(&arg, &mut args)?,
+                "--iters" => config.iterations = parse_usize(&arg, &mut args)?,
                 "--window" => config.window = parse_usize(&arg, &mut args)?,
                 "--payload-size" => config.payload_size = parse_usize(&arg, &mut args)?,
                 "--response-size" => config.response_size = Some(parse_usize(&arg, &mut args)?),
@@ -302,7 +304,7 @@ impl Config {
                 "--server-delay-us" => {
                     config.server_delay = Duration::from_micros(parse_u64(&arg, &mut args)?)
                 }
-                "--server-threads" => config.server_threads = parse_usize(&arg, &mut args)?,
+                "--server-workers" => config.server_workers = parse_usize(&arg, &mut args)?,
                 "--profile-sample" => config.profile_sample = parse_u64(&arg, &mut args)?,
                 "--coalesce-small-frames" => config.coalesce_small_frames = true,
                 "--count-allocations" => config.count_allocations = true,
@@ -318,8 +320,8 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), Box<dyn Error>> {
-        if self.server_threads == 0 {
-            return Err("--server-threads must be greater than zero".into());
+        if self.server_workers == 0 {
+            return Err("--server-workers must be greater than zero".into());
         }
         if self.mode == RunMode::Client && matches!(self.server, ServerTarget::Local) {
             return Err("--mode client requires --server HOST:PORT".into());
@@ -327,14 +329,21 @@ impl Config {
         if self.mode == RunMode::Server {
             return Ok(());
         }
-        if self.threads == 0 {
-            return Err("--threads must be greater than zero".into());
+        if self.client_workers == 0 {
+            return Err("--client-workers must be greater than zero".into());
         }
-        if self.iters_per_thread == 0 {
+        if self.concurrency == 0 {
+            return Err("--concurrency must be greater than zero".into());
+        }
+        if self.iterations == 0 {
             return Err("--iters must be greater than zero".into());
         }
-        if self.count_allocations && self.threads != 1 {
-            return Err("--count-allocations requires --threads 1 for an unambiguous delta".into());
+        if self.count_allocations && (self.client_workers != 1 || self.concurrency != 1) {
+            return Err(
+                "--count-allocations requires --client-workers 1 and --concurrency 1 for an \
+                 unambiguous delta"
+                    .into(),
+            );
         }
         if self.window == 0 {
             return Err("--window must be greater than zero".into());
@@ -360,7 +369,7 @@ impl Config {
     }
 
     fn help_requested(&self) -> bool {
-        self.threads == 0
+        self.client_workers == 0
     }
 }
 
@@ -373,15 +382,16 @@ impl Default for Config {
             connections: ConnectionPlan::Single,
             server: ServerTarget::Local,
             listen: "127.0.0.1:8002".parse().expect("default listen address is valid"),
-            threads: std::thread::available_parallelism().map_or(1, usize::from),
-            iters_per_thread: 1_000_000,
+            client_workers: std::thread::available_parallelism().map_or(1, usize::from),
+            concurrency: std::thread::available_parallelism().map_or(1, usize::from),
+            iterations: 1_000_000,
             window: 8,
             payload_size: 16,
             response_size: None,
             warmup: 1_000,
             timeout: None,
             server_delay: Duration::ZERO,
-            server_threads: std::thread::available_parallelism().map_or(1, usize::from),
+            server_workers: std::thread::available_parallelism().map_or(1, usize::from),
             profile_sample: 0,
             coalesce_small_frames: false,
             count_allocations: false,
@@ -404,7 +414,7 @@ fn run_local_mode(config: Config) -> Result<(), Box<dyn Error>> {
 
     print_run_header(&config, address);
 
-    let reports = run_client_threads(config.clone(), address)?;
+    let reports = run_client_tasks(config.clone(), address)?;
     if print_summary(&config, reports) != 0 {
         return Err("one or more measured RPCs failed".into());
     }
@@ -420,7 +430,7 @@ fn run_client_mode(config: Config) -> Result<(), Box<dyn Error>> {
         unreachable!("validated by Config::validate")
     };
     print_run_header(&config, address);
-    let reports = run_client_threads(config.clone(), address)?;
+    let reports = run_client_tasks(config.clone(), address)?;
     if print_summary(&config, reports) != 0 {
         return Err("one or more measured RPCs failed".into());
     }
@@ -433,7 +443,7 @@ fn run_server_mode(config: Config) -> Result<(), Box<dyn Error>> {
     println!("protocol: {:?}", config.protocol);
     println!("listen: {}", config.listen);
     println!("server delay: {}", format_duration(config.server_delay));
-    println!("server threads: {}", config.server_threads);
+    println!("server workers: {}", config.server_workers);
     println!("profile sample: {}", config.profile_sample);
     println!("coalesce small frames: {}", config.coalesce_small_frames);
     run_foreground_server(&config)
@@ -444,12 +454,12 @@ fn configure_profile(config: &Config) {
     vaelo::__private::profile::configure_coalesce_small_frames(config.coalesce_small_frames);
 }
 
-fn run_client_threads(
+fn run_client_tasks(
     config: Config,
     address: SocketAddr,
-) -> Result<Vec<ThreadReport>, Box<dyn Error>> {
+) -> Result<Vec<TaskReport>, Box<dyn Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(config.threads)
+        .worker_threads(config.client_workers)
         .enable_all()
         .build()?;
     let started = Instant::now();
@@ -458,20 +468,22 @@ fn run_client_threads(
             let shared = (config.connections == ConnectionPlan::Single)
                 .then(|| rpc_channel(config.protocol, address, config.connections, 0));
             let mut joins = JoinSet::new();
-            for thread_index in 0..config.threads {
+            for task_index in 0..config.concurrency {
                 let thread_config = config.clone();
                 let channel = shared.clone().unwrap_or_else(|| {
                     rpc_channel(
                         thread_config.protocol,
                         address,
                         thread_config.connections,
-                        thread_index,
+                        task_index,
                     )
                 });
-                joins.spawn(run_client_worker(thread_config, channel));
+                let iterations = split_work(config.iterations, config.concurrency, task_index);
+                let warmup = split_work(config.warmup, config.concurrency, task_index);
+                joins.spawn(run_client_worker(thread_config, channel, iterations, warmup));
             }
 
-            let mut reports = Vec::with_capacity(config.threads);
+            let mut reports = Vec::with_capacity(config.concurrency);
             while let Some(result) = joins.join_next().await {
                 reports
                     .push(result.map_err(|error| format!("client workload panicked: {error}"))??);
@@ -490,13 +502,15 @@ fn run_client_threads(
 async fn run_client_worker(
     config: Config,
     channel: RpcChannel,
-) -> Result<ThreadReport, Box<dyn Error + Send + Sync>> {
+    iterations: usize,
+    warmup: usize,
+) -> Result<TaskReport, Box<dyn Error + Send + Sync>> {
     let payload = make_payload(config.payload_size);
     let response_size = config.response_size.unwrap_or(config.payload_size);
     let expected = make_payload(response_size);
 
     let mut warmup_errors = 0;
-    for _ in 0..config.warmup {
+    for _ in 0..warmup {
         if echo_once(
             channel.clone(),
             payload.clone(),
@@ -521,15 +535,8 @@ async fn run_client_worker(
 
     let mut report = match config.scenario {
         Scenario::PingPong => {
-            run_ping_pong(
-                channel,
-                payload,
-                expected,
-                response_size,
-                config.iters_per_thread,
-                config.timeout,
-            )
-            .await?
+            run_ping_pong(channel, payload, expected, response_size, iterations, config.timeout)
+                .await?
         }
         Scenario::Window | Scenario::Deadline => {
             run_windowed(
@@ -537,7 +544,7 @@ async fn run_client_worker(
                 payload,
                 expected,
                 response_size,
-                config.iters_per_thread,
+                iterations,
                 config.window,
                 config.timeout,
             )
@@ -561,7 +568,7 @@ async fn run_ping_pong(
     response_size: usize,
     iterations: usize,
     timeout: Option<Duration>,
-) -> Result<ThreadReport, Box<dyn Error + Send + Sync>> {
+) -> Result<TaskReport, Box<dyn Error + Send + Sync>> {
     let started = Instant::now();
     let mut errors = 0;
     let mut success_latencies = Vec::with_capacity(iterations);
@@ -582,7 +589,7 @@ async fn run_ping_pong(
         }
     }
 
-    Ok(ThreadReport {
+    Ok(TaskReport {
         operations: iterations,
         errors,
         warmup_errors: 0,
@@ -603,7 +610,7 @@ async fn run_windowed(
     iterations: usize,
     window: usize,
     timeout: Option<Duration>,
-) -> Result<ThreadReport, Box<dyn Error + Send + Sync>> {
+) -> Result<TaskReport, Box<dyn Error + Send + Sync>> {
     let started = Instant::now();
     let mut errors = 0;
     let mut launched = 0;
@@ -650,7 +657,7 @@ async fn run_windowed(
     }
     debug_assert_eq!(completed, iterations);
 
-    Ok(ThreadReport {
+    Ok(TaskReport {
         operations: iterations,
         errors,
         warmup_errors: 0,
@@ -794,13 +801,13 @@ fn tonic_status(status: TonicStatus) -> Status {
 fn start_local_server(config: &Config) -> Result<LocalServer, Box<dyn Error>> {
     let (address_sender, address_receiver) = mpsc::sync_channel(1);
     let (stop_sender, stop_receiver) = mpsc::channel();
-    let server_threads = config.server_threads;
+    let server_workers = config.server_workers;
     let protocol = config.protocol;
     let delay = config.server_delay;
 
     let thread = thread::spawn(move || {
         let result =
-            run_local_server(server_threads, protocol, delay, address_sender, stop_receiver);
+            run_local_server(server_workers, protocol, delay, address_sender, stop_receiver);
         if let Err(error) = result {
             eprintln!("local perf server failed: {error}");
         }
@@ -811,14 +818,14 @@ fn start_local_server(config: &Config) -> Result<LocalServer, Box<dyn Error>> {
 }
 
 fn run_local_server(
-    server_threads: usize,
+    server_workers: usize,
     protocol: ProtocolChoice,
     delay: Duration,
     address_sender: SyncSender<Result<SocketAddr, String>>,
     stop_receiver: mpsc::Receiver<()>,
 ) -> Result<(), Box<dyn Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(server_threads)
+        .worker_threads(server_workers)
         .enable_all()
         .build()?;
 
@@ -909,7 +916,7 @@ fn run_local_server(
 
 fn run_foreground_server(config: &Config) -> Result<(), Box<dyn Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(config.server_threads)
+        .worker_threads(config.server_workers)
         .enable_all()
         .build()?;
 
@@ -998,21 +1005,22 @@ fn print_run_header(config: &Config, address: SocketAddr) {
     println!("scenario: {:?}", config.scenario);
     println!("connections: {:?}", config.connections);
     println!("server: {address}");
-    println!("threads: {}", config.threads);
-    println!("iters/thread: {}", config.iters_per_thread);
-    println!("window/thread: {}", config.window);
+    println!("client workers: {}", config.client_workers);
+    println!("concurrency: {}", config.concurrency);
+    println!("iterations: {}", config.iterations);
+    println!("window/task: {}", config.window);
     println!("payload bytes: {}", config.payload_size);
     println!("response bytes: {}", config.response_size.unwrap_or(config.payload_size));
-    println!("warmup/thread: {}", config.warmup);
+    println!("warmup: {}", config.warmup);
     println!("timeout: {}", config.timeout.map_or_else(|| "none".to_owned(), format_duration));
     println!("server delay: {}", format_duration(config.server_delay));
-    println!("server threads: {}", config.server_threads);
+    println!("server workers: {}", config.server_workers);
     println!("profile sample: {}", config.profile_sample);
     println!("coalesce small frames: {}", config.coalesce_small_frames);
     println!("count allocations: {}", config.count_allocations);
 }
 
-fn print_summary(config: &Config, mut reports: Vec<ThreadReport>) -> usize {
+fn print_summary(config: &Config, mut reports: Vec<TaskReport>) -> usize {
     let operations = reports.iter().map(|report| report.operations).sum::<usize>();
     let errors = reports.iter().map(|report| report.errors).sum::<usize>();
     let warmup_errors = reports.iter().map(|report| report.warmup_errors).sum::<usize>();
@@ -1141,6 +1149,12 @@ fn elapsed_nanos(started: Instant) -> u64 {
     started.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }
 
+fn split_work(total: usize, tasks: usize, task_index: usize) -> usize {
+    let base = total / tasks;
+    let remainder = total % tasks;
+    base + usize::from(task_index < remainder)
+}
+
 fn parse_mode(value: &str) -> Result<RunMode, Box<dyn Error>> {
     match value {
         "local" => Ok(RunMode::Local),
@@ -1230,7 +1244,8 @@ OPTIONS:
   --connections single|tagged|short
   --server local|HOST:PORT
   --listen HOST:PORT
-  --threads N
+  --client-workers N
+  --concurrency N
   --iters N
   --window N
   --payload-size BYTES
@@ -1238,19 +1253,19 @@ OPTIONS:
   --warmup N
   --timeout-ms MS
   --server-delay-us US
-  --server-threads N
+  --server-workers N
   --profile-sample N
   --log-level off|error|warn|info|debug|trace
   --coalesce-small-frames
   --count-allocations
 
 EXAMPLES:
-  cargo run -p vaelo-perf --release -- --scenario ping-pong --threads 8 --iters 1000000
-  cargo run -p vaelo-perf --release -- --mode server --listen 127.0.0.1:8002 --server-threads 8
-  cargo run -p vaelo-perf --release -- --mode client --server 127.0.0.1:8002 --threads 8 --iters 1000000
+  cargo run -p vaelo-perf --release -- --scenario ping-pong --client-workers 8 --concurrency 32 --iters 1000000
+  cargo run -p vaelo-perf --release -- --mode server --listen 127.0.0.1:8002 --server-workers 8
+  cargo run -p vaelo-perf --release -- --mode client --server 127.0.0.1:8002 --client-workers 8 --concurrency 32 --iters 1000000
   cargo run -p vaelo-perf --release -- --scenario ping-pong --profile-sample 100
   cargo run -p vaelo-perf --release -- --scenario ping-pong --coalesce-small-frames
-  cargo run -p vaelo-perf --release -- --scenario window --threads 8 --window 16 --connections tagged
+  cargo run -p vaelo-perf --release -- --scenario window --client-workers 8 --concurrency 32 --window 16 --connections tagged
   cargo run -p vaelo-perf --release -- --scenario deadline --timeout-ms 1 --server-delay-us 5000
 "
 }

@@ -1,1 +1,1 @@
-{"name":"quick","cases":["latency-small","throughput-small","throughput-64k"],"repeat":1,"iters":1000,"warmup":100,"threads":2,"server_threads":2,"window":16,"timeout_ms":5000}
+{"name":"quick","cases":["latency-small","throughput-small","throughput-64k"],"repeat":1,"iters":2000,"warmup":200,"client_workers":2,"server_workers":2,"concurrency":2,"window":16,"timeout_ms":5000}

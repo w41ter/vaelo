@@ -54,7 +54,8 @@ class ScenarioTests(unittest.TestCase):
 
     def test_suite_validates_case_names_and_positive_limits(self):
         suite = {"name": "quick", "cases": ["large"], "repeat": 1, "iters": 10,
-                 "warmup": 1, "threads": 1, "server_threads": 1, "window": 1,
+                 "warmup": 1, "client_workers": 1, "server_workers": 1,
+                 "concurrency": 1, "window": 1,
                  "timeout_ms": 100}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "quick.json"
