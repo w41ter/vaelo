@@ -28,6 +28,7 @@ tokio-stream = { workspace = true, features = ["time"] }
 vaelo-derive = { workspace = true }
 
 [features]
+default = ["patched-tokio"]
 # Use `spawn_continuation` / `wake_lifo` from `patches/tokio-lifo.patch`.
 patched-tokio = []
 

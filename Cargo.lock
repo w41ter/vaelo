@@ -1106,7 +1106,7 @@ dependencies = [
 [[package]]
 name = "tokio"
 version = "1.54.1"
-source = "git+ssh://git@github.com/w41ter/tokio.git?rev=d032710c6f14b5b29c8dbc9110dbc22747df3b45#d032710c6f14b5b29c8dbc9110dbc22747df3b45"
+source = "git+https://github.com/w41ter/tokio.git?rev=d032710c6f14b5b29c8dbc9110dbc22747df3b45#d032710c6f14b5b29c8dbc9110dbc22747df3b45"
 dependencies = [
  "bytes",
  "libc",
@@ -1369,6 +1369,7 @@ name = "vaelo-perf"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "libc",
  "log",
  "prost",
  "tokio",

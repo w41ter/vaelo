@@ -15,7 +15,11 @@ tonic = { workspace = true }
 tonic-prost = { workspace = true }
 vaelo = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [features]
+default = ["patched-tokio"]
 patched-tokio = ["vaelo/patched-tokio"]
 
 [build-dependencies]

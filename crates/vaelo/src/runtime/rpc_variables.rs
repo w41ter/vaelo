@@ -2,6 +2,7 @@
 
 //! RPC and transport variables built from runtime variable primitives.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -12,6 +13,11 @@ use crate::{MethodDescriptor, StatusCode};
 static METHOD_VARIABLES: LazyLock<Mutex<HashMap<MethodVariableKey, Arc<RpcMethodVariables>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static TRANSPORT_VARIABLES: LazyLock<TransportVariables> = LazyLock::new(TransportVariables::new);
+
+thread_local! {
+    static CLIENT_METHOD_VARIABLES: RefCell<HashMap<usize, Arc<RpcMethodVariables>>> =
+        RefCell::new(HashMap::new());
+}
 
 #[derive(Debug)]
 pub(crate) struct RpcMethodVariables {
@@ -242,8 +248,14 @@ pub(crate) fn server_method(descriptor: &'static MethodDescriptor) -> Arc<RpcMet
     method_variables(RpcSide::Server, descriptor)
 }
 
-pub(crate) fn client_method(descriptor: &'static MethodDescriptor) -> Arc<RpcMethodVariables> {
-    method_variables(RpcSide::Client, descriptor)
+pub(crate) fn start_client_call(descriptor: &'static MethodDescriptor) -> RpcCallGuard {
+    CLIENT_METHOD_VARIABLES.with(|variables| {
+        variables
+            .borrow_mut()
+            .entry(descriptor as *const MethodDescriptor as usize)
+            .or_insert_with(|| method_variables(RpcSide::Client, descriptor))
+            .start_call()
+    })
 }
 
 pub(crate) fn transport() -> &'static TransportVariables {

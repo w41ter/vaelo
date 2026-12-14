@@ -42,27 +42,29 @@ where
 /// A method call whose concrete protobuf request and response types are hidden.
 pub struct ServerCall {
     future: BoxServerFuture,
+    guard: Option<RpcCallGuard>,
 }
 
 impl ServerCall {
     pub fn new(future: impl Future<Output = ServerResponse> + Send + 'static) -> Self {
-        Self { future: Box::pin(future) }
+        Self { future: Box::pin(future), guard: None }
     }
 
-    pub async fn finish(self) -> ServerResponse {
-        self.future.await
+    pub async fn finish(mut self) -> ServerResponse {
+        std::future::poll_fn(|context| self.poll(context)).await
     }
 
     pub(crate) fn poll(&mut self, context: &mut Context<'_>) -> Poll<ServerResponse> {
-        self.future.as_mut().poll(context)
+        let response = std::task::ready!(self.future.as_mut().poll(context));
+        if let Some(guard) = self.guard.take() {
+            guard.finish(response.status.as_ref().map(Status::code));
+        }
+        Poll::Ready(response)
     }
 
-    fn recorded(self, guard: RpcCallGuard) -> Self {
-        Self::new(async move {
-            let response = self.finish().await;
-            guard.finish(response.status.as_ref().map(Status::code));
-            response
-        })
+    fn recorded(mut self, guard: RpcCallGuard) -> Self {
+        self.guard = Some(guard);
+        self
     }
 
     pub(super) fn failed(status: Status) -> Self {

@@ -166,7 +166,7 @@ impl<Response> CallHandle<Response> {
     ) -> Self {
         Self {
             state: RpcCallState::StreamingUnary { recv, metadata: None, payload: None },
-            variables: Some(rpc_variables::client_method(method).start_call()),
+            variables: Some(rpc_variables::start_client_call(method)),
             marker: std::marker::PhantomData,
         }
     }
@@ -246,7 +246,7 @@ where
     Request: Encode,
     Response: Decode + Default,
 {
-    let variables = rpc_variables::client_method(method).start_call();
+    let variables = rpc_variables::start_client_call(method);
     let result = match method.kind {
         MethodKind::Unary => match channel.wire_protocol() {
             Protocol::Brpc => super::brpc::start_owned(channel, method, request, connection_tag),

@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::error::Error;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, SyncSender};
 use std::time::{Duration, Instant};
@@ -12,6 +13,7 @@ use std::{fmt, thread};
 
 use bytes::{BufMut, Bytes};
 use prost::Message;
+use tokio::sync::Barrier;
 use tokio::task::JoinSet;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request as TonicRequest, Response as TonicResponse, Status as TonicStatus};
@@ -23,6 +25,9 @@ use vaelo::{
     ConnectionMode, IoBufBuilder, Request, Response, RpcChannel as VaeloChannel, ServerBuilder,
     Status, http,
 };
+
+mod worker_cpu;
+use worker_cpu::WorkerCpu;
 
 static ECHO_METHOD: MethodDescriptor =
     MethodDescriptor::new("perf.EchoService", "Echo", MethodKind::Unary, Idempotency::Idempotent);
@@ -231,6 +236,7 @@ struct TaskReport {
 #[derive(Debug)]
 struct LocalServer {
     address: SocketAddr,
+    cpu: WorkerCpu,
     stop: Option<mpsc::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -414,7 +420,8 @@ fn run_local_mode(config: Config) -> Result<(), Box<dyn Error>> {
 
     print_run_header(&config, address);
 
-    let reports = run_client_tasks(config.clone(), address)?;
+    let reports =
+        run_client_tasks(config.clone(), address, local_server.as_ref().map(|server| &server.cpu))?;
     if print_summary(&config, reports) != 0 {
         return Err("one or more measured RPCs failed".into());
     }
@@ -430,7 +437,7 @@ fn run_client_mode(config: Config) -> Result<(), Box<dyn Error>> {
         unreachable!("validated by Config::validate")
     };
     print_run_header(&config, address);
-    let reports = run_client_tasks(config.clone(), address)?;
+    let reports = run_client_tasks(config.clone(), address, None)?;
     if print_summary(&config, reports) != 0 {
         return Err("one or more measured RPCs failed".into());
     }
@@ -457,17 +464,16 @@ fn configure_profile(config: &Config) {
 fn run_client_tasks(
     config: Config,
     address: SocketAddr,
+    server_cpu: Option<&WorkerCpu>,
 ) -> Result<Vec<TaskReport>, Box<dyn Error>> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(config.client_workers)
-        .enable_all()
-        .build()?;
+    let (runtime, client_cpu) = WorkerCpu::runtime(config.client_workers)?;
     let started = Instant::now();
     let reports = runtime
         .block_on(async {
             let shared = (config.connections == ConnectionPlan::Single)
                 .then(|| rpc_channel(config.protocol, address, config.connections, 0));
             let mut joins = JoinSet::new();
+            let ready = Arc::new(Barrier::new(config.concurrency + 1));
             for task_index in 0..config.concurrency {
                 let thread_config = config.clone();
                 let channel = shared.clone().unwrap_or_else(|| {
@@ -480,13 +486,29 @@ fn run_client_tasks(
                 });
                 let iterations = split_work(config.iterations, config.concurrency, task_index);
                 let warmup = split_work(config.warmup, config.concurrency, task_index);
-                joins.spawn(run_client_worker(thread_config, channel, iterations, warmup));
+                joins.spawn(run_client_worker(
+                    thread_config,
+                    channel,
+                    iterations,
+                    warmup,
+                    ready.clone(),
+                ));
             }
 
+            ready.wait().await;
+            let client_start = client_cpu.sample()?;
+            let server_start = server_cpu.map(WorkerCpu::sample).transpose()?;
+            ready.wait().await;
             let mut reports = Vec::with_capacity(config.concurrency);
             while let Some(result) = joins.join_next().await {
                 reports
                     .push(result.map_err(|error| format!("client workload panicked: {error}"))??);
+            }
+            let client_end = client_cpu.sample()?;
+            let server_end = server_cpu.map(WorkerCpu::sample).transpose()?;
+            client_cpu.print("client", client_start, client_end);
+            if let (Some(cpu), Some(start), Some(end)) = (server_cpu, server_start, server_end) {
+                cpu.print("server", start, end);
             }
             Ok::<_, Box<dyn Error + Send + Sync>>(reports)
         })
@@ -504,6 +526,7 @@ async fn run_client_worker(
     channel: RpcChannel,
     iterations: usize,
     warmup: usize,
+    ready: Arc<Barrier>,
 ) -> Result<TaskReport, Box<dyn Error + Send + Sync>> {
     let payload = make_payload(config.payload_size);
     let response_size = config.response_size.unwrap_or(config.payload_size);
@@ -524,6 +547,9 @@ async fn run_client_worker(
             warmup_errors += 1;
         }
     }
+
+    ready.wait().await;
+    ready.wait().await;
 
     let allocation_start = if config.count_allocations {
         let snapshot = allocation_snapshot();
@@ -804,31 +830,26 @@ fn start_local_server(config: &Config) -> Result<LocalServer, Box<dyn Error>> {
     let server_workers = config.server_workers;
     let protocol = config.protocol;
     let delay = config.server_delay;
+    let (runtime, cpu) = WorkerCpu::runtime(server_workers)?;
 
     let thread = thread::spawn(move || {
-        let result =
-            run_local_server(server_workers, protocol, delay, address_sender, stop_receiver);
+        let result = run_local_server(runtime, protocol, delay, address_sender, stop_receiver);
         if let Err(error) = result {
             eprintln!("local perf server failed: {error}");
         }
     });
 
     let address = address_receiver.recv()??;
-    Ok(LocalServer { address, stop: Some(stop_sender), thread: Some(thread) })
+    Ok(LocalServer { address, cpu, stop: Some(stop_sender), thread: Some(thread) })
 }
 
 fn run_local_server(
-    server_workers: usize,
+    runtime: tokio::runtime::Runtime,
     protocol: ProtocolChoice,
     delay: Duration,
     address_sender: SyncSender<Result<SocketAddr, String>>,
     stop_receiver: mpsc::Receiver<()>,
 ) -> Result<(), Box<dyn Error>> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(server_workers)
-        .enable_all()
-        .build()?;
-
     runtime.block_on(async move {
         if protocol == ProtocolChoice::Http2 {
             let server = match ServerBuilder::new()

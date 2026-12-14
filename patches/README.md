@@ -15,7 +15,7 @@ The existing `MAX_LIFO_POLLS_PER_TICK` cap still applies.
 ## Using it in this workspace
 
 ```sh
-cargo check -p vaelo-perf --features patched-tokio --locked
+cargo check -p vaelo-perf --locked
 ```
 
 The root `Cargo.toml` redirects the crates.io dependency to the pinned
@@ -28,6 +28,9 @@ The perf verification entry point enables the feature automatically:
 cargo xtask perf run --suite quick --offline
 ```
 
-Other binaries can opt into `patched-tokio` through their dependency features.
-Without the feature vaelo falls back to `Waker::wake`, which is correct but
-keeps stock LIFO behavior.
+`vaelo` and `vaelo-perf` enable `patched-tokio` by default. Without the feature,
+vaelo falls back to `Waker::wake`; with the patched Tokio this uses the
+stealable queue rather than the explicit LIFO slot.
+
+Downstream workspaces using the default features must also override Tokio to
+the same fork: Cargo only applies `[patch]` from the workspace root.
