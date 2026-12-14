@@ -184,16 +184,14 @@ fn start_reader(
     tokio::spawn(read_next_response(connection, protocol, socket, mode, input));
 }
 
-/// Reads one bRPC response, hands the remaining input to a successor reader,
-/// then completes the response on this task.
+/// Reads and completes bRPC responses while retaining the input buffer.
 ///
 /// The reader decodes only bRPC protocol metadata. It must not decode the
 /// typed protobuf response, because the reader has no response type and must
 /// stay cheap enough to serve every call sharing this connection.
 ///
-/// At any time exactly one task owns `input`. The successor is published
-/// before `complete`, so the wake of the caller may take the LIFO slot and
-/// push the successor to the stealable queue.
+/// One reader owns `input` and drains buffered responses without handing it
+/// to another task for each message. Typed decoding stays on the caller.
 ///
 /// A valid response whose correlation id no longer maps to an active
 /// `CallContext` is ignored. This covers cancellation, timeout, duplicate
@@ -207,6 +205,7 @@ async fn read_next_response(
     mut input: IoBuf,
 ) {
     let failure = loop {
+        tokio::task::coop::consume_budget().await;
         let decode_start = profile::enabled().then(Instant::now);
         match protocol.decode_response(&mut input) {
             Ok(Some(response)) => {
@@ -215,16 +214,9 @@ async fn read_next_response(
                     connection.close();
                     return;
                 }
-                // With nothing buffered there is no parsing to hand off: completing
-                // is non-blocking, so keep reading on this task instead of paying
-                // for a successor that would only wait for readiness.
-                if input.is_empty() {
-                    complete_response(response, decode_start);
-                    continue;
-                }
-                start_reader(connection, protocol, socket, mode, input);
+                // Complete responses here and keep draining buffered messages.
                 complete_response(response, decode_start);
-                return;
+                continue;
             }
             Ok(None) => match socket.read_more(&mut input).await {
                 Ok(0) => {

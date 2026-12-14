@@ -45,20 +45,24 @@ impl ServerSession {
         tokio::spawn(Self::read_next_request(self, input));
     }
 
-    /// Reads until one complete bRPC request is available.
+    /// Drains buffered bRPC requests and resumes socket reads.
     ///
-    /// After decoding a request, this task immediately publishes a successor
-    /// reader with the remaining input. The current task then handles the
-    /// decoded request locally. This keeps the socket reader moving while a
-    /// service method awaits user code.
+    /// Buffered requests are dispatched to independent handler tasks while this
+    /// reader continues parsing. At a read boundary it publishes a successor
+    /// reader before handling the final request locally.
     async fn read_next_request(self: Resource<Self>, mut input: IoBuf) {
         loop {
+            tokio::task::coop::consume_budget().await;
             let decode_start = profile::enabled().then(std::time::Instant::now);
             match self.protocol.decode_request(&mut input) {
                 Ok(Some(request)) => {
                     let profile_sampled = profile::sample_next();
                     if profile_sampled && let Some(start) = decode_start {
                         profile::record_elapsed(ProfileStage::ServerFrameDecode, start);
+                    }
+                    if !input.is_empty() {
+                        tokio::spawn(self.clone().handle_request(request, profile_sampled));
+                        continue;
                     }
                     Self::handle_read_event(self.clone(), input);
                     self.handle_request(request, profile_sampled).await;
