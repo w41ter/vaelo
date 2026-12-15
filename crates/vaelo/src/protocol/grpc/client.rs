@@ -54,8 +54,8 @@ struct GrpcConnection {
     activity: Option<Resource<ClientConnectionState>>,
 }
 
-/// Pooled application state for one unary exchange. After publication, the
-/// state is accessed only by the owning H2 connection driver.
+/// Pooled application state for one unary exchange. Stream-open initialization
+/// precedes handoff to the owning H2 reader.
 #[derive(vaelo_derive::StaticResource)]
 struct GrpcUnaryExchange {
     next: AtomicU64,
@@ -88,7 +88,8 @@ struct GrpcUnaryOutput {
     trailers: crate::MetadataMap,
 }
 
-// The H2 connection owner serializes all access to `state` after publication.
+// Stream-open initialization precedes publication; the H2 reader owns all
+// subsequent access to `state`. Cancellation uses its separate handle.
 unsafe impl Sync for GrpcUnaryExchange {}
 
 #[derive(vaelo_derive::StaticResource)]
@@ -784,7 +785,7 @@ impl GrpcUnaryExchange {
             ReceivedEvent::Headers { end_stream, .. } => *end_stream,
             ReceivedEvent::Data(data) => data.end_stream,
         };
-        // SAFETY: this callback is invoked by the H2 connection owner.
+        // SAFETY: this callback is invoked only by the H2 reader.
         let GrpcExchangeState::Unary(state) = (unsafe { &mut *exchange.state.get() }) else {
             return H2StreamDisposition::Cancel;
         };
@@ -836,7 +837,7 @@ impl GrpcUnaryExchange {
     }
 
     fn complete(&self, result: Result<GrpcUnaryOutput, Status>) {
-        // SAFETY: completion is serialized by the submit or H2 owner.
+        // SAFETY: completion runs before publication or on the owning H2 reader.
         if let GrpcExchangeState::Streaming(call) = unsafe { &*self.state.get() } {
             let status = match result {
                 Ok(_) => Status::new(StatusCode::Internal, "invalid streaming completion"),
@@ -1302,7 +1303,13 @@ impl GrpcUnaryState {
                 }
                 if trailers || end_stream {
                     self.grpc_status = grpc_status_from_headers(&headers)?;
-                    self.trailers = metadata_from_headers(&headers)?;
+                    self.trailers = match self.grpc_status.as_mut() {
+                        Some(status) if status.code() == StatusCode::Ok => {
+                            std::mem::take(status.metadata_mut())
+                        }
+                        Some(_) => crate::MetadataMap::new(),
+                        None => metadata_from_headers(&headers)?,
+                    };
                 }
                 end_stream
             }

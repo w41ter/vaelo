@@ -35,44 +35,43 @@ async fn releasing_next_wire_stream_does_not_publish_duplicates() {
     let connection = H2Connection::new(ConnectionRole::Client, socket);
 
     while connection
-        .owner
+        .writer_owned
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         tokio::task::yield_now().await;
     }
-    while connection.ready_streams.pop().is_some() {}
     let stream = H2Connection::new_stream_shared(
         StreamId::new(1).unwrap(),
         connection.resource_id(),
         INITIAL_WINDOW_SIZE as u32,
-        None,
     )
     .unwrap();
     stream.write_ready.store(true, Ordering::Release);
     // SAFETY: the test owns the connection baton.
-    let core = unsafe { &mut *connection.core.get() };
+    let core = unsafe { &mut *connection.writer.get() };
+    core.ready_streams.clear();
     core.next_wire_stream_id = 1;
     core.next_local_stream_id = 3;
     core.streams.insert(stream.id, stream.clone());
 
     connection.release_next_wire_stream(core);
     connection.release_next_wire_stream(core);
-    assert_eq!(connection.ready_streams.pop().unwrap().id, stream.id);
+    assert_eq!(core.ready_streams.pop_front().unwrap().id, stream.id);
     stream.ready_queued.store(false, Ordering::Release);
-    assert!(connection.ready_streams.pop().is_none());
+    assert!(core.ready_streams.pop_front().is_none());
 
-    assert!(connection.enqueue_ready(stream.clone()));
+    H2Connection::queue_ready(core, stream.clone());
     connection.write_waiting.store(true, Ordering::Release);
     assert!(!connection.has_runnable_work());
-    connection.read_ready.store(true, Ordering::Release);
+    connection.commands.push(ConnectionCommand::ReadBatch(Vec::new()));
     assert!(connection.has_runnable_work());
 
     core.streams.clear();
-    connection.ready_streams.pop();
+    core.ready_streams.pop_front();
     connection.write_waiting.store(false, Ordering::Release);
-    connection.read_ready.store(false, Ordering::Release);
-    connection.owner.store(false, Ordering::Release);
+    connection.commands.pop();
+    connection.writer_owned.store(false, Ordering::Release);
     connection.close();
 }
 
@@ -240,29 +239,24 @@ fn goaway_frame(last_stream_id: u32, error_code: u32) -> Frame {
     }
 }
 
-fn window_update_core(role: ConnectionRole) -> H2Core {
-    H2Core {
+fn window_update_core(role: ConnectionRole) -> H2WriterCore {
+    H2WriterCore {
         role,
         next_local_stream_id: 9,
         next_wire_stream_id: 9,
         last_peer_stream_id: 0,
         last_local_stream_id: 0,
         streams: HashMap::new(),
+        ready_streams: VecDeque::new(),
+        terminal_streams: VecDeque::new(),
         pending_opens: VecDeque::new(),
         control_frames: VecDeque::new(),
         write_batch: IoBuf::new(),
         write_segments: VecDeque::new(),
-        input: IoBuf::new(),
         peer_settings: Settings::default(),
-        peer_settings_received: true,
         hpack_encoder: HpackEncoder::new(HpackConfig::default()),
-        hpack_decoder: HpackDecoder::new(HpackConfig::default()),
-        continuation: None,
         peer_goaway_last_stream_id: None,
         connection_send_window: INITIAL_WINDOW_SIZE,
-        connection_recv_window: INITIAL_WINDOW_SIZE,
-        max_body_size: None,
-        max_peer_streams: None,
     }
 }
 
@@ -315,13 +309,9 @@ fn late_resets_for_retired_streams_do_not_fail_the_connection() {
 fn window_updates_distinguish_allocated_idle_streams_from_half_closed_streams() {
     let mut core = window_update_core(ConnectionRole::Client);
     let id = StreamId::new(1).unwrap();
-    let stream = H2Connection::new_stream_shared(
-        id,
-        h2_connection_id(NULL_ID),
-        INITIAL_WINDOW_SIZE as u32,
-        None,
-    )
-    .unwrap();
+    let stream =
+        H2Connection::new_stream_shared(id, h2_connection_id(NULL_ID), INITIAL_WINDOW_SIZE as u32)
+            .unwrap();
     core.streams.insert(id, stream.clone());
     assert_eq!(
         H2Connection::handle_window_update(&mut core, window_update_frame(1, 1)),
@@ -479,7 +469,7 @@ async fn server_reader_dispatches_buffered_request_before_reading_socket() {
     peer.write_all(&request(3)).await.unwrap();
     socket.transport().readable().await.unwrap();
 
-    let connection = H2Connection::new_server(
+    let (connection, mut reader) = H2Connection::new_server(
         socket,
         payload(&input),
         H2ServerLimits {
@@ -490,15 +480,16 @@ async fn server_reader_dispatches_buffered_request_before_reading_socket() {
     )
     .unwrap();
 
-    let first = H2Connection::read_server_stream(&connection).await.unwrap();
-    assert_eq!(first.stream.id().as_u32(), 1);
-    assert!(connection.try_accept_stream().is_none());
-    let second =
-        tokio::time::timeout(Duration::from_secs(1), H2Connection::read_server_stream(&connection))
-            .await
-            .expect("the successor must see the socket's existing readability")
-            .unwrap();
-    assert_eq!(second.stream.id().as_u32(), 3);
+    let batch =
+        tokio::time::timeout(Duration::from_secs(1), reader.read_batch()).await.unwrap().unwrap();
+    let accepted: Vec<_> =
+        batch
+            .into_iter()
+            .filter_map(|event| {
+                if let H2ReadEvent::Accepted(accepted) = event { Some(accepted) } else { None }
+            })
+            .collect();
+    assert_eq!(accepted.iter().map(|a| a.stream.id().as_u32()).collect::<Vec<_>>(), [1, 3]);
     connection.close();
 }
 
@@ -512,7 +503,7 @@ async fn server_refuses_only_the_excess_stream() {
             let socket = TcpSocket::resource_pool()
                 .acquire_with_init(|| TcpSocket::new(TcpTransport::new(server)))
                 .unwrap();
-            let connection = H2Connection::new_server(
+            let (connection, reader) = H2Connection::new_server(
                 socket,
                 payload(CLIENT_PREFACE),
                 H2ServerLimits {
@@ -522,7 +513,7 @@ async fn server_refuses_only_the_excess_stream() {
                 },
             )
             .unwrap();
-            H2Connection::start_driver(connection.clone());
+            H2Connection::start_reader(reader);
             let settings_frame = read_wire_frame(&mut peer).await;
             assert_eq!(settings_frame.header.kind, FrameKind::Settings);
             let mut settings = Settings::default();
@@ -653,7 +644,7 @@ async fn endpoint_drop_keeps_queued_end_stream_when_peer_finishes_during_the_sam
         assert_eq!(read_wire_frame(&mut peer).await.header.kind, FrameKind::Headers);
 
         while connection
-            .owner
+            .writer_owned
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
@@ -669,7 +660,7 @@ async fn endpoint_drop_keeps_queued_end_stream_when_peer_finishes_during_the_sam
         if explicit_cancel {
             cancel.cancel();
         }
-        connection.owner.store(false, Ordering::Release);
+        connection.writer_owned.store(false, Ordering::Release);
         H2Connection::try_drive(connection.clone(), DriveQuota::INLINE);
 
         let frame =
@@ -702,11 +693,11 @@ async fn abandoning_before_headers_reach_the_batch_emits_nothing() {
 
     let mut handshake = vec![0; CLIENT_HANDSHAKE_SIZE];
     peer.read_exact(&mut handshake).await.unwrap();
-    connection.owner.store(true, Ordering::Release);
+    connection.writer_owned.store(true, Ordering::Release);
     send.send_headers(request_headers(), false).unwrap_or_else(|_| panic!("send headers failed"));
     drop(send);
     drop(recv);
-    connection.owner.store(false, Ordering::Release);
+    connection.writer_owned.store(false, Ordering::Release);
     H2Connection::try_drive(connection.clone(), DriveQuota::INLINE);
 
     let mut byte = [0_u8; 1];
@@ -1053,12 +1044,12 @@ async fn unary_direct_send_keeps_trailers_after_flow_control_resume() {
 
     // Prevent inline ownership so the producer-side representation can be
     // inspected before the connection consumes it.
-    connection.owner.store(true, Ordering::Release);
+    connection.writer_owned.store(true, Ordering::Release);
     send.send_complete(request_headers(), vec![payload(&body)], Some(HeaderBlock::new()))
         .unwrap_or_else(|_| panic!("direct send failed"));
     assert!(send.shared.outbound.get().is_none());
-    assert!(send.shared.complete_send.lock().unwrap().is_some());
-    connection.owner.store(false, Ordering::Release);
+    assert_ne!(send.shared.state.load(Ordering::Acquire) & STREAM_DIRECT_SEND_PENDING, 0);
+    connection.writer_owned.store(false, Ordering::Release);
     H2Connection::try_drive(connection.clone(), DriveQuota::INLINE);
 
     let mut initial = vec![0; CLIENT_HANDSHAKE_SIZE + 9 + 3 + INITIAL_WINDOW_SIZE as usize + 4 * 9];
@@ -1128,7 +1119,7 @@ async fn large_streams_take_turns_at_the_data_quantum() {
     let (mut second_send, _second_recv) = second.split();
 
     // Hold the baton so both producers publish before either can drain.
-    connection.owner.store(true, Ordering::Release);
+    connection.writer_owned.store(true, Ordering::Release);
     first_send
         .send_headers(request_headers(), false)
         .unwrap_or_else(|_| panic!("first headers failed"));
@@ -1141,7 +1132,7 @@ async fn large_streams_take_turns_at_the_data_quantum() {
     second_send
         .send_data(payload(&vec![2_u8; BODY]), true)
         .unwrap_or_else(|_| panic!("second data failed"));
-    connection.owner.store(false, Ordering::Release);
+    connection.writer_owned.store(false, Ordering::Release);
     H2Connection::try_drive(connection.clone(), DriveQuota::INLINE);
 
     let mut wire = vec![0; CLIENT_HANDSHAKE_SIZE + 2 * (9 + 3) + 4 * 9 + 2 * BODY];
@@ -1741,76 +1732,61 @@ async fn fragmented_late_headers_for_failed_stream_keep_hpack_synchronized() {
 #[tokio::test]
 async fn grpc_streams_use_per_message_instead_of_cumulative_http_body_limit() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let client = TcpStream::connect(address).await.unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (_peer, _) = listener.accept().await.unwrap();
     let socket = TcpSocket::resource_pool()
         .acquire_with_init(|| TcpSocket::new(TcpTransport::new(client)))
         .unwrap();
     let connection = H2Connection::new(ConnectionRole::Client, socket);
-    while connection
-        .owner
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        tokio::task::yield_now().await;
-    }
-    // SAFETY: the test owns the connection baton.
-    let core = unsafe { &mut *connection.core.get() };
-    core.role = ConnectionRole::Server;
-    core.max_body_size = Some(4);
-    core.peer_settings_received = true;
     let mut encoder = HpackEncoder::new(HpackConfig::default());
-
-    connection
-        .handle_inbound_frame(
-            core,
-            request_headers_frame(&mut encoder, 1, Some(b"application/grpc+proto")),
-        )
-        .unwrap();
+    let mut wire = flatten(&frame::encode(Settings::default().frame(false)).unwrap());
+    wire.extend(flatten(
+        &frame::encode(request_headers_frame(&mut encoder, 1, Some(b"application/grpc+proto")))
+            .unwrap(),
+    ));
     for _ in 0..2 {
-        connection
-            .handle_inbound_frame(
-                core,
-                Frame {
-                    header: FrameHeader {
-                        length: 4,
-                        kind: FrameKind::Data,
-                        flags: FrameFlags::default(),
-                        stream_id: StreamId::new(1).unwrap(),
-                    },
-                    payload: payload(b"data"),
-                },
-            )
-            .unwrap();
-    }
-    assert_eq!(
-        core.streams[&StreamId::new(1).unwrap()].state.load(Ordering::Acquire) & STREAM_FAILED,
-        0
-    );
-
-    connection.handle_inbound_frame(core, request_headers_frame(&mut encoder, 3, None)).unwrap();
-    connection
-        .handle_inbound_frame(
-            core,
-            Frame {
+        wire.extend(flatten(
+            &frame::encode(Frame {
                 header: FrameHeader {
-                    length: 5,
+                    length: 4,
                     kind: FrameKind::Data,
                     flags: FrameFlags::default(),
-                    stream_id: StreamId::new(3).unwrap(),
+                    stream_id: StreamId::new(1).unwrap(),
                 },
-                payload: payload(b"large"),
-            },
-        )
-        .unwrap();
-    assert_ne!(
-        core.streams[&StreamId::new(3).unwrap()].state.load(Ordering::Acquire) & STREAM_FAILED,
-        0
+                payload: payload(b"data"),
+            })
+            .unwrap(),
+        ));
+    }
+    wire.extend(flatten(&frame::encode(request_headers_frame(&mut encoder, 3, None)).unwrap()));
+    wire.extend(data_frames(3, 5));
+    let mut reader = H2Reader::new(
+        connection.clone(),
+        ConnectionRole::Server,
+        payload(&wire),
+        HpackConfig::default(),
+        Some(H2ServerLimits {
+            max_header_size: 32768,
+            max_body_size: 4,
+            max_concurrent_streams: None,
+        }),
     );
-
-    core.streams.clear();
-    while connection.accepted_streams.pop().is_some() {}
-    connection.owner.store(false, Ordering::Release);
+    let batch = reader.read_batch().await.unwrap();
+    let mut accepted = Vec::new();
+    let mut failed = Vec::new();
+    for event in batch {
+        match event {
+            H2ReadEvent::Accepted(stream) => accepted.push(stream),
+            H2ReadEvent::Failed { id, error } => {
+                failed.push(id.as_u32());
+                reader.deliver_failure(id, error);
+            }
+            H2ReadEvent::Stream { id, event } => reader.deliver(id, event),
+            H2ReadEvent::Retired(id) => reader.retire(id),
+        }
+    }
+    assert_eq!(failed, [3]);
+    assert_eq!(accepted[0].stream.shared.state.load(Ordering::Acquire) & STREAM_FAILED, 0);
+    assert_ne!(accepted[1].stream.shared.state.load(Ordering::Acquire) & STREAM_FAILED, 0);
     connection.close();
 }

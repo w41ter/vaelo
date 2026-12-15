@@ -136,6 +136,147 @@ fn server_recv_status(error: RecvStreamError) -> Status {
     }
 }
 
+pub(crate) struct PendingRequest {
+    method: MethodId,
+    context: ServerRequestContext,
+    send: H2SendStream,
+    decoder: MessageStreamDecoder,
+    terminal: bool,
+    message: Option<IoBuf>,
+}
+
+pub(crate) struct ReadyRequest {
+    method: MethodId,
+    context: ServerRequestContext,
+    send: H2SendStream,
+    message: Result<IoBuf, Status>,
+}
+
+impl PendingRequest {
+    pub(crate) fn new(
+        remote_addr: SocketAddr,
+        services: &ServiceRegistry,
+        accepted: AcceptedStream,
+        config: GrpcServerOptions,
+    ) -> Result<Self, AcceptedStream> {
+        let unary = accepted
+            .headers
+            .pseudo
+            .path
+            .as_deref()
+            .and_then(|path| std::str::from_utf8(path).ok())
+            .and_then(parse_grpc_path)
+            .and_then(|(service, method)| services.resolve(service, method))
+            .and_then(|method| services.descriptor(method))
+            .is_some_and(|descriptor| descriptor.kind == MethodKind::Unary);
+        if !unary {
+            return Err(accepted);
+        }
+        let Ok((method, context)) = resolve_request(remote_addr, services, &accepted.headers)
+        else {
+            return Err(accepted);
+        };
+        let AcceptedStream { stream, end_stream, .. } = accepted;
+        let (send, mut recv) = stream.split();
+        recv.set_cancellation(context.cancellation.clone());
+        Ok(Self {
+            method,
+            context,
+            send,
+            decoder: MessageStreamDecoder::new(
+                config.limits.max_decoding_message_size,
+                MessageDirection::Request,
+            ),
+            terminal: end_stream,
+            message: None,
+        })
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.context.deadline
+    }
+
+    pub(crate) fn receive(&mut self, event: ReceivedEvent) -> Result<(), Status> {
+        match event {
+            ReceivedEvent::Data(data) => {
+                let (payload, end_stream, credit) = data.into_parts_with_credit();
+                let message = &mut self.message;
+                let result = self.decoder.push_each(payload, end_stream, |next| {
+                    if message.replace(next).is_some() {
+                        return Err(Status::new(
+                            StatusCode::InvalidArgument,
+                            "gRPC method expects exactly one request message",
+                        ));
+                    }
+                    Ok(())
+                });
+                drop(credit);
+                result?;
+                self.terminal |= end_stream;
+            }
+            ReceivedEvent::Headers { headers, end_stream, trailers } => {
+                if !trailers || !end_stream {
+                    return Err(Status::new(StatusCode::Internal, "invalid gRPC request trailers"));
+                }
+                validate_request_trailers(&headers)?;
+                self.decoder.push_each(IoBuf::new(), true, |_| Ok(()))?;
+                self.terminal = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_ready(&mut self) -> Option<Option<Result<IoBuf, Status>>> {
+        if self.context.cancellation.is_cancelled() {
+            return Some(None);
+        }
+        if self.deadline().is_some_and(|deadline| deadline <= Instant::now()) {
+            return Some(Some(Err(Status::deadline_exceeded("gRPC deadline exceeded"))));
+        }
+        self.terminal.then(|| {
+            Some(self.message.take().ok_or_else(|| {
+                Status::new(
+                    StatusCode::InvalidArgument,
+                    "gRPC method expects one request message, received none",
+                )
+            }))
+        })
+    }
+
+    pub(crate) fn finish(self, message: Result<IoBuf, Status>) -> ReadyRequest {
+        ReadyRequest { method: self.method, context: self.context, send: self.send, message }
+    }
+}
+
+fn poll_unary_request(
+    recv: &mut GrpcServerRecvStream,
+    message: &mut Option<IoBuf>,
+    cx: &mut Context<'_>,
+) -> Poll<Result<IoBuf, Status>> {
+    loop {
+        match recv.poll_message(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(status)) => return Poll::Ready(Err(status)),
+            Poll::Ready(Ok(Some(next))) => {
+                if message.replace(next).is_some() {
+                    return Poll::Ready(Err(Status::new(
+                        StatusCode::InvalidArgument,
+                        "gRPC method expects exactly one request message",
+                    )));
+                }
+            }
+            Poll::Ready(Ok(None)) => {
+                return Poll::Ready(message.take().ok_or_else(|| {
+                    Status::new(
+                        StatusCode::InvalidArgument,
+                        "gRPC method expects one request message, received none",
+                    )
+                }));
+            }
+        }
+    }
+}
+
 pub(crate) async fn handle_grpc_request(
     remote_addr: SocketAddr,
     services: ServiceRegistry,
@@ -160,20 +301,62 @@ pub(crate) async fn handle_grpc_request(
     let deadline = context.deadline;
     let cancellation = context.cancellation.clone();
     recv.set_cancellation(cancellation.clone());
+    let call_execution = move || {
+        GrpcCallExecution::new(
+            services,
+            method,
+            kind,
+            context,
+            recv,
+            end_stream,
+            config.limits.max_decoding_message_size,
+        )
+    };
+    handle_call(send, call_execution, kind, deadline, cancellation, config).await
+}
+
+pub(crate) async fn handle_unary_request(
+    services: ServiceRegistry,
+    request: ReadyRequest,
+    config: GrpcServerOptions,
+) -> Result<(), Status> {
+    let ReadyRequest { method, context, mut send, message } = request;
+    let deadline = context.deadline;
+    let cancellation = context.cancellation.clone();
+    if let Err(status) = message {
+        if cancellation.is_cancelled() {
+            return Ok(());
+        }
+        if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+            return send_deadline_exceeded(&mut send);
+        }
+        send_response(&mut send, ServerResponse::failed(status), config.limits).finish().await?;
+        // Let the writer take the error headers before endpoint cleanup can
+        // reset an unfinished request body.
+        return std::future::poll_fn(|cx| send.poll_flush(cx))
+            .await
+            .map_err(|_| Status::unavailable("failed to send gRPC error response"));
+    }
+    let call_execution = move || GrpcCallExecution {
+        services,
+        method,
+        state: GrpcCallExecutionState::UnaryReady { context, message },
+    };
+    handle_call(send, call_execution, MethodKind::Unary, deadline, cancellation, config).await
+}
+
+async fn handle_call(
+    mut send: H2SendStream,
+    call_execution: impl FnOnce() -> GrpcCallExecution + Send,
+    kind: MethodKind,
+    deadline: Option<Instant>,
+    cancellation: CancellationToken,
+    config: GrpcServerOptions,
+) -> Result<(), Status> {
     let mut execution = None;
     let work = async {
         let resource = GrpcCallExecution::resource_pool()
-            .acquire_with_init(|| {
-                GrpcCallExecution::new(
-                    services,
-                    method,
-                    kind,
-                    context,
-                    recv,
-                    end_stream,
-                    config.limits.max_decoding_message_size,
-                )
-            })
+            .acquire_with_init(call_execution)
             .map_err(|_| Status::resource_exhausted("gRPC call resources exhausted"))?;
         let state = GrpcCallExecution::unique_mut(execution.insert(resource));
         let response =
@@ -232,8 +415,15 @@ struct GrpcCallExecution {
 unsafe impl Sync for GrpcCallExecution {}
 
 enum GrpcCallExecutionState {
-    UnaryFirst { context: ServerRequestContext, recv: GrpcServerRecvStream },
-    UnarySecond { context: ServerRequestContext, recv: GrpcServerRecvStream, message: IoBuf },
+    UnaryPending {
+        context: ServerRequestContext,
+        recv: GrpcServerRecvStream,
+        message: Option<IoBuf>,
+    },
+    UnaryReady {
+        context: ServerRequestContext,
+        message: Result<IoBuf, Status>,
+    },
     Running(ServerCall),
     Complete,
 }
@@ -263,7 +453,11 @@ impl GrpcCallExecution {
         let request_stream = GrpcServerRecvStream::new(recv, end_stream, max_decoding_message_size);
         let state = match kind {
             MethodKind::Unary | MethodKind::ServerStreaming => {
-                GrpcCallExecutionState::UnaryFirst { context, recv: request_stream }
+                GrpcCallExecutionState::UnaryPending {
+                    context,
+                    recv: request_stream,
+                    message: None,
+                }
             }
             MethodKind::ClientStreaming | MethodKind::BidirectionalStreaming => {
                 GrpcCallExecutionState::Running(services.start_stream_resolved(
@@ -279,56 +473,32 @@ impl GrpcCallExecution {
     fn poll(&mut self, context: &mut Context<'_>) -> Poll<Result<ServerResponse, Status>> {
         loop {
             match &mut self.state {
-                GrpcCallExecutionState::UnaryFirst { recv, .. } => {
-                    let first = match recv.poll_message(context) {
+                GrpcCallExecutionState::UnaryPending { recv, message, .. } => {
+                    let message = match poll_unary_request(recv, message, context) {
                         Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Ok(first)) => first,
-                        Poll::Ready(Err(error)) => {
-                            self.state = GrpcCallExecutionState::Complete;
-                            return Poll::Ready(Err(error));
-                        }
-                    };
-                    let Some(message) = first else {
-                        self.state = GrpcCallExecutionState::Complete;
-                        return Poll::Ready(Ok(ServerResponse::failed(Status::new(
-                            StatusCode::InvalidArgument,
-                            "gRPC method expects one request message, received none",
-                        ))));
+                        Poll::Ready(message) => message,
                     };
                     let previous =
                         std::mem::replace(&mut self.state, GrpcCallExecutionState::Complete);
-                    let GrpcCallExecutionState::UnaryFirst { context, recv } = previous else {
+                    let GrpcCallExecutionState::UnaryPending { context, .. } = previous else {
                         unreachable!();
                     };
-                    self.state = GrpcCallExecutionState::UnarySecond { context, recv, message };
+                    self.state = GrpcCallExecutionState::UnaryReady { context, message };
                 }
-                GrpcCallExecutionState::UnarySecond { recv, .. } => {
-                    let second = match recv.poll_message(context) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Ok(second)) => second,
-                        Poll::Ready(Err(error)) => {
-                            self.state = GrpcCallExecutionState::Complete;
-                            return Poll::Ready(Err(error));
-                        }
-                    };
-                    if second.is_some() {
-                        self.state = GrpcCallExecutionState::Complete;
-                        return Poll::Ready(Ok(ServerResponse::failed(Status::new(
-                            StatusCode::InvalidArgument,
-                            "gRPC method expects exactly one request message",
-                        ))));
-                    }
+                GrpcCallExecutionState::UnaryReady { .. } => {
                     let previous =
                         std::mem::replace(&mut self.state, GrpcCallExecutionState::Complete);
-                    let GrpcCallExecutionState::UnarySecond { context, message, .. } = previous
-                    else {
+                    let GrpcCallExecutionState::UnaryReady { context, message } = previous else {
                         unreachable!();
                     };
-                    self.state = GrpcCallExecutionState::Running(self.services.start_resolved(
-                        self.method,
-                        context,
-                        message,
-                    ));
+                    match message {
+                        Ok(message) => {
+                            self.state = GrpcCallExecutionState::Running(
+                                self.services.start_resolved(self.method, context, message),
+                            );
+                        }
+                        Err(status) => return Poll::Ready(Err(status)),
+                    }
                 }
                 GrpcCallExecutionState::Running(call) => match call.poll(context) {
                     Poll::Pending => return Poll::Pending,
