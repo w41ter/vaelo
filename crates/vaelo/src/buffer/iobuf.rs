@@ -782,6 +782,18 @@ impl IoBufBuilder {
         Self { output: IoBuf::new(), current: None, used: 0 }
     }
 
+    /// Reserve a contiguous prefix, even when the cached block is nearly full.
+    pub(crate) fn with_contiguous_prefix(len: usize) -> Self {
+        assert!(len <= IO_BLOCK_BYTES);
+        let mut active = IO_BLOCK_POOL.acquire_append();
+        if IO_BLOCK_BYTES - (active.offset as usize) < len {
+            release_block_reference(block_pointer(active.pointer));
+            active =
+                ActiveBlock { pointer: IO_BLOCK_POOL.acquire_empty().as_ptr() as usize, offset: 0 };
+        }
+        Self { current: Some(active), used: 0, output: IoBuf::new() }
+    }
+
     pub fn finish(mut self) -> IoBuf {
         self.flush_current();
         self.release_current();

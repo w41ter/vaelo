@@ -251,8 +251,9 @@ fn window_update_core(role: ConnectionRole) -> H2WriterCore {
         terminal_streams: VecDeque::new(),
         pending_opens: VecDeque::new(),
         control_frames: VecDeque::new(),
-        write_bytes: 0,
-        write_segments: VecDeque::new(),
+        batch: WriteBatch::default(),
+        write_limit: WRITE_BYTES,
+        packing: None,
         peer_settings: Settings::default(),
         hpack_encoder: HpackEncoder::new(HpackConfig::default()),
         peer_goaway_last_stream_id: None,
@@ -452,10 +453,6 @@ async fn server_reader_dispatches_buffered_request_before_reading_socket() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (server, _) = listener.accept().await.unwrap();
-    let socket = TcpSocket::resource_pool()
-        .acquire_with_init(|| TcpSocket::new(TcpTransport::new(server)))
-        .unwrap();
-
     let mut encoder = HpackEncoder::new(HpackConfig::default());
     let mut request = |id| {
         let headers = request_headers_frame(&mut encoder, id, None);
@@ -466,8 +463,22 @@ async fn server_reader_dispatches_buffered_request_before_reading_socket() {
     let mut input = CLIENT_PREFACE.to_vec();
     input.extend(flatten(&frame::encode(Settings::default().frame(false)).unwrap()));
     input.extend(request(1));
-    peer.write_all(&request(3)).await.unwrap();
-    socket.transport().readable().await.unwrap();
+    let second = request(3);
+    peer.write_all(&second).await.unwrap();
+    // Readiness alone does not guarantee a full request is queued. Check the
+    // precondition for combining buffered and socket frames without consuming it.
+    let mut peeked = vec![0; second.len()];
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while server.peek(&mut peeked).await.unwrap() < second.len() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(peeked, second);
+    let socket = TcpSocket::resource_pool()
+        .acquire_with_init(|| TcpSocket::new(TcpTransport::new(server)))
+        .unwrap();
 
     let (connection, mut reader) = H2Connection::new_server(
         socket,
@@ -1789,4 +1800,100 @@ async fn grpc_streams_use_per_message_instead_of_cumulative_http_body_limit() {
     assert_eq!(accepted[0].stream.shared.state.load(Ordering::Acquire) & STREAM_FAILED, 0);
     assert_ne!(accepted[1].stream.shared.state.load(Ordering::Acquire) & STREAM_FAILED, 0);
     connection.close();
+}
+
+#[tokio::test]
+async fn producer_can_open_and_pack_streams_while_socket_is_owned() {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let socket = TcpSocket::resource_pool()
+            .acquire_with_init(|| TcpSocket::new(TcpTransport::new(client)))
+            .unwrap();
+        let connection = H2Connection::new(ConnectionRole::Client, socket);
+        peer.read_exact(&mut [0; CLIENT_HANDSHAKE_SIZE]).await.unwrap();
+
+        // Hold a real batch outside the protocol owner, as if inside writev. This
+        // current-thread test won't poll the driver until the next await.
+        let mut core = window_update_core(ConnectionRole::Client);
+        H2Connection::append_frame(&mut core, window_update_frame(0, 1)).unwrap();
+        let first = connection.publish_batch(&mut core.batch, false).unwrap();
+        for token in 0..HELP_BACKLOG {
+            let driver = H2StreamDriver::new(
+                token as u64,
+                |_| true,
+                |token, _| {
+                    Some(H2DirectSend::complete_encoded(
+                        payload(&[0x83, 0x87, 0x84]),
+                        payload(&[token as u8; 25]),
+                    ))
+                },
+                |_, _| H2StreamDisposition::Complete,
+                |_, _| panic!("unexpected rejection"),
+                |_, _| {},
+                |_| {},
+            );
+            assert!(connection.publish_stream(driver).is_ok());
+        }
+        connection.drive_published();
+        {
+            let queue = connection.socket_queue.lock().unwrap();
+            assert_eq!(queue.pending.segments.len(), HELP_BACKLOG);
+            assert_eq!(queue.pending.bytes, HELP_BACKLOG * (9 + 3 + 9 + 25));
+            assert_eq!(queue.available(), WRITE_BYTES - first.bytes - queue.pending.bytes);
+            for segment in &queue.pending.segments {
+                assert_eq!(segment.header_len, 0);
+                assert_eq!(segment.payload.chunks().count(), 1);
+            }
+        }
+        connection.write_batches(first);
+        assert_eq!(read_wire_frame(&mut peer).await.header.kind, FrameKind::WindowUpdate);
+        for token in 0..HELP_BACKLOG {
+            let headers = read_wire_frame(&mut peer).await;
+            let data = read_wire_frame(&mut peer).await;
+            assert_eq!(headers.header.kind, FrameKind::Headers);
+            assert_eq!(headers.header.stream_id.as_u32(), 1 + 2 * token as u32);
+            assert_eq!(data.header.stream_id, headers.header.stream_id);
+            assert_eq!(data.header.kind, FrameKind::Data);
+            assert!(data.header.flags.contains(FrameFlags::END_STREAM));
+            assert_eq!(flatten(&data.payload), [token as u8; 25]);
+        }
+        assert_eq!(connection.socket_queue.lock().unwrap().available(), WRITE_BYTES);
+        connection.close();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn small_direct_send_does_not_pack_across_a_window_stall() {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let socket = TcpSocket::resource_pool()
+            .acquire_with_init(|| TcpSocket::new(TcpTransport::new(client)))
+            .unwrap();
+        let connection = H2Connection::new(ConnectionRole::Client, socket);
+        peer.read_exact(&mut [0; CLIENT_HANDSHAKE_SIZE]).await.unwrap();
+        let settings = Settings { initial_window_size: 4, ..Settings::default() };
+        peer.write_all(&flatten(&frame::encode(settings.frame(false)).unwrap())).await.unwrap();
+        assert_eq!(read_wire_frame(&mut peer).await.header.kind, FrameKind::Settings);
+
+        let (mut send, _recv) = connection.open_stream().await.unwrap().split();
+        send.send_complete_encoded(payload(&[0x83, 0x87, 0x84]), Some(payload(b"abcdef")), None)
+            .unwrap_or_else(|_| panic!("direct send failed"));
+        assert_eq!(read_wire_frame(&mut peer).await.header.kind, FrameKind::Headers);
+        let first = read_wire_frame(&mut peer).await;
+        assert_eq!(flatten(&first.payload), b"abcd");
+        assert!(!first.header.flags.contains(FrameFlags::END_STREAM));
+        peer.write_all(&flatten(&frame::encode(window_update_frame(1, 2)).unwrap())).await.unwrap();
+        let last = read_wire_frame(&mut peer).await;
+        assert_eq!(flatten(&last.payload), b"ef");
+        assert!(last.header.flags.contains(FrameFlags::END_STREAM));
+        connection.close();
+    })
+    .await
+    .unwrap();
 }

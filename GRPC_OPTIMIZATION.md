@@ -36,3 +36,40 @@ Linux iovec 使用系统上限 1024，并只初始化实际使用的槽位。DAT
 
 本地原始数据、完整步骤和时间线、基线源码与二进制保存在 `target/verification/grpc-fusion-20261215/`，不随源码提交。
 优化前的四阶段诊断见 [GRPC_TIMING_DIAGNOSIS.md](GRPC_TIMING_DIAGNOSIS.md)。
+
+## 256 并发下的 HTTP/2 发送路径
+
+本轮以 `137af9c` 为基线。客户端与服务端共用以下发送机制，不增加常驻任务或公开选项。
+
+- [协议处理](crates/vaelo/src/protocol/http2/connection.rs#L866) 在原有 CAS 下按序生成并提交批次，然后释放协议所有权。提交者看到 socket 正忙且命令积压达到 64 条时可协助推进协议。较小的队列立即唤醒 driver，无需凑满 64 条。每次发布都尝试协助的原型产生了过多小批次。
+- [Socket 发送](crates/vaelo/src/protocol/http2/connection/send.rs) 用短临界区交接有序批次，锁外构造 iovec 和写 socket。同一时刻只有一个批次在写。期间发布的批次合并到待发队列，部分写剩余的字节排在它们前面。在写和待发的字节共同计入 256 KiB 软预算，完整帧或头块可跨越预算。写阻塞后由原 driver 等待可写事件。
+- [客户端开流](crates/vaelo/src/protocol/http2/connection.rs#L1267) 注册 reader 后，如果是下一个允许发送首次 HEADERS 的流，没有更早的 ready 流且预算充足，就直接组帧。窗口不足或大消息的剩余 DATA 继续使用流调度器。
+- [小消息合并](crates/vaelo/src/protocol/http2/connection.rs#L1610) 在完整帧总长不超过 256 B、窗口够用且尾部长度已知时，将帧头和内容复制到同一块连续内存。101 B 请求从两个发送段、四个 iovec 降到各一个。代价是一次小数据复制。大消息仍引用原缓冲区。
+- macOS 的向量写容量从 64 增至 1024，和原有 Linux 路径一致。64 位平台的局部 iovec 数组约 16 KiB。没有新增等待或修改帧格式。
+
+### 对照结果
+
+macOS arm64、14 个逻辑 CPU，同进程 loopback，默认 release。单连接 256 个闭环 caller，16 B 请求和响应，无 deadline 或业务延迟。每组预热 10,000，正式 600,000，三轮交错，关闭 profiling，各列独立取中位数。仅调整 iovec 的对照同时放宽了两端上限。
+
+| C/S workers | 实现 | QPS | P99 |
+|---|---|---:|---:|
+| 2/2 | 基线 | 218,377 | 3.98 ms |
+| 2/2 | 仅调整 iovec | 359,156 | 0.993 ms |
+| 2/2 | 完整改动 | 366,424 | 0.977 ms |
+| 8/8 | 基线 | 232,733 | 2.55 ms |
+| 8/8 | 仅调整 iovec | 378,953 | 0.890 ms |
+| 8/8 | 完整改动 | 383,831 | 0.863 ms |
+
+基线波动较大，2/2 三轮约 218k–310k QPS。8/8 完整改动比仅放宽 iovec 高约 1.3%，两个变体的吞吐范围有重叠。扩展到 8/8 相比 2/2 仅提升约 4.8%。本机的主要收益来自放宽向量写上限，不能推断 Linux 有同样的提升。
+
+另开 1/97 采样各跑一轮。8/8 下仅调整 iovec 与完整改动的开流到 drain 平均间隔分别为 7.36、0.42 µs，提交到写出为 63.80、67.37 µs。双端合计每 RPC 约 10、2 个 iovec，成功写次数分别为 68,981、68,999（含预热）。合并发送段减少了 iovec 数量，系统调用次数基本持平。新的 write.owner_turn 只计协议处理，write.flush 另计。write.open_streams 包含开流时直接组帧的时间。
+
+低并发与大消息另跑五轮取中位数。16 B、并发 1、2/2 的 P99 从 115.92 变为 105.12 µs，128 KiB、并发 64、8/8 的 P99 从 30.95 变为 31.00 ms。最终对照的 24 次运行和补充检查均无正式或预热错误。原始数据保存在本机 `target/h2-pipeline/verify/` 和 `target/h2-pipeline/extra-*.txt`。
+
+复测时替换两端 worker 数，采样轮追加 `--profile-sample 97`。
+
+```sh
+cargo run --offline --release -p vaelo-perf -- --protocol grpc --scenario ping-pong \
+  --connections single --client-workers 8 --server-workers 8 --concurrency 256 \
+  --payload-size 16 --response-size 16 --warmup 10000 --iters 600000
+```

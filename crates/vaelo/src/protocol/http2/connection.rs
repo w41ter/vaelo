@@ -2,10 +2,10 @@
 
 //! HTTP/2 connection and first-class stream primitives.
 //!
-//! Receive state belongs to one reader. Send state is advanced by one writer
-//! at a time by the connection driver.
-//! Producers publish immutable commands; receive metadata is published before
-//! the corresponding request or response is delivered.
+//! One reader, one protocol owner and one socket writer per connection.
+//! The protocol owner may prepare the next batch while a socket write is in
+//! flight. Producers publish immutable commands; receive metadata is published
+//! before the corresponding request or response is delivered.
 
 use std::cell::UnsafeCell;
 use std::collections::hash_map::Entry;
@@ -24,7 +24,9 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 mod reader;
+mod send;
 pub(crate) use reader::{H2ReadEvent, H2Reader};
+use send::{SocketQueue, WriteBatch};
 
 use super::frame::{self, FrameFlags, FrameHeader, FrameKind, StreamId};
 use super::hpack::{HeaderBlock, HpackConfig, HpackDecoder, HpackEncoder};
@@ -55,10 +57,15 @@ const ACCEPTED_STREAMS: usize = 1024;
 // Bound buffered wire bytes so a connection yields without command/stream
 // quotas.
 const WRITE_BYTES: usize = 256 * 1024;
-// Use the Linux syscall limit rather than splitting a send at 64 iovecs.
-#[cfg(target_os = "linux")]
+// Only a scheduling hint. Smaller queues still wake the driver immediately.
+// Helping on every publish fragments a burst into single-stream writes.
+const HELP_BACKLOG: usize = 64;
+// Bound the extra copy for compact direct sends, including all frame headers.
+const MAX_PACKED_BYTES: usize = 256;
+// Both platforms accept up to 1024 iovecs in one writev.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const WRITEV_SLICES: usize = 1024;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const WRITEV_SLICES: usize = 64;
 const READV_SLICES: usize = 16;
 const INITIAL_WINDOW_SIZE: i64 = 65_535;
@@ -84,14 +91,16 @@ pub(crate) struct H2ServerLimits {
 /// A physical HTTP/2 connection bound to exactly one TCP socket generation.
 ///
 /// `writer` is protected by `writer_owned`. Receive state lives in H2Reader.
-/// The existing driver advances sends. Setup and shutdown may acquire the
-/// writer locally; no send-state borrow is held across an await.
+/// The driver and producers can advance the protocol. The socket owner takes
+/// its batch by value, outside both the protocol CAS and the queue mutex.
 #[derive(StaticResource)]
 pub(crate) struct H2Connection {
     id: AtomicU64,
     role: ConnectionRole,
     state: AtomicU8,
     writer_owned: AtomicBool,
+    socket_queue: Mutex<SocketQueue>,
+    socket_busy: AtomicBool,
     notified: AtomicBool,
     write_waiting: AtomicBool,
     driver_notify: Notify,
@@ -125,8 +134,9 @@ struct H2WriterCore {
     terminal_streams: VecDeque<StreamId>,
     pending_opens: VecDeque<PendingOpen>,
     control_frames: VecDeque<Frame>,
-    write_bytes: usize,
-    write_segments: VecDeque<WriteSegment>,
+    batch: WriteBatch,
+    write_limit: usize,
+    packing: Option<IoBufBuilder>,
     peer_settings: Settings,
     hpack_encoder: HpackEncoder,
     peer_goaway_last_stream_id: Option<StreamId>,
@@ -660,6 +670,8 @@ impl H2Connection {
                 role,
                 state: AtomicU8::new(CONNECTION_OPEN),
                 writer_owned: AtomicBool::new(false),
+                socket_queue: Mutex::new(SocketQueue::default()),
+                socket_busy: AtomicBool::new(false),
                 notified: AtomicBool::new(true),
                 write_waiting: AtomicBool::new(false),
                 driver_notify: Notify::new(),
@@ -680,8 +692,9 @@ impl H2Connection {
                     terminal_streams: VecDeque::new(),
                     pending_opens: VecDeque::new(),
                     control_frames,
-                    write_bytes,
-                    write_segments,
+                    batch: WriteBatch { bytes: write_bytes, segments: write_segments },
+                    write_limit: WRITE_BYTES,
+                    packing: None,
                     peer_settings: Settings::default(),
                     hpack_encoder: HpackEncoder::new(HpackConfig::default()),
                     peer_goaway_last_stream_id: None,
@@ -772,6 +785,15 @@ impl H2Connection {
     }
 
     pub(crate) fn drive_published(&self) {
+        // The driver may be inside writev. Let a producer combine queued work
+        // in that interval without forcing a syscall per idle submission.
+        if self.socket_busy.load(Ordering::Relaxed)
+            && self.commands.len() >= HELP_BACKLOG
+            && let Some(connection) = self.resource()
+            && Self::try_drive(connection)
+        {
+            return;
+        }
         self.notify_driver();
     }
 
@@ -842,29 +864,28 @@ impl H2Connection {
     }
 
     fn drive_owned(connection: Resource<Self>) {
-        let outcome = {
-            // SAFETY: this invocation owns the connection baton until it
-            // releases `owner` below and never awaits while borrowing core.
+        let (outcome, send) = {
+            // SAFETY: the protocol CAS uniquely owns core until the release below.
             let core = unsafe { &mut *connection.writer.get() };
-            connection.drive_core(core)
+            let outcome = connection.drive_core(core);
+            let send = match outcome {
+                DriveOutcome::Closed | DriveOutcome::WriteBlocked => None,
+                _ => {
+                    connection.publish_batch(&mut core.batch, matches!(outcome, DriveOutcome::More))
+                }
+            };
+            (outcome, send)
         };
 
         connection.writer_owned.store(false, Ordering::Release);
         match outcome {
-            DriveOutcome::Idle => {
+            DriveOutcome::Idle | DriveOutcome::More | DriveOutcome::WriteBlocked => {
                 if connection.has_immediate_work() {
-                    Self::try_drive(connection.clone());
+                    connection.wake_driver();
                 }
-            }
-            DriveOutcome::More => {
-                // `More` may be caused solely by bytes left in the wire segments,
-                // which is owner-private and therefore invisible to
-                // has_immediate_work(). Publish an explicit drive signal.
-                connection.notify_driver();
-            }
-            DriveOutcome::WriteBlocked => {
-                connection.write_waiting.store(true, Ordering::Release);
-                connection.driver_notify.notify_one();
+                if let Some(batch) = send {
+                    connection.write_batches(batch);
+                }
             }
             DriveOutcome::Closed => {
                 connection.fail_queued_commands();
@@ -936,19 +957,11 @@ impl H2Connection {
             }
         }
         drop(command_time);
-        self.service_pending_opens(core);
-
-        // Opening a stream is local bookkeeping and must stay cheap even
-        // while the kernel send buffer is full. Do not, however, keep
-        // rebuilding batches or retrying the same non-writable socket.
-        if self.write_waiting.load(Ordering::Acquire) {
-            return DriveOutcome::WriteBlocked;
-        }
-
-        let control_time = Scope::new(server, Step::WriteControlFrames);
-        if let Err(error) = Self::fill_control_frames(core) {
+        let blocked = self.write_waiting.load(Ordering::Acquire);
+        core.write_limit = if blocked { 0 } else { self.socket_queue.lock().unwrap().available() };
+        if let Err(error) = self.prepare_batch(core) {
             log::error!(
-                "HTTP/2 control frame encode failed: socket={}, error={error:?}",
+                "HTTP/2 outbound frame encode failed: socket={}, error={error:?}",
                 self.socket.id().as_u64()
             );
             self.state.store(CONNECTION_CLOSED, Ordering::Release);
@@ -956,10 +969,25 @@ impl H2Connection {
             self.close_core(core, RecvStreamError::ProtocolError);
             return DriveOutcome::Closed;
         }
-        drop(control_time);
+        if blocked {
+            DriveOutcome::WriteBlocked
+        } else if !core.control_frames.is_empty() || !core.ready_streams.is_empty() {
+            DriveOutcome::More
+        } else {
+            DriveOutcome::Idle
+        }
+    }
+
+    fn prepare_batch(&self, core: &mut H2WriterCore) -> Result<(), ()> {
+        let server = core.role == ConnectionRole::Server;
+        if core.write_limit > 0 {
+            let _time = Scope::new(server, Step::WriteControlFrames);
+            Self::fill_control_frames(core).map_err(|_| ())?;
+        }
+        // Even at zero budget we can register streams without producing bytes.
+        let mut streams = self.service_pending_opens(core)?;
         let ready_time = Scope::new(server, Step::WriteReadyStreams);
-        let mut streams = 0;
-        while core.write_bytes < WRITE_BYTES {
+        while core.batch.bytes < core.write_limit {
             let Some(stream) = core.ready_streams.pop_front() else { break };
             stream.ready_queued.store(false, Ordering::Release);
             if !core.streams.contains_key(&stream.id) {
@@ -968,22 +996,20 @@ impl H2Connection {
                 stream.wake_sender();
                 continue;
             }
-            let stream_id = stream.id;
-            let batch_len = core.write_bytes;
-            if let Err(error) = self.drain_stream(core, stream) {
-                log::error!(
-                    "HTTP/2 outbound stream encode failed: socket={}, stream={stream_id:?}, error={error:?}",
-                    self.socket.id().as_u64()
-                );
-                self.state.store(CONNECTION_CLOSED, Ordering::Release);
-                self.shutdown_socket();
-                self.close_core(core, RecvStreamError::ProtocolError);
-                return DriveOutcome::Closed;
-            }
-            if core.write_bytes == batch_len && profile::enabled() {
+            let batch_len = core.batch.bytes;
+            self.drain_stream(core, stream)?;
+            if core.batch.bytes == batch_len && profile::enabled() {
                 profile::record_event(ProfileEvent::H2ReadyDrainNoOutput, 1);
             }
             streams += 1;
+        }
+        drop(ready_time);
+        {
+            let _time = Scope::new(server, Step::WriteReapStreams);
+            self.reap_terminal_streams(core);
+        }
+        if !core.pending_opens.is_empty() {
+            streams += self.service_pending_opens(core)?;
         }
         if streams != 0 && profile::enabled() {
             profile::record_event(ProfileEvent::H2DriveReadyStreams, streams as u64);
@@ -995,37 +1021,7 @@ impl H2Connection {
                 streams as u64,
             );
         }
-        drop(ready_time);
-        {
-            let _time = Scope::new(server, Step::WriteReapStreams);
-            self.reap_terminal_streams(core);
-        }
-        self.service_pending_opens(core);
-
-        match self.flush(core, WRITE_BYTES) {
-            Ok(true) => {}
-            Ok(false) => return DriveOutcome::WriteBlocked,
-            Err(error) => {
-                log::warn!(
-                    "HTTP/2 write failed: socket={}, error={error}",
-                    self.socket.id().as_u64()
-                );
-                self.state.store(CONNECTION_CLOSED, Ordering::Release);
-                self.shutdown_socket();
-                self.close_core(core, RecvStreamError::ConnectionClosed);
-                return DriveOutcome::Closed;
-            }
-        }
-
-        if self.has_immediate_work()
-            || !core.control_frames.is_empty()
-            || core.write_bytes != 0
-            || !core.ready_streams.is_empty()
-        {
-            DriveOutcome::More
-        } else {
-            DriveOutcome::Idle
-        }
+        Ok(())
     }
 
     fn apply_read_meta(
@@ -1268,13 +1264,14 @@ impl H2Connection {
         }
     }
 
-    fn service_pending_opens(&self, core: &mut H2WriterCore) {
+    fn service_pending_opens(&self, core: &mut H2WriterCore) -> Result<usize, ()> {
+        let mut drained = 0;
         let _time = Scope::new(core.role == ConnectionRole::Server, Step::WriteOpenStreams);
         if self.state.load(Ordering::Acquire) != CONNECTION_OPEN {
             while let Some(open) = core.pending_opens.pop_front() {
                 open.fail(OpenStreamError::ConnectionDraining);
             }
-            return;
+            return Ok(drained);
         }
         let limit = core.peer_settings.max_concurrent_streams.unwrap_or(u32::MAX) as usize;
         while core.streams.len() < limit {
@@ -1293,14 +1290,14 @@ impl H2Connection {
                 while let Some(open) = core.pending_opens.pop_front() {
                     open.fail(OpenStreamError::ConnectionDraining);
                 }
-                return;
+                return Ok(drained);
             };
             core.next_local_stream_id = core.next_local_stream_id.saturating_add(2);
             let slot = match unsafe { H2StreamShared::resource_pool().acquire_uninit() } {
                 Ok(slot) => slot,
                 Err(_) => {
                     open.fail(OpenStreamError::Busy);
-                    return;
+                    return Ok(drained);
                 }
             };
             let (driver, completion, handoff) = match open {
@@ -1315,9 +1312,6 @@ impl H2Connection {
                 core.peer_settings.initial_window_size,
             );
             core.streams.insert(id, stream.clone());
-            let Some(connection) = self.resource() else {
-                return;
-            };
             if let Some(driver) = driver {
                 let cancel = H2StreamCancel { connection: stream.connection, stream_id: id };
                 timing::point(false, id.as_u32(), "opened");
@@ -1326,12 +1320,23 @@ impl H2Connection {
                     unsafe { &mut *stream.send.get() }.initial_send = Some(direct);
                     self.notify_reader(ReaderCommand::Register(stream.clone(), Some(driver)));
                     stream.write_ready.store(true, Ordering::Release);
-                    Self::queue_ready(core, stream);
+                    // Do not bypass an older ready stream or a missing first
+                    // HEADERS. Large/blocked DATA re-enters the normal scheduler.
+                    if core.ready_streams.is_empty()
+                        && id.as_u32() == core.next_wire_stream_id
+                        && core.batch.bytes < core.write_limit
+                    {
+                        self.drain_stream(core, stream)?;
+                        drained += 1;
+                    } else {
+                        Self::queue_ready(core, stream);
+                    }
                 } else {
                     core.streams.remove(&id);
                     drop(driver);
                 }
             } else {
+                let Some(connection) = self.resource() else { return Ok(drained) };
                 self.notify_reader(ReaderCommand::Register(stream.clone(), None));
                 if let Some(completion) = completion {
                     completion.complete(Ok(H2Stream { shared: stream, connection, split: false }));
@@ -1340,6 +1345,7 @@ impl H2Connection {
                 }
             }
         }
+        Ok(drained)
     }
 
     fn new_stream_shared(
@@ -1530,12 +1536,24 @@ impl H2Connection {
             };
             profile::record_event(event, encoded_len as u64);
         }
-        core.write_bytes += encoded_len;
-        core.write_segments.push_back(WriteSegment {
+        core.batch.bytes += encoded_len;
+        let (header_len, payload) = if let Some(builder) = &mut core.packing {
+            builder.put_slice(&header);
+            for chunk in frame.payload.chunks() {
+                builder.put_slice(chunk);
+            }
+            if !frame.header.flags.contains(FrameFlags::END_STREAM) {
+                return Ok(());
+            }
+            (0, core.packing.take().unwrap().finish())
+        } else {
+            (frame::FRAME_HEADER_LEN as u8, frame.payload)
+        };
+        core.batch.segments.push_back(WriteSegment {
             header,
-            header_len: frame::FRAME_HEADER_LEN as u8,
+            header_len,
             header_pos: 0,
-            payload: frame.payload,
+            payload,
             class,
             terminal_stream,
         });
@@ -1593,6 +1611,25 @@ impl H2Connection {
                 let _time = Scope::new(core.role == ConnectionRole::Server, Step::WriteHpack);
                 direct.headers.encode(&mut core.hpack_encoder).map_err(|_| ())?
             };
+            // A complete small send can be emitted directly into one contiguous
+            // segment. The normal frame encoder still owns flags and flow control.
+            if let Some(payload) = &direct.payload {
+                // SAFETY: only the protocol owner accesses the send window.
+                let window =
+                    unsafe { &*stream.send.get() }.send_window.min(core.connection_send_window);
+                let trailer_len = match &direct.trailers {
+                    None => 0,
+                    Some(SendHeaders::Encoded(block)) => frame::FRAME_HEADER_LEN + block.len(),
+                    Some(SendHeaders::Fields(_)) => MAX_PACKED_BYTES + 1,
+                };
+                let len = 2 * frame::FRAME_HEADER_LEN + encoded.len() + payload.len() + trailer_len;
+                if len <= MAX_PACKED_BYTES
+                    && len <= core.peer_settings.max_frame_size as usize
+                    && payload.len() <= window.max(0) as usize
+                {
+                    core.packing = Some(IoBufBuilder::with_contiguous_prefix(len));
+                }
+            }
             Self::append_header_frames(core, stream.id, encoded, headers_end_stream)?;
             stream.state.fetch_and(!STREAM_DIRECT_SEND_PENDING, Ordering::AcqRel);
             stream.wake_sender();
@@ -1647,7 +1684,8 @@ impl H2Connection {
             Self::append_header_frames(core, stream.id, encoded, true)?;
             self.mark_local_end(core, &stream);
         }
-        while core.write_bytes < WRITE_BYTES {
+        debug_assert!(core.packing.is_none());
+        while core.batch.bytes < core.write_limit {
             let Some(item) = stream.outbound.get().and_then(|queue| queue.pop()) else { break };
             stream.wake_sender();
             match item {
@@ -1815,140 +1853,6 @@ impl H2Connection {
         }
     }
 
-    fn flush(&self, core: &mut H2WriterCore, budget: usize) -> io::Result<bool> {
-        let server = core.role == ConnectionRole::Server;
-        let _time = Scope::new(server, Step::WriteFlush);
-        let mut written = 0;
-        while core.write_bytes != 0 && written < budget {
-            let iov_time = Scope::new(server, Step::WriteIovBuild);
-            let mut slots = [const { MaybeUninit::<IoSlice<'_>>::uninit() }; WRITEV_SLICES];
-            let mut count = 0;
-            for segment in &core.write_segments {
-                if segment.header_pos != segment.header_len {
-                    slots[count].write(IoSlice::new(
-                        &segment.header[segment.header_pos as usize..segment.header_len as usize],
-                    ));
-                    count += 1;
-                    if count == slots.len() {
-                        break;
-                    }
-                }
-                for chunk in segment.payload.chunks() {
-                    slots[count].write(IoSlice::new(chunk));
-                    count += 1;
-                    if count == slots.len() {
-                        break;
-                    }
-                }
-                if count == slots.len() {
-                    break;
-                }
-            }
-            // SAFETY: exactly the first `count` slots are initialized, and their
-            // segment storage remains borrowed until the syscall returns.
-            let slices =
-                unsafe { std::slice::from_raw_parts(slots.as_ptr().cast::<IoSlice<'_>>(), count) };
-            if profile::enabled() {
-                profile::record_event(ProfileEvent::H2WriteIovCount, count as u64);
-                profile::record_event(
-                    ProfileEvent::H2WriteAttemptBytes,
-                    slices[..count].iter().map(|slice| slice.len() as u64).sum(),
-                );
-            }
-            drop(iov_time);
-            let syscall_time = Scope::new(server, Step::WriteSyscall);
-            let result = self.socket.transport().try_write_vectored(&slices[..count]);
-            let written_at = timing::active().then(std::time::Instant::now);
-            drop(syscall_time);
-            match result {
-                Ok(0) => return Ok(false),
-                Ok(count) => {
-                    let consume_time = Scope::new(server, Step::WriteConsume);
-                    let (application, control) =
-                        Self::consume_write_segments(core, count, written_at);
-                    drop(consume_time);
-                    written += count;
-                    if profile::enabled() {
-                        profile::record_event(ProfileEvent::H2WriteOk, 1);
-                        profile::record_event(ProfileEvent::H2WriteOkBytes, count as u64);
-                        profile::record_event(
-                            match core.role {
-                                ConnectionRole::Client => ProfileEvent::H2ClientWriteOk,
-                                ConnectionRole::Server => ProfileEvent::H2ServerWriteOk,
-                            },
-                            1,
-                        );
-                        if application != 0 {
-                            profile::record_event(
-                                ProfileEvent::H2AppWriteBytes,
-                                application as u64,
-                            );
-                        }
-                        if control != 0 {
-                            profile::record_event(
-                                ProfileEvent::H2ControlWriteBytes,
-                                control as u64,
-                            );
-                        }
-                        profile::record_event(
-                            match (application != 0, control != 0) {
-                                (true, false) => ProfileEvent::H2AppOnlyWrite,
-                                (false, true) => ProfileEvent::H2ControlOnlyWrite,
-                                (true, true) => ProfileEvent::H2MixedWrite,
-                                (false, false) => {
-                                    unreachable!("positive write consumed no segment")
-                                }
-                            },
-                            1,
-                        );
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if profile::enabled() {
-                        profile::record_event(ProfileEvent::H2WriteWouldBlock, 1);
-                    }
-                    return Ok(false);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(true)
-    }
-
-    fn consume_write_segments(
-        core: &mut H2WriterCore,
-        mut bytes: usize,
-        written_at: Option<std::time::Instant>,
-    ) -> (usize, usize) {
-        let mut application = 0;
-        let mut control = 0;
-        while bytes != 0 {
-            let segment = core
-                .write_segments
-                .front_mut()
-                .expect("HTTP/2 write batch and segment ledger diverged");
-            let head = bytes.min((segment.header_len - segment.header_pos) as usize);
-            segment.header_pos += head as u8;
-            bytes -= head;
-            let body = bytes.min(segment.payload.len());
-            segment.payload.consume(body);
-            bytes -= body;
-            let consumed = head + body;
-            core.write_bytes -= consumed;
-            match segment.class {
-                WriteClass::Application => application += consumed,
-                WriteClass::Control => control += consumed,
-            }
-            if segment.header_pos == segment.header_len && segment.payload.is_empty() {
-                if let (Some(stream), Some(at)) = (segment.terminal_stream, written_at) {
-                    timing::point_at(core.role == ConnectionRole::Server, stream, "written", at);
-                }
-                core.write_segments.pop_front();
-            }
-        }
-        (application, control)
-    }
-
     fn has_immediate_work(&self) -> bool {
         self.notified.load(Ordering::Acquire) || !self.commands.is_empty()
     }
@@ -2035,8 +1939,9 @@ impl H2Connection {
         core.ready_streams.clear();
         core.terminal_streams.clear();
         core.control_frames.clear();
-        core.write_bytes = 0;
-        core.write_segments.clear();
+        core.packing = None;
+        core.batch = WriteBatch::default();
+        self.socket_queue.lock().unwrap().pending = WriteBatch::default();
 
         while let Some(open) = core.pending_opens.pop_front() {
             open.fail(OpenStreamError::ConnectionClosed);
