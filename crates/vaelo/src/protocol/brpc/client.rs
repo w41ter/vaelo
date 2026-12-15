@@ -205,7 +205,6 @@ async fn read_next_response(
     mut input: IoBuf,
 ) {
     let failure = loop {
-        tokio::task::coop::consume_budget().await;
         let decode_start = profile::enabled().then(Instant::now);
         match protocol.decode_response(&mut input) {
             Ok(Some(response)) => {

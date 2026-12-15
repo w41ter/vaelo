@@ -5,9 +5,11 @@
 //! only the handoff, never the syscall or the protocol state.
 
 use super::*;
+use crate::transport::tcp::write_queue::{self, Buffers, SocketWriter};
+pub(super) type SocketQueue = write_queue::WriteQueue<WriteBatch>;
 
 #[derive(Default)]
-pub(super) struct WriteBatch {
+pub(crate) struct WriteBatch {
     pub(super) bytes: usize,
     pub(super) segments: VecDeque<WriteSegment>,
 }
@@ -45,7 +47,11 @@ impl WriteBatch {
         }
         (application, control)
     }
-
+}
+impl Buffers for WriteBatch {
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
     fn append(&mut self, next: &mut Self) {
         if self.bytes == 0 {
             std::mem::swap(self, next);
@@ -56,105 +62,39 @@ impl WriteBatch {
     }
 }
 
-#[derive(Default)]
-pub(super) struct SocketQueue {
-    pub(super) pending: WriteBatch,
-    in_flight: usize,
-    resume_protocol: bool,
-}
-
-impl SocketQueue {
-    pub(super) fn available(&self) -> usize {
-        WRITE_BYTES.saturating_sub(self.in_flight + self.pending.bytes)
-    }
-
-    // Restore any unsent suffix ahead of concurrently published frames.
-    // Return true exactly once when a deferred protocol turn can resume.
-    fn finish(&mut self, batch: &mut WriteBatch) -> bool {
-        debug_assert!(self.in_flight >= batch.bytes);
-        self.in_flight = 0;
-        if batch.bytes != 0 {
-            batch.append(&mut self.pending);
-            std::mem::swap(batch, &mut self.pending);
-        }
-        self.available() != 0 && std::mem::take(&mut self.resume_protocol)
-    }
-
-    fn take(&mut self) -> WriteBatch {
-        debug_assert!(self.in_flight == 0 && self.pending.bytes != 0);
-        self.in_flight = self.pending.bytes;
-        std::mem::take(&mut self.pending)
-    }
-}
-
 impl H2Connection {
-    // Called before releasing the protocol owner, so even racing producers
-    // cannot overtake an earlier batch.
     pub(super) fn publish_batch(&self, batch: &mut WriteBatch, more: bool) -> Option<WriteBatch> {
         let mut queue = self.socket_queue.lock().unwrap();
-        if batch.bytes != 0 {
-            queue.pending.append(batch);
+        let first = queue.publish(batch);
+        if more && !queue.wait_for_capacity() {
+            self.mark_work();
         }
-        if more {
-            if queue.available() == 0 {
-                queue.resume_protocol = true;
-            } else {
-                self.mark_work();
-            }
-        }
-        if queue.in_flight != 0
-            || queue.pending.bytes == 0
-            || self.write_waiting.load(Ordering::Acquire)
-        {
-            return None;
-        }
-        self.socket_busy.store(true, Ordering::Relaxed);
-        Some(queue.take())
+        first
     }
 
-    pub(super) fn write_batches(&self, mut batch: WriteBatch) {
-        let mut budget = WRITE_BYTES;
-        loop {
-            let before = batch.bytes;
-            let blocked = match self.flush(&mut batch, budget) {
-                Ok(ready) => !ready,
-                Err(error) => {
-                    log::warn!(
-                        "HTTP/2 write failed: socket={}, error={error}",
-                        self.socket.id().as_u64()
-                    );
-                    self.state.store(CONNECTION_CLOSED, Ordering::Release);
-                    self.shutdown_socket();
-                    self.notify_driver();
-                    false
-                }
-            };
-            budget = budget.saturating_sub(before - batch.bytes);
-            let mut queue = self.socket_queue.lock().unwrap();
-            if self.state.load(Ordering::Acquire) == CONNECTION_CLOSED {
-                queue.in_flight = 0;
-                queue.pending = WriteBatch::default();
-                self.socket_busy.store(false, Ordering::Relaxed);
-                return;
-            }
-            if queue.finish(&mut batch) {
-                self.notify_driver();
-            }
-            if blocked || budget == 0 || queue.pending.bytes == 0 {
-                self.socket_busy.store(false, Ordering::Relaxed);
-                if blocked {
-                    self.write_waiting.store(true, Ordering::Release);
-                    self.wake_driver();
-                } else if queue.pending.bytes != 0 {
-                    self.notify_driver();
-                } else {
-                    queue.pending = batch;
-                }
-                return;
-            }
-            std::mem::swap(&mut batch, &mut queue.pending);
-            queue.in_flight = batch.bytes;
-        }
+    pub(super) fn write_batches(self: Resource<Self>, batch: WriteBatch) {
+        write_queue::write(self, batch, WRITE_BYTES);
+    }
+}
+
+impl SocketWriter for Resource<H2Connection> {
+    type Batch = WriteBatch;
+    fn queue(&self) -> &Mutex<SocketQueue> {
+        &self.socket_queue
+    }
+    fn socket(&self) -> &TcpSocket {
+        &self.socket
+    }
+    fn runtime(&self) -> &tokio::runtime::Handle {
+        &self.runtime
+    }
+    fn capacity_available(&self) {
+        self.mark_work();
+        self.defer_writer();
+    }
+    fn failed(&self, error: io::Error) {
+        log::warn!("HTTP/2 write failed: socket={}, error={error}", self.socket.id().as_u64());
+        self.close();
     }
 
     fn flush(&self, batch: &mut WriteBatch, budget: usize) -> io::Result<bool> {
@@ -203,7 +143,7 @@ impl H2Connection {
             let written_at = timing::active().then(std::time::Instant::now);
             drop(syscall_time);
             match result {
-                Ok(0) => return Ok(false),
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(count) => {
                     let consume_time = Scope::new(server, Step::WriteConsume);
                     let (application, control) = batch.consume(server, count, written_at);
@@ -277,13 +217,13 @@ mod tests {
     #[test]
     fn partial_frame_precedes_concurrent_publication_and_releases_budget_once() {
         for consumed in [0, 3, 9, 11] {
-            let mut queue = SocketQueue::default();
+            let mut queue = SocketQueue::new(WRITE_BYTES);
             queue.pending.segments.push_back(segment(1, 4));
             queue.pending.bytes = 13;
             let mut first = queue.take();
             queue.pending.segments.push_back(segment(3, WRITE_BYTES - 13 - 9));
             queue.pending.bytes = WRITE_BYTES - 13;
-            queue.resume_protocol = true;
+            assert!(queue.wait_for_capacity());
             assert_eq!(queue.available(), 0);
             assert_eq!(first.consume(false, consumed, None), (consumed, 0));
             assert_eq!(queue.finish(&mut first), consumed > 0);

@@ -52,7 +52,6 @@ impl ServerSession {
     /// reader before handling the final request locally.
     async fn read_next_request(self: Resource<Self>, mut input: IoBuf) {
         loop {
-            tokio::task::coop::consume_budget().await;
             let decode_start = profile::enabled().then(std::time::Instant::now);
             match self.protocol.decode_request(&mut input) {
                 Ok(Some(request)) => {

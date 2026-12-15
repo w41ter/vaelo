@@ -20,9 +20,9 @@ use super::{GrpcOptions, status_from_h2_reset};
 use crate::client::recycler::{ClientActivityGuard, ClientConnectionState};
 use crate::foundation::cow_hash_map::CowHashMap;
 use crate::protocol::http2::connection::{
-    ConnectionRole, FlowCredit, H2Connection, H2DirectSend, H2RecvStream, H2SendStream, H2Stream,
-    H2StreamCancel, H2StreamDisposition, H2StreamDriver, H2StreamHandoff, OpenStreamError,
-    ReceivedEvent, RecvStreamError, SendStreamError,
+    ConnectionRole, FlowCredit, H2Connection, H2RecvStream, H2SendStream, H2Stream, H2StreamCancel,
+    H2StreamDisposition, H2StreamHandoff, H2UnaryOpen, OpenStreamError, ReceivedEvent,
+    RecvStreamError, SendStreamError,
 };
 use crate::protocol::http2::hpack::{HeaderBlock, HeaderField, HeaderIndexing};
 use crate::request_options::RequestOptions;
@@ -72,8 +72,8 @@ enum GrpcExchangeState {
 
 struct GrpcUnaryState {
     published_at: Option<Instant>,
-    headers: Option<IoBuf>,
-    payload: Option<IoBuf>,
+    // Only populated while waiting for a connection.
+    pending_send: Option<(IoBuf, IoBuf)>,
     decoder: MessageStreamDecoder,
     response_headers_seen: bool,
     response: Option<IoBuf>,
@@ -163,8 +163,7 @@ pub(crate) fn submit_unary(
             cancel: Mutex::new(None),
             state: UnsafeCell::new(GrpcExchangeState::Unary(GrpcUnaryState {
                 published_at: None,
-                headers: Some(headers),
-                payload: Some(payload),
+                pending_send: None,
                 decoder: MessageStreamDecoder::new(
                     config.max_decoding_message_size,
                     MessageDirection::Response,
@@ -178,7 +177,7 @@ pub(crate) fn submit_unary(
         })
         .map_err(|_| Status::new(StatusCode::ResourceExhausted, "gRPC call resources exhausted"))?;
     drop(alloc_time);
-    GrpcConnection::submit(connection, exchange);
+    GrpcConnection::submit(connection, exchange, Some((headers, payload)));
     Ok(())
 }
 
@@ -227,7 +226,7 @@ pub(crate) fn submit_streaming(
             state: UnsafeCell::new(GrpcExchangeState::Streaming(call.clone())),
         })
         .map_err(|_| Status::new(StatusCode::ResourceExhausted, "gRPC call resources exhausted"))?;
-    GrpcConnection::submit(connection, exchange);
+    GrpcConnection::submit(connection, exchange, None);
     let sender = call.request_streaming.then(|| GrpcClientSendStream {
         call: call.clone(),
         h2: None,
@@ -312,14 +311,18 @@ impl GrpcConnection {
         }
     }
 
-    fn submit(connection: Resource<Self>, exchange: Resource<GrpcUnaryExchange>) {
+    fn submit(
+        connection: Resource<Self>,
+        exchange: Resource<GrpcUnaryExchange>,
+        send: Option<(IoBuf, IoBuf)>,
+    ) {
         let _time = Scope::new(false, Step::WriteSubmitQueue);
         if connection.state.load(Ordering::Acquire) == CONNECTION_CONNECTED
             && let Some(h2) = connection.current_h2()
             && h2.is_accepting_streams()
         {
             if exchange.context.is_active() {
-                match GrpcUnaryExchange::into_publication(exchange).publish(&h2) {
+                match GrpcUnaryExchange::into_publication(exchange, send).publish(&h2) {
                     Ok(()) => h2.drive_published(),
                     Err((error, publication)) => {
                         publication.reject(error);
@@ -333,6 +336,13 @@ impl GrpcConnection {
                 }
             }
             return;
+        }
+        if let Some(send) = send {
+            // SAFETY: this exchange has not been published to the connect queue.
+            let GrpcExchangeState::Unary(state) = (unsafe { &mut *exchange.state.get() }) else {
+                unreachable!()
+            };
+            state.pending_send = Some(send);
         }
         let exchange_id = exchange.id().as_u64();
         let previous = connection.submit_head.swap(exchange_id, Ordering::AcqRel);
@@ -490,7 +500,7 @@ impl GrpcConnection {
             let current_id = cursor.exchange.id().as_u64();
             let next = cursor.exchange.take_next();
             let unavailable = if cursor.exchange.context.is_active() {
-                let publication = GrpcUnaryExchange::into_publication(cursor.exchange);
+                let publication = GrpcUnaryExchange::into_publication(cursor.exchange, None);
                 let result = match publication.publish(&h2) {
                     Err((OpenStreamError::Busy, publication)) => {
                         h2.drive_published();
@@ -611,15 +621,15 @@ struct SubmitCursor {
 }
 
 enum GrpcOpenPublication {
-    Driven(H2StreamDriver),
+    Unary(H2UnaryOpen),
     Handoff(H2StreamHandoff),
 }
 
 impl GrpcOpenPublication {
     fn publish(self, h2: &H2Connection) -> Result<(), (OpenStreamError, GrpcOpenPublication)> {
         match self {
-            Self::Driven(driver) => {
-                h2.publish_stream(driver).map_err(|(error, driver)| (error, Self::Driven(driver)))
+            Self::Unary(open) => {
+                h2.publish_unary(open).map_err(|(error, open)| (error, Self::Unary(open)))
             }
             Self::Handoff(handoff) => h2
                 .publish_handoff(handoff)
@@ -629,7 +639,7 @@ impl GrpcOpenPublication {
 
     fn reject(self, error: OpenStreamError) {
         match self {
-            Self::Driven(driver) => driver.reject(error),
+            Self::Unary(open) => open.receiver.reject(error),
             Self::Handoff(handoff) => handoff.reject(error),
         }
     }
@@ -643,17 +653,22 @@ impl SubmitCursor {
 }
 
 impl GrpcUnaryExchange {
-    fn into_publication(exchange: Resource<Self>) -> GrpcOpenPublication {
-        // SAFETY: before publication, the submit owner is the only accessor.
+    fn into_publication(
+        exchange: Resource<Self>,
+        send: Option<(IoBuf, IoBuf)>,
+    ) -> GrpcOpenPublication {
+        // SAFETY: the submitter owns the exchange until publication.
         if let GrpcExchangeState::Unary(state) = unsafe { &mut *exchange.state.get() } {
             state.published_at = timing::active().then(Instant::now);
-        }
-        let streaming =
-            unsafe { matches!(&*exchange.state.get(), GrpcExchangeState::Streaming(_)) };
-        if streaming {
-            GrpcOpenPublication::Handoff(Self::into_handoff(exchange))
+            let (headers, body) =
+                send.or_else(|| state.pending_send.take()).expect("unary request published once");
+            GrpcOpenPublication::Unary(H2UnaryOpen {
+                headers,
+                body,
+                receiver: UnaryReceiver(exchange),
+            })
         } else {
-            GrpcOpenPublication::Driven(Self::into_driver(exchange))
+            GrpcOpenPublication::Handoff(Self::into_handoff(exchange))
         }
     }
 
@@ -696,19 +711,6 @@ impl GrpcUnaryExchange {
         self.next.store(NULL_ID, Ordering::Release);
     }
 
-    fn into_driver(exchange: Resource<Self>) -> H2StreamDriver {
-        let token = exchange.into_owned_id().as_u64();
-        H2StreamDriver::new(
-            token,
-            Self::driver_active,
-            Self::driver_opened,
-            Self::driver_event,
-            Self::driver_rejected,
-            Self::driver_failed,
-            Self::driver_release,
-        )
-    }
-
     fn into_handoff(exchange: Resource<Self>) -> H2StreamHandoff {
         let token = exchange.into_owned_id().as_u64();
         H2StreamHandoff::new(
@@ -716,7 +718,7 @@ impl GrpcUnaryExchange {
             Self::handoff_active,
             Self::handoff_opened,
             Self::handoff_rejected,
-            Self::driver_release,
+            Self::handoff_release,
         )
     }
 
@@ -745,13 +747,20 @@ impl GrpcUnaryExchange {
             }
         }
     }
+}
 
-    fn driver_active(token: u64) -> bool {
-        Self::get(token).is_some_and(|exchange| exchange.context.is_active())
+/// Moved from the open command to the reader once a stream ID is assigned.
+/// No raw reference transfer or per-frame pool lookup is needed.
+pub(crate) struct UnaryReceiver(Resource<GrpcUnaryExchange>);
+
+impl UnaryReceiver {
+    pub(crate) fn is_active(&self) -> bool {
+        self.0.context.is_active()
     }
 
-    fn driver_opened(token: u64, cancel: H2StreamCancel) -> Option<H2DirectSend> {
-        let exchange = Self::get(token)?;
+    pub(crate) fn bind(&mut self, cancel: H2StreamCancel) -> bool {
+        let exchange = &self.0;
+        let token = exchange.id().as_u64();
         let id = cancel.trace_id();
         if timing::sampled(id) {
             if let Some(at) = exchange.submitted_at {
@@ -759,31 +768,24 @@ impl GrpcUnaryExchange {
             }
             exchange.context.set_h2_trace_id(id);
         }
-        if !exchange.context.is_active() {
-            return None;
-        }
-        // SAFETY: this callback is invoked by the H2 connection owner.
-        let GrpcExchangeState::Unary(state) = (unsafe { &mut *exchange.state.get() }) else {
-            return None;
+        // SAFETY: bind runs once before the receiver is handed to the reader.
+        let GrpcExchangeState::Unary(state) = (unsafe { &*exchange.state.get() }) else {
+            unreachable!()
         };
         if let Some(at) = state.published_at {
             timing::point_at(false, id, "published", at);
         }
         *exchange.cancel.lock().unwrap() = Some(cancel);
-        if !exchange.context.set_completion_notifier(token, Self::driver_cancel) {
+        if !exchange.context.set_completion_notifier(token, GrpcUnaryExchange::cancel) {
             exchange.cancel.lock().unwrap().take();
-            return None;
+            return false;
         }
-        let headers = state.headers.take().expect("gRPC stream is opened once");
-        let payload = state.payload.take().expect("gRPC request payload is submitted once");
-        Some(H2DirectSend::complete_encoded(headers, payload))
+        true
     }
 
-    fn driver_event(token: u64, event: ReceivedEvent) -> H2StreamDisposition {
+    pub(crate) fn receive(&mut self, event: ReceivedEvent) -> H2StreamDisposition {
         let _time = Scope::new(false, Step::ReadGrpcReceive);
-        let Some(exchange) = Self::get(token) else {
-            return H2StreamDisposition::Cancel;
-        };
+        let exchange = &self.0;
         if !exchange.context.is_active() {
             return H2StreamDisposition::Cancel;
         }
@@ -808,20 +810,22 @@ impl GrpcUnaryExchange {
         }
     }
 
-    fn driver_failed(token: u64, error: RecvStreamError) {
-        if let Some(exchange) = Self::get(token) {
-            exchange.complete(Err(recv_status(error)));
-        }
+    pub(crate) fn fail(self, error: RecvStreamError) {
+        self.0.complete(Err(recv_status(error)));
     }
 
-    fn driver_rejected(token: u64, error: OpenStreamError) {
-        let status = open_status(error);
-        if let Some(exchange) = Self::get(token) {
-            exchange.complete(Err(status));
-        }
+    pub(crate) fn reject(self, error: OpenStreamError) {
+        self.0.complete(Err(open_status(error)));
     }
 
-    fn driver_cancel(token: u64) {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self(tests::test_exchange())
+    }
+}
+
+impl GrpcUnaryExchange {
+    fn cancel(token: u64) {
         let Some(exchange) = Self::get(token) else {
             return;
         };
@@ -831,10 +835,10 @@ impl GrpcUnaryExchange {
         }
     }
 
-    fn driver_release(token: u64) {
+    fn handoff_release(token: u64) {
         let id = resource_id(token);
-        // SAFETY: H2StreamDriver owns exactly the reference transferred by
-        // `into_driver`, and invokes this release callback exactly once.
+        // SAFETY: H2StreamHandoff owns exactly the reference transferred by
+        // `into_handoff`, and invokes this release callback exactly once.
         drop(unsafe { Self::resource_pool().reclaim_owned_id(id) });
     }
 
@@ -1551,7 +1555,7 @@ mod tests {
     use super::*;
     use crate::foundation::cow_hash_map::DEFAULT_BUCKETS;
 
-    fn test_exchange() -> Resource<GrpcUnaryExchange> {
+    pub(super) fn test_exchange() -> Resource<GrpcUnaryExchange> {
         let context = CallContext::resource_pool()
             .acquire_with_init(|| CallContext::new(None, false))
             .unwrap();
@@ -1563,8 +1567,7 @@ mod tests {
                 cancel: Mutex::new(None),
                 state: UnsafeCell::new(GrpcExchangeState::Unary(GrpcUnaryState {
                     published_at: None,
-                    headers: Some(IoBuf::new()),
-                    payload: Some(IoBuf::new()),
+                    pending_send: None,
                     decoder: MessageStreamDecoder::new(1024, MessageDirection::Response),
                     response_headers_seen: false,
                     response: None,

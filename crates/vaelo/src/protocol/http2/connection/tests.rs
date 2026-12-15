@@ -62,14 +62,11 @@ async fn releasing_next_wire_stream_does_not_publish_duplicates() {
     assert!(core.ready_streams.pop_front().is_none());
 
     H2Connection::queue_ready(core, stream.clone());
-    connection.write_waiting.store(true, Ordering::Release);
-    assert!(!connection.has_runnable_work());
-    connection.commands.push(ConnectionCommand::ReadBatch(Vec::new()));
-    assert!(connection.has_runnable_work());
-
+    assert!(!connection.has_immediate_work());
+    connection.commands.push(ConnectionCommand::Read(WriterMeta::PeerEnd(stream.id)));
+    assert!(connection.has_immediate_work());
     core.streams.clear();
     core.ready_streams.pop_front();
-    connection.write_waiting.store(false, Ordering::Release);
     connection.commands.pop();
     connection.writer_owned.store(false, Ordering::Release);
     connection.close();
@@ -480,7 +477,7 @@ async fn server_reader_dispatches_buffered_request_before_reading_socket() {
         .acquire_with_init(|| TcpSocket::new(TcpTransport::new(server)))
         .unwrap();
 
-    let (connection, mut reader) = H2Connection::new_server(
+    let (connection, reader) = H2Connection::new_server(
         socket,
         payload(&input),
         H2ServerLimits {
@@ -491,15 +488,15 @@ async fn server_reader_dispatches_buffered_request_before_reading_socket() {
     )
     .unwrap();
 
-    let batch =
-        tokio::time::timeout(Duration::from_secs(1), reader.read_batch()).await.unwrap().unwrap();
-    let accepted: Vec<_> =
-        batch
-            .into_iter()
-            .filter_map(|event| {
-                if let H2ReadEvent::Accepted(accepted) = event { Some(accepted) } else { None }
-            })
-            .collect();
+    tokio::spawn(reader.run());
+    let accepted = tokio::time::timeout(Duration::from_secs(1), async {
+        [
+            H2Connection::read_server_stream(&connection).await.unwrap(),
+            H2Connection::read_server_stream(&connection).await.unwrap(),
+        ]
+    })
+    .await
+    .unwrap();
     assert_eq!(accepted.iter().map(|a| a.stream.id().as_u32()).collect::<Vec<_>>(), [1, 3]);
     connection.close();
 }
@@ -1771,7 +1768,7 @@ async fn grpc_streams_use_per_message_instead_of_cumulative_http_body_limit() {
     }
     wire.extend(flatten(&frame::encode(request_headers_frame(&mut encoder, 3, None)).unwrap()));
     wire.extend(data_frames(3, 5));
-    let mut reader = H2Reader::new(
+    let reader = H2Reader::new(
         connection.clone(),
         ConnectionRole::Server,
         payload(&wire),
@@ -1782,21 +1779,12 @@ async fn grpc_streams_use_per_message_instead_of_cumulative_http_body_limit() {
             max_concurrent_streams: None,
         }),
     );
-    let batch = reader.read_batch().await.unwrap();
-    let mut accepted = Vec::new();
-    let mut failed = Vec::new();
-    for event in batch {
-        match event {
-            H2ReadEvent::Accepted(stream) => accepted.push(stream),
-            H2ReadEvent::Failed { id, error } => {
-                failed.push(id.as_u32());
-                reader.deliver_failure(id, error);
-            }
-            H2ReadEvent::Stream { id, event } => reader.deliver(id, event),
-            H2ReadEvent::Retired(id) => reader.retire(id),
-        }
-    }
-    assert_eq!(failed, [3]);
+    tokio::spawn(reader.run());
+    let accepted = [
+        H2Connection::read_server_stream(&connection).await.unwrap(),
+        H2Connection::read_server_stream(&connection).await.unwrap(),
+    ];
+    assert_eq!(accepted[1].stream.id().as_u32(), 3);
     assert_eq!(accepted[0].stream.shared.state.load(Ordering::Acquire) & STREAM_FAILED, 0);
     assert_ne!(accepted[1].stream.shared.state.load(Ordering::Acquire) & STREAM_FAILED, 0);
     connection.close();
@@ -1814,42 +1802,36 @@ async fn producer_can_open_and_pack_streams_while_socket_is_owned() {
         let connection = H2Connection::new(ConnectionRole::Client, socket);
         peer.read_exact(&mut [0; CLIENT_HANDSHAKE_SIZE]).await.unwrap();
 
-        // Hold a real batch outside the protocol owner, as if inside writev. This
-        // current-thread test won't poll the driver until the next await.
+        // Hold a real batch outside the protocol owner, as if inside writev.
+        const STREAMS: usize = 64;
         let mut core = window_update_core(ConnectionRole::Client);
         H2Connection::append_frame(&mut core, window_update_frame(0, 1)).unwrap();
         let first = connection.publish_batch(&mut core.batch, false).unwrap();
-        for token in 0..HELP_BACKLOG {
-            let driver = H2StreamDriver::new(
-                token as u64,
-                |_| true,
-                |token, _| {
-                    Some(H2DirectSend::complete_encoded(
-                        payload(&[0x83, 0x87, 0x84]),
-                        payload(&[token as u8; 25]),
-                    ))
-                },
-                |_, _| H2StreamDisposition::Complete,
-                |_, _| panic!("unexpected rejection"),
-                |_, _| {},
-                |_| {},
+        for token in 0..STREAMS {
+            assert!(
+                connection
+                    .publish_unary(H2UnaryOpen {
+                        headers: payload(&[0x83, 0x87, 0x84]),
+                        body: payload(&[token as u8; 25]),
+                        receiver: UnaryReceiver::for_test(),
+                    })
+                    .is_ok()
             );
-            assert!(connection.publish_stream(driver).is_ok());
         }
         connection.drive_published();
         {
             let queue = connection.socket_queue.lock().unwrap();
-            assert_eq!(queue.pending.segments.len(), HELP_BACKLOG);
-            assert_eq!(queue.pending.bytes, HELP_BACKLOG * (9 + 3 + 9 + 25));
+            assert_eq!(queue.pending.segments.len(), STREAMS);
+            assert_eq!(queue.pending.bytes, STREAMS * (9 + 3 + 9 + 25));
             assert_eq!(queue.available(), WRITE_BYTES - first.bytes - queue.pending.bytes);
             for segment in &queue.pending.segments {
                 assert_eq!(segment.header_len, 0);
                 assert_eq!(segment.payload.chunks().count(), 1);
             }
         }
-        connection.write_batches(first);
+        connection.clone().write_batches(first);
         assert_eq!(read_wire_frame(&mut peer).await.header.kind, FrameKind::WindowUpdate);
-        for token in 0..HELP_BACKLOG {
+        for token in 0..STREAMS {
             let headers = read_wire_frame(&mut peer).await;
             let data = read_wire_frame(&mut peer).await;
             assert_eq!(headers.header.kind, FrameKind::Headers);
@@ -1892,6 +1874,47 @@ async fn small_direct_send_does_not_pack_across_a_window_stall() {
         let last = read_wire_frame(&mut peer).await;
         assert_eq!(flatten(&last.payload), b"ef");
         assert!(last.header.flags.contains(FrameFlags::END_STREAM));
+        connection.close();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn backpressured_tcp_writer_resumes_without_another_submission() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        socket2::SockRef::from(&client).set_send_buffer_size(4096).unwrap();
+        let socket = TcpSocket::resource_pool()
+            .acquire_with_init(|| TcpSocket::new(TcpTransport::new(client)))
+            .unwrap();
+        let connection = H2Connection::new(ConnectionRole::Client, socket);
+        peer.read_exact(&mut [0; CLIENT_HANDSHAKE_SIZE]).await.unwrap();
+        let (mut send, _recv) = connection.open_stream().await.unwrap().split();
+        let body = vec![42; WRITE_BYTES * 4];
+        let mut updates = flatten(&frame::encode(Settings::default().frame(false)).unwrap());
+        send.send_headers(request_headers(), false).unwrap_or_else(|_| panic!("headers"));
+        assert_eq!(read_wire_frame(&mut peer).await.header.kind, FrameKind::Headers);
+        for id in [0, 1] {
+            updates.extend(flatten(
+                &frame::encode(window_update_frame(id, body.len() as u32)).unwrap(),
+            ));
+        }
+        peer.write_all(&updates).await.unwrap();
+        assert_eq!(read_wire_frame(&mut peer).await.header.kind, FrameKind::Settings);
+        send.send_data(payload(&body), true).unwrap_or_else(|_| panic!("data"));
+        let mut received = Vec::new();
+        loop {
+            let frame = read_wire_frame(&mut peer).await;
+            assert_eq!(frame.header.kind, FrameKind::Data);
+            received.extend(flatten(&frame.payload));
+            if frame.header.flags.contains(FrameFlags::END_STREAM) {
+                break;
+            }
+        }
+        assert_eq!(received, body);
         connection.close();
     })
     .await

@@ -88,6 +88,21 @@ pub(crate) fn status_from_h2_reset(code: u32) -> Status {
     Status::new(status, format!("gRPC stream reset: {} ({code})", error.wire_name()))
 }
 
+// gRPC-generated fields use static indices or literals without dynamic
+// insertion.
+pub(crate) fn encode_headers(
+    headers: &crate::protocol::http2::hpack::HeaderBlock,
+    server: bool,
+) -> Result<crate::IoBuf, Status> {
+    let _time = crate::runtime::profile::h2::Scope::new(
+        server,
+        crate::runtime::profile::h2::Step::WriteHpack,
+    );
+    crate::protocol::http2::hpack::HpackEncoder::new(Default::default())
+        .encode(headers)
+        .map_err(|error| Status::internal(error.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,19 +127,4 @@ mod tests {
         }
         assert_eq!(status_from_h2_reset(u32::MAX).code(), StatusCode::Unknown);
     }
-}
-
-// gRPC-generated fields use static indices or literals without dynamic
-// insertion.
-pub(crate) fn encode_headers(
-    headers: &crate::protocol::http2::hpack::HeaderBlock,
-    server: bool,
-) -> Result<crate::IoBuf, Status> {
-    let _time = crate::runtime::profile::h2::Scope::new(
-        server,
-        crate::runtime::profile::h2::Step::WriteHpack,
-    );
-    crate::protocol::http2::hpack::HpackEncoder::new(Default::default())
-        .encode(headers)
-        .map_err(|error| Status::internal(error.to_string()))
 }

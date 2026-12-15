@@ -1,5 +1,7 @@
 # gRPC 单连接执行路径优化
 
+[当前 unary 执行路径、单连接 256 并发复测与分段耗时](docs/architecture/grpc-unary-single.md)
+
 合并编码与发送存储，减少连接状态交接和 unary 响应的批次等待。
 基线为优化开始时的实际工作区，包含此前的四阶段计时设施；before/after 使用相同 release 配置。
 

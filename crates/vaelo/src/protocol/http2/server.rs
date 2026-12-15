@@ -1,24 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeSet, HashMap};
 use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Instant;
 
 use bytes::Bytes;
 
 use super::Http2Protocol;
-use super::connection::{
-    AcceptedStream, H2Connection, H2ReadEvent, H2Reader, H2RecvStream, H2SendStream, H2ServerLimits,
-};
+use super::connection::{AcceptedStream, H2Connection, H2RecvStream, H2SendStream, H2ServerLimits};
 use super::hpack::{HeaderBlock, HeaderField, HeaderIndexing};
 use crate::error::{Error, Result};
 use crate::http::{Frame as HttpFrame, Incoming, SizeHint};
 use crate::protocol::grpc::server::PendingRequest;
-use crate::runtime::TimeScheduler;
 use crate::runtime::profile::h2::{self as timing, Scope, Step};
 use crate::server::ServerSessionContext;
 use crate::server::http::{HttpResponse, dispatch};
@@ -74,188 +69,61 @@ impl ServerSession {
                 return;
             }
         };
-        self.read_and_dispatch(connection.1).await;
+        connection.1.run_server(self.clone()).await;
+        self.connection.close();
     }
 
-    async fn read_and_dispatch(self: Resource<Self>, mut reader: H2Reader) {
+    pub(super) fn accept(
+        self: &Resource<Self>,
+        accepted: AcceptedStream,
+    ) -> Option<PendingRequest> {
         let remote_addr = *self.connection.remote_addr();
-        let mut pending: HashMap<_, PendingRequest> = HashMap::new();
-        let mut deadlines = BTreeSet::new();
-        let mut deadline_wait: Option<(Instant, Pin<Box<_>>)> = None;
-        let mut ready = Vec::new();
-        loop {
-            tokio::task::coop::consume_budget().await;
-            let deadline = deadlines.first().map(|&(deadline, _)| deadline);
-            if deadline != deadline_wait.as_ref().map(|(deadline, _)| *deadline) {
-                deadline_wait = deadline
-                    .map(|deadline| (deadline, Box::pin(TimeScheduler::wait_until(deadline))));
+        let accepted = if is_grpc(&accepted.headers) {
+            let _time = Scope::new(true, Step::ReadRoute);
+            match PendingRequest::new(
+                remote_addr,
+                &self.context.services,
+                accepted,
+                self.context.grpc_options,
+            ) {
+                Ok(request) => return Some(request),
+                Err(accepted) => accepted,
             }
-            let mut failed_deadline = None;
-            let batch = {
-                let mut read = pin!(reader.read_batch());
-                poll_fn(|cx| {
-                    let batch = read.as_mut().poll(cx);
-                    if matches!(batch, Poll::Ready(None)) {
-                        return Poll::Ready(None);
-                    }
-                    if let Some((deadline, wait)) = deadline_wait.as_mut()
-                        && let Poll::Ready(result) = wait.as_mut().poll(cx)
-                    {
-                        if result.is_err() {
-                            failed_deadline = Some(*deadline);
-                            log::warn!(
-                                "gRPC pending deadline resources exhausted: remote={remote_addr}"
-                            );
-                        }
-                        return match batch {
-                            Poll::Ready(batch) => Poll::Ready(batch),
-                            Poll::Pending => Poll::Ready(Some(Vec::new())),
-                        };
-                    }
-                    batch
-                })
+        } else {
+            accepted
+        };
+        let session = self.clone();
+        spawn_service(
+            move || async move { session.handle_stream(remote_addr, accepted).await },
+            remote_addr,
+        );
+        None
+    }
+
+    pub(super) fn dispatch_unary(
+        self: &Resource<Self>,
+        request: crate::protocol::grpc::server::ReadyRequest,
+    ) {
+        let _time = Scope::new(true, Step::ReadDispatch);
+        let remote_addr = *self.connection.remote_addr();
+        let trace_id = request.trace_id();
+        timing::point(true, trace_id, "handler_published");
+        let session = self.clone();
+        spawn_service(
+            move || async move {
+                timing::point(true, trace_id, "handler_started");
+                if let Err(error) = crate::protocol::grpc::server::handle_unary_request(
+                    session.context.services.clone(),
+                    request,
+                    session.context.grpc_options,
+                )
                 .await
-            };
-            let Some(batch) = batch else {
-                self.connection.close();
-                return;
-            };
-            let now = Instant::now();
-            while let Some(&(deadline, id)) = deadlines.first() {
-                if deadline > now && failed_deadline != Some(deadline) {
-                    break;
-                }
-                deadlines.pop_first();
-                let mut request = pending.remove(&id).unwrap();
-                if failed_deadline != Some(deadline)
-                    && let Some(Some(message)) = request.take_ready()
                 {
-                    ready.push(request.finish(message));
+                    log::warn!("HTTP/2 gRPC stream failed: remote={remote_addr}, error={error}");
                 }
-            }
-            for event in batch {
-                match event {
-                    H2ReadEvent::Accepted(accepted) => {
-                        H2Reader::prepare_accepted(&accepted);
-                        let id = accepted.stream.id();
-                        let accepted = if is_grpc(&accepted.headers) {
-                            let _time = Scope::new(true, Step::ReadRoute);
-                            match PendingRequest::new(
-                                remote_addr,
-                                &self.context.services,
-                                accepted,
-                                self.context.grpc_options,
-                            ) {
-                                Ok(mut request) => {
-                                    reader.set_direct(id);
-                                    if let Some(message) = request.take_ready() {
-                                        if let Some(message) = message {
-                                            ready.push(request.finish(message));
-                                        }
-                                    } else {
-                                        if let Some(deadline) = request.deadline() {
-                                            deadlines.insert((deadline, id));
-                                        }
-                                        pending.insert(id, request);
-                                    }
-                                    continue;
-                                }
-                                Err(accepted) => accepted,
-                            }
-                        } else {
-                            accepted
-                        };
-                        let session = self.clone();
-                        spawn_service(
-                            move || async move { session.handle_stream(remote_addr, accepted).await },
-                            remote_addr,
-                        );
-                    }
-                    H2ReadEvent::Stream { id, event } => {
-                        if let Some(request) = pending.get_mut(&id) {
-                            let end = match &event {
-                                super::connection::ReceivedEvent::Headers {
-                                    end_stream, ..
-                                } => *end_stream,
-                                super::connection::ReceivedEvent::Data(data) => data.end_stream,
-                            };
-                            let result = {
-                                let _time = Scope::new(true, Step::ReadGrpcReceive);
-                                request.receive(event)
-                            };
-                            if end {
-                                reader.mark_remote_end(id);
-                            }
-                            let completed = match result {
-                                Ok(()) => request.take_ready(),
-                                Err(status) => Some(Some(Err(status))),
-                            };
-                            if let Some(message) = completed {
-                                let request = pending.remove(&id).unwrap();
-                                if let Some(deadline) = request.deadline() {
-                                    deadlines.remove(&(deadline, id));
-                                }
-                                if let Some(message) = message {
-                                    ready.push(request.finish(message));
-                                }
-                            }
-                        } else if reader.is_direct(id) {
-                            let end = match &event {
-                                super::connection::ReceivedEvent::Headers {
-                                    end_stream, ..
-                                } => *end_stream,
-                                super::connection::ReceivedEvent::Data(data) => data.end_stream,
-                            };
-                            if end {
-                                reader.mark_remote_end(id);
-                            }
-                        } else {
-                            reader.deliver(id, event);
-                        }
-                    }
-                    H2ReadEvent::Failed { id, error } => {
-                        reader.deliver_failure(id, error);
-                        if let Some(request) = pending.remove(&id)
-                            && let Some(deadline) = request.deadline()
-                        {
-                            deadlines.remove(&(deadline, id));
-                        }
-                    }
-                    H2ReadEvent::Retired(id) => {
-                        reader.retire(id);
-                        if let Some(request) = pending.remove(&id)
-                            && let Some(deadline) = request.deadline()
-                        {
-                            deadlines.remove(&(deadline, id));
-                        }
-                    }
-                }
-            }
-            let dispatch_time = Scope::new(true, Step::ReadDispatch);
-            for request in ready.drain(..) {
-                let trace_id = request.trace_id();
-                timing::point(true, trace_id, "handler_published");
-                let session = self.clone();
-                spawn_service(
-                    move || async move {
-                        timing::point(true, trace_id, "handler_started");
-                        if let Err(error) = crate::protocol::grpc::server::handle_unary_request(
-                            session.context.services.clone(),
-                            request,
-                            session.context.grpc_options,
-                        )
-                        .await
-                        {
-                            log::warn!(
-                                "HTTP/2 gRPC stream failed: remote={remote_addr}, error={error}"
-                            );
-                        }
-                    },
-                    remote_addr,
-                );
-            }
-            drop(dispatch_time);
-        }
+            },
+            remote_addr,
+        );
     }
 
     async fn handle_stream(&self, remote_addr: SocketAddr, accepted: AcceptedStream) {

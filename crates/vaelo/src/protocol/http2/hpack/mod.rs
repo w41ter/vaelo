@@ -3,8 +3,7 @@
 //! HPACK state and header-block representation.
 //!
 //! The decoder owns the peer's dynamic table and the encoder owns the local
-//! dynamic table. Both are connection-scoped and therefore stay inside the
-//! single-owner connection driver.
+//! dynamic table. The reader and the protocol writer each own one direction.
 
 mod huffman;
 
@@ -155,13 +154,14 @@ impl Default for HpackConfig {
 }
 
 pub(crate) struct HpackDecoder {
+    last: Option<(Bytes, HeaderBlock)>,
     config: HpackConfig,
     dynamic_table: DynamicTable,
 }
 
 impl HpackDecoder {
     pub fn new(config: HpackConfig) -> Self {
-        Self { dynamic_table: DynamicTable::new(config.max_dynamic_table_size), config }
+        Self { last: None, dynamic_table: DynamicTable::new(config.max_dynamic_table_size), config }
     }
 
     pub fn max_header_block_size(&self) -> usize {
@@ -169,6 +169,16 @@ impl HpackDecoder {
     }
 
     pub fn decode(&mut self, mut block: IoBuf) -> Result<HeaderBlock, H2Error> {
+        // Only reuse a block which made no table changes. Invalidate on
+        // insert/resize, including before a later field can fail decoding.
+        let mut reusable = block.len() <= 256 && block.chunk().len() == block.len();
+        if reusable
+            && let Some((wire, decoded)) = &self.last
+            && wire.as_ref() == block.chunk()
+        {
+            return Ok(decoded.clone());
+        }
+        let original = reusable.then(|| block.clone());
         let mut headers = HeaderBlock::new();
         let mut fields = 0;
         let mut list_size = 0;
@@ -185,6 +195,8 @@ impl HpackDecoder {
             } else if first & 0x40 != 0 {
                 can_resize = false;
                 let field = self.decode_literal(&mut block, 6, HeaderIndexing::Indexed)?;
+                self.last = None;
+                reusable = false;
                 self.dynamic_table.insert(field.clone());
                 (field.name, field.value, field.indexing)
             } else if first & 0x20 != 0 {
@@ -197,11 +209,14 @@ impl HpackDecoder {
                 if size > self.config.max_dynamic_table_size {
                     return Err(compression_error("HPACK dynamic table size exceeds local limit"));
                 }
+                self.last = None;
+                reusable = false;
                 self.dynamic_table.set_max_size(size);
                 continue;
             } else {
                 can_resize = false;
                 let indexing = if first & 0x10 != 0 {
+                    reusable = false;
                     HeaderIndexing::NeverIndexed
                 } else {
                     HeaderIndexing::WithoutIndexing
@@ -218,6 +233,9 @@ impl HpackDecoder {
                 return Err(compression_error("decoded header list exceeds configured limit"));
             }
             insert_decoded_header(&mut headers, name, value, indexing, &mut regular_seen)?;
+        }
+        if reusable && let Some(original) = original {
+            self.last = Some((Bytes::copy_from_slice(original.chunk()), headers.clone()));
         }
         Ok(headers)
     }
@@ -760,6 +778,23 @@ mod tests {
         let field = actual.fields().next().unwrap();
         assert_eq!(field.name, "content-type");
         assert_eq!(field.value, "application/grpc");
+    }
+
+    #[test]
+    fn repeated_headers_respect_table_changes_and_never_indexed_fields() {
+        let mut decoder = HpackDecoder::new(HpackConfig::default());
+        for &value in b"ab" {
+            decoder.decode(input(&[0x40, 1, b'x', 1, value])).unwrap();
+            assert!(decoder.last.is_none());
+            for _ in 0..2 {
+                let block = decoder.decode(input(&[0xbe])).unwrap();
+                assert_eq!(block.fields().next().unwrap().value.as_ref(), &[value]);
+            }
+        }
+        decoder.decode(input(&[0x20])).unwrap();
+        assert!(decoder.decode(input(&[0xbe])).is_err());
+        decoder.decode(input(&[0x10, 1, b'x', 1, b'a'])).unwrap();
+        assert!(decoder.last.is_none());
     }
 
     #[test]
