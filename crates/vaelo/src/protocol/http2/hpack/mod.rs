@@ -259,6 +259,15 @@ impl HpackEncoder {
         self.pending_table_size_update = Some(size);
     }
 
+    pub(crate) fn prepend_updates(&mut self, mut block: IoBuf) -> IoBuf {
+        let Some(size) = self.pending_table_size_update.take() else { return block };
+        let mut builder = IoBufBuilder::new();
+        encode_integer(&mut builder, size, 5, 0x20);
+        let mut output = builder.finish();
+        output.append_movable(&mut block);
+        output
+    }
+
     pub fn encode(&mut self, headers: &HeaderBlock) -> Result<IoBuf, H2Error> {
         let mut builder = IoBufBuilder::new();
         if let Some(size) = self.pending_table_size_update.take() {

@@ -24,6 +24,7 @@ use crate::protocol::http2::connection::{
 };
 use crate::protocol::http2::hpack::{HeaderBlock, HeaderField, HeaderIndexing};
 use crate::runtime::TimeScheduler;
+use crate::runtime::profile::h2::{self as timing, Scope, Step};
 use crate::server::{MethodId, ServerCall, ServerRequestContext, ServerResponseBody};
 use crate::{
     IoBuf, MetadataMap, MethodKind, RequestProtocol, Resource, ServerResponse, ServiceRegistry,
@@ -137,6 +138,7 @@ fn server_recv_status(error: RecvStreamError) -> Status {
 }
 
 pub(crate) struct PendingRequest {
+    headers: HeaderBlock,
     method: MethodId,
     context: ServerRequestContext,
     send: H2SendStream,
@@ -146,6 +148,7 @@ pub(crate) struct PendingRequest {
 }
 
 pub(crate) struct ReadyRequest {
+    headers: HeaderBlock,
     method: MethodId,
     context: ServerRequestContext,
     send: H2SendStream,
@@ -159,27 +162,21 @@ impl PendingRequest {
         accepted: AcceptedStream,
         config: GrpcServerOptions,
     ) -> Result<Self, AcceptedStream> {
-        let unary = accepted
-            .headers
-            .pseudo
-            .path
-            .as_deref()
-            .and_then(|path| std::str::from_utf8(path).ok())
-            .and_then(parse_grpc_path)
-            .and_then(|(service, method)| services.resolve(service, method))
-            .and_then(|method| services.descriptor(method))
-            .is_some_and(|descriptor| descriptor.kind == MethodKind::Unary);
-        if !unary {
+        let Ok(method) = resolve_method(services, &accepted.headers) else { return Err(accepted) };
+        if !services
+            .descriptor(method)
+            .is_some_and(|descriptor| descriptor.kind == MethodKind::Unary)
+        {
             return Err(accepted);
         }
-        let Ok((method, context)) = resolve_request(remote_addr, services, &accepted.headers)
-        else {
+        let Ok(context) = request_context(remote_addr, &accepted.headers) else {
             return Err(accepted);
         };
-        let AcceptedStream { stream, end_stream, .. } = accepted;
+        let AcceptedStream { stream, headers, end_stream } = accepted;
         let (send, mut recv) = stream.split();
         recv.set_cancellation(context.cancellation.clone());
         Ok(Self {
+            headers,
             method,
             context,
             send,
@@ -244,7 +241,20 @@ impl PendingRequest {
     }
 
     pub(crate) fn finish(self, message: Result<IoBuf, Status>) -> ReadyRequest {
-        ReadyRequest { method: self.method, context: self.context, send: self.send, message }
+        timing::point(true, self.send.trace_id(), "request_ready");
+        ReadyRequest {
+            headers: self.headers,
+            method: self.method,
+            context: self.context,
+            send: self.send,
+            message,
+        }
+    }
+}
+
+impl ReadyRequest {
+    pub(crate) fn trace_id(&self) -> u32 {
+        self.send.trace_id()
     }
 }
 
@@ -285,7 +295,12 @@ pub(crate) async fn handle_grpc_request(
 ) -> Result<(), Status> {
     let AcceptedStream { stream, headers, end_stream } = accepted;
     let (mut send, mut recv) = stream.split();
-    let (method, context) = match resolve_request(remote_addr, &services, &headers) {
+    let (method, context) = match resolve_method(&services, &headers).and_then(|method| {
+        let mut context = request_context(remote_addr, &headers)?;
+        context.metadata = metadata_from_headers(&headers)
+            .map_err(|error| Status::new(StatusCode::InvalidArgument, error.to_string()))?;
+        Ok((method, context))
+    }) {
         Ok(resolved) => resolved,
         Err(status) => {
             log::warn!("gRPC request rejected: remote={remote_addr}, status={status}");
@@ -320,7 +335,17 @@ pub(crate) async fn handle_unary_request(
     request: ReadyRequest,
     config: GrpcServerOptions,
 ) -> Result<(), Status> {
-    let ReadyRequest { method, context, mut send, message } = request;
+    let ReadyRequest { headers, method, mut context, mut send, mut message } = request;
+    {
+        let _time = Scope::new(true, Step::ReadMetadata);
+        match metadata_from_headers(&headers) {
+            Ok(metadata) => context.metadata = metadata,
+            Err(error) => {
+                message = Err(Status::new(StatusCode::InvalidArgument, error.to_string()))
+            }
+        }
+    }
+    drop(headers);
     let deadline = context.deadline;
     let cancellation = context.cancellation.clone();
     if let Err(status) = message {
@@ -353,8 +378,10 @@ async fn handle_call(
     cancellation: CancellationToken,
     config: GrpcServerOptions,
 ) -> Result<(), Status> {
+    let trace_id = send.trace_id();
     let mut execution = None;
     let work = async {
+        let execute_time = Scope::new(true, Step::ServiceExecute);
         let resource = GrpcCallExecution::resource_pool()
             .acquire_with_init(call_execution)
             .map_err(|_| Status::resource_exhausted("gRPC call resources exhausted"))?;
@@ -362,6 +389,8 @@ async fn handle_call(
         let response =
             std::future::poll_fn(|cx| state.poll(cx)).await.unwrap_or_else(ServerResponse::failed);
         drop(execution.take());
+        drop(execute_time);
+        timing::point(true, trace_id, "response_ready");
         send_response(&mut send, response, config.limits).finish().await
     };
     let wait_for_deadline = async {
@@ -515,11 +544,7 @@ impl GrpcCallExecution {
     }
 }
 
-fn resolve_request(
-    remote_addr: SocketAddr,
-    services: &ServiceRegistry,
-    headers: &HeaderBlock,
-) -> Result<(MethodId, ServerRequestContext), Status> {
+fn resolve_method(services: &ServiceRegistry, headers: &HeaderBlock) -> Result<MethodId, Status> {
     if headers.pseudo.method.as_deref() != Some(b"POST".as_slice()) {
         return Err(Status::new(StatusCode::Unimplemented, "gRPC requires POST"));
     }
@@ -534,6 +559,13 @@ fn resolve_request(
     let method = services
         .resolve(service, method)
         .ok_or_else(|| Status::new(StatusCode::Unimplemented, "unknown RPC method"))?;
+    Ok(method)
+}
+
+fn request_context(
+    remote_addr: SocketAddr,
+    headers: &HeaderBlock,
+) -> Result<ServerRequestContext, Status> {
     let content_type = header_value(headers, b"content-type")
         .ok_or_else(|| Status::new(StatusCode::InvalidArgument, "missing gRPC content-type"))?;
     if !content_type.starts_with(b"application/grpc") {
@@ -543,25 +575,20 @@ fn resolve_request(
         return Err(Status::new(StatusCode::InvalidArgument, "gRPC requires TE: trailers"));
     }
 
-    let metadata = metadata_from_headers(headers)
-        .map_err(|error| Status::new(StatusCode::InvalidArgument, error.to_string()))?;
     let deadline = header_value(headers, b"grpc-timeout")
         .map(parse_grpc_timeout)
         .transpose()?
         .map(|timeout| Instant::now() + timeout);
-    Ok((
-        method,
-        ServerRequestContext {
-            remote_addr,
-            protocol: RequestProtocol::Grpc,
-            deadline,
-            cancellation: CancellationToken::new(),
-            metadata,
-            log_id: None,
-            request_id: None,
-            attachment: IoBuf::new(),
-        },
-    ))
+    Ok(ServerRequestContext {
+        remote_addr,
+        protocol: RequestProtocol::Grpc,
+        deadline,
+        cancellation: CancellationToken::new(),
+        metadata: MetadataMap::new(),
+        log_id: None,
+        request_id: None,
+        attachment: IoBuf::new(),
+    })
 }
 
 fn validate_request_trailers(headers: &HeaderBlock) -> Result<(), Status> {
@@ -590,6 +617,7 @@ fn send_response<'a>(
     response: ServerResponse,
     config: GrpcOptions,
 ) -> SendResponse<'a> {
+    let _time = Scope::new(true, Step::WriteGrpcResponse);
     let ServerResponse { body, status, metadata, trailing_metadata, .. } = response;
     let mut headers = response_headers();
     let mut status = status;
@@ -641,27 +669,48 @@ fn send_response<'a>(
         body => body,
     };
 
+    let body = match body {
+        ServerResponseBody::Unary(payload) => match encode_message(
+            payload,
+            config.max_encoding_message_size,
+            MessageDirection::Response,
+        ) {
+            Ok(payload) => ServerResponseBody::GrpcUnary(payload),
+            Err(error) => {
+                append_response_trailers(&mut headers, Some(&error), &trailing_metadata);
+                return SendResponse::Ready(send.send_headers(headers, true).map_err(|_| {
+                    Status::unavailable("failed to send gRPC trailers-only response")
+                }));
+            }
+        },
+        body => body,
+    };
     let encoded = match body {
-        ServerResponseBody::Unary(payload) => {
-            match encode_message(
-                payload,
-                config.max_encoding_message_size,
-                MessageDirection::Response,
-            ) {
+        ServerResponseBody::GrpcUnary(payload) => {
+            let size = payload.len() - super::framing::MESSAGE_PREFIX_LEN;
+            let payload = if size <= config.max_encoding_message_size {
+                Ok(payload)
+            } else {
+                Err(Status::resource_exhausted(format!(
+                    "gRPC response message size {size} exceeds encoding limit {}",
+                    config.max_encoding_message_size
+                )))
+            };
+            match payload {
                 Ok(payload) => {
                     let trailers = response_trailers(None, &trailing_metadata);
-                    if send.can_send_complete(1, true) {
-                        return SendResponse::Ready(
-                            send.send_complete_direct(headers, Some(payload), Some(trailers))
+                    return SendResponse::Ready(super::encode_headers(&headers, true).and_then(
+                        |headers| {
+                            let trailers = super::encode_headers(&trailers, true)?;
+                            send.send_complete_encoded(headers, Some(payload), Some(trailers))
                                 .map_err(|_| {
                                     Status::new(
                                         StatusCode::Unavailable,
                                         "failed to send gRPC response",
                                     )
-                                }),
-                        );
-                    }
-                    Ok(vec![payload])
+                                })
+                        },
+                    ));
                 }
                 Err(error) => Err(error),
             }
@@ -675,8 +724,8 @@ fn send_response<'a>(
                     MessageDirection::Response,
                 )
             })
-            .collect(),
-        ServerResponseBody::Incremental(_) => unreachable!(),
+            .collect::<Result<Vec<_>, _>>(),
+        ServerResponseBody::Unary(_) | ServerResponseBody::Incremental(_) => unreachable!(),
     };
     let data = match encoded {
         Ok(data) => data,

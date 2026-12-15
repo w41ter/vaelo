@@ -30,11 +30,25 @@ where
             "bRPC request options cannot be used on a gRPC channel",
         ));
     }
-    let payload = encode_request(&message, profile_sampled)?;
+    let payload = {
+        let _time = crate::runtime::profile::h2::Scope::new(
+            false,
+            crate::runtime::profile::h2::Step::WriteProtobufEncode,
+        );
+        encode_request(
+            &message,
+            channel.options().grpc_options.encoding_message_size_limit(),
+            profile_sampled,
+        )?
+    };
     options.profile_sampled = profile_sampled;
     let config = channel.options().grpc_options;
     let key = channel.connection_key_with_tag(endpoint, connection_tag);
     let short_connection = channel.options().connection_mode == ConnectionMode::Short;
+    let alloc_time = crate::runtime::profile::h2::Scope::new(
+        false,
+        crate::runtime::profile::h2::Step::WriteContextAlloc,
+    );
     let alloc_start = profile::start_if(profile_sampled);
     let context = CallContext::resource_pool()
         .acquire_with_init(|| CallContext::new(options.deadline, profile_sampled))
@@ -42,6 +56,7 @@ where
     if let Some(start) = alloc_start {
         profile::record_elapsed(ProfileStage::ClientCallContextAlloc, start);
     }
+    drop(alloc_time);
     let token = CallToken::new(context.clone());
     submit_unary(key, short_connection, method, options, payload, config, context.clone())?;
     TimeScheduler::register(context.clone());
@@ -88,10 +103,17 @@ pub(crate) fn start_streaming_owned(
 
 fn encode_request<RequestMessage: Encode>(
     request: &RequestMessage,
+    max_size: usize,
     profile_sampled: bool,
 ) -> Result<IoBuf, Status> {
     let stage_start = profile::start_if(profile_sampled);
     let mut builder = IoBufBuilder::new();
+    crate::protocol::grpc::framing::encode_prefix(
+        &mut builder,
+        request.encoded_len(),
+        max_size,
+        crate::protocol::grpc::framing::MessageDirection::Request,
+    )?;
     request.encode_to(&mut builder)?;
     let payload = builder.finish();
     if let Some(start) = stage_start {

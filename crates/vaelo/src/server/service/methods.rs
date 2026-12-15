@@ -104,6 +104,11 @@ where
     fn start(&self, controller: ServerController, payload: IoBuf) -> ServerCall {
         let service = self.service.clone();
         let call = &self.invoke;
+        let grpc = controller.protocol() == crate::RequestProtocol::Grpc;
+        let decode_time = crate::runtime::profile::h2::Scope::new(
+            true,
+            crate::runtime::profile::h2::Step::ServiceProtobufDecode,
+        );
         let request = match Req::decode(payload) {
             Ok(request) => request,
             Err(error) => {
@@ -113,11 +118,24 @@ where
                 ));
             }
         };
+        drop(decode_time);
         // Construct the concrete future before erasing it into ServerCall.
         let future = call(service, controller.into_request(request));
         ServerCall::new(async move {
-            match future.await {
-                Ok(response) => encode_rpc_response(response),
+            let handler_time = crate::runtime::profile::h2::Scope::new(
+                true,
+                crate::runtime::profile::h2::Step::ServiceHandler,
+            );
+            let result = future.await;
+            drop(handler_time);
+            match result {
+                Ok(response) => {
+                    let _time = crate::runtime::profile::h2::Scope::new(
+                        true,
+                        crate::runtime::profile::h2::Step::ServiceProtobufEncode,
+                    );
+                    encode_rpc_response(response, grpc)
+                }
                 Err(status) => ServerResponse::failed(status),
             }
         })
@@ -161,7 +179,7 @@ where
                     let (message, attachment, metadata, trailing_metadata, _) =
                         response.into_parts();
                     let mut response = match response_encoding {
-                        RpcResponseEncoding::Protobuf => encode_response(message),
+                        RpcResponseEncoding::Protobuf => encode_response(message, false),
                         RpcResponseEncoding::Json => match encode_json {
                             Some(encode) => match encode(&message) {
                                 Ok(bytes) => ServerResponse::success(vec_to_iobuf(&bytes)),
@@ -249,11 +267,12 @@ where
     ) -> ServerCall {
         let service = self.service.clone();
         let call = &self.invoke;
+        let grpc = controller.protocol() == crate::RequestProtocol::Grpc;
         let stream = Streaming::from_raw(request, |status| status, decode_error_status);
         let future = call(service, controller.into_request(stream));
         ServerCall::new(async move {
             match future.await {
-                Ok(response) => encode_rpc_response(response),
+                Ok(response) => encode_rpc_response(response, grpc),
                 Err(status) => ServerResponse::failed(status),
             }
         })
@@ -309,10 +328,27 @@ where
     }
 }
 
-fn encode_response(response: impl prost::Message) -> ServerResponse {
+fn encode_response(response: impl prost::Message, grpc: bool) -> ServerResponse {
     let mut payload = IoBufBuilder::new();
+    if grpc
+        && let Err(status) = crate::protocol::grpc::framing::encode_prefix(
+            &mut payload,
+            response.encoded_len(),
+            usize::MAX,
+            crate::protocol::grpc::framing::MessageDirection::Response,
+        )
+    {
+        return ServerResponse::failed(status);
+    }
     match response.encode(&mut payload) {
-        Ok(()) => ServerResponse::success(payload.finish()),
+        Ok(()) => {
+            let body = if grpc {
+                crate::server::ServerResponseBody::GrpcUnary(payload.finish())
+            } else {
+                crate::server::ServerResponseBody::Unary(payload.finish())
+            };
+            ServerResponse::success_body(body)
+        }
         Err(error) => ServerResponse::failed(Status::new(
             StatusCode::Internal,
             format!("encode protobuf response: {error}"),
@@ -320,9 +356,9 @@ fn encode_response(response: impl prost::Message) -> ServerResponse {
     }
 }
 
-fn encode_rpc_response(response: Response<impl prost::Message>) -> ServerResponse {
+fn encode_rpc_response(response: Response<impl prost::Message>, grpc: bool) -> ServerResponse {
     let (message, attachment, metadata, trailing_metadata, _) = response.into_parts();
-    let mut encoded = encode_response(message);
+    let mut encoded = encode_response(message, grpc);
     encoded.attachment = attachment;
     encoded.metadata = metadata;
     encoded.trailing_metadata = trailing_metadata;

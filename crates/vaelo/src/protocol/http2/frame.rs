@@ -2,10 +2,13 @@
 
 //! Zero-copy HTTP/2 frame envelope.
 
+#[cfg(test)]
 use bytes::BufMut;
 
 use super::{ConnectionError, ErrorCode, H2Error};
-use crate::{IoBuf, IoBufBuilder};
+use crate::IoBuf;
+#[cfg(test)]
+use crate::IoBufBuilder;
 
 pub(crate) const FRAME_HEADER_LEN: usize = 9;
 pub(crate) const DEFAULT_MAX_FRAME_SIZE: u32 = 16 * 1024;
@@ -114,6 +117,17 @@ pub(crate) struct FrameHeader {
     pub stream_id: StreamId,
 }
 
+impl FrameHeader {
+    pub(crate) fn encode_into(self, output: &mut [u8; FRAME_HEADER_LEN]) {
+        output[0] = (self.length >> 16) as u8;
+        output[1] = (self.length >> 8) as u8;
+        output[2] = self.length as u8;
+        output[3] = self.kind.wire();
+        output[4] = self.flags.bits();
+        output[5..].copy_from_slice(&self.stream_id.as_u32().to_be_bytes());
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Frame {
     pub header: FrameHeader,
@@ -167,6 +181,7 @@ pub(crate) fn decode(input: &mut IoBuf, max_frame_size: u32) -> Result<Option<Fr
     }))
 }
 
+#[cfg(test)]
 pub(crate) fn encode(mut frame: Frame) -> Result<IoBuf, H2Error> {
     if frame.header.length != frame.payload.len() as u32 || frame.header.length > MAX_FRAME_SIZE {
         return Err(H2Error::Connection(ConnectionError::new(
@@ -174,14 +189,10 @@ pub(crate) fn encode(mut frame: Frame) -> Result<IoBuf, H2Error> {
             "outbound frame length is invalid",
         )));
     }
-    let length = frame.header.length;
+    let mut header = [0; FRAME_HEADER_LEN];
+    frame.header.encode_into(&mut header);
     let mut builder = IoBufBuilder::new();
-    builder.put_u8((length >> 16) as u8);
-    builder.put_u8((length >> 8) as u8);
-    builder.put_u8(length as u8);
-    builder.put_u8(frame.header.kind.wire());
-    builder.put_u8(frame.header.flags.bits());
-    builder.put_u32(frame.header.stream_id.as_u32());
+    builder.put_slice(&header);
     let mut output = builder.finish();
     output.append_movable(&mut frame.payload);
     Ok(output)
@@ -189,6 +200,7 @@ pub(crate) fn encode(mut frame: Frame) -> Result<IoBuf, H2Error> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(test)]
     use bytes::BufMut;
 
     use super::*;

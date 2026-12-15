@@ -26,6 +26,7 @@ pub(crate) struct CallOutput {
     pub status: Option<Status>,
     pub latency: Duration,
     pub profile_sampled: bool,
+    pub(crate) h2_trace_id: Option<u32>,
 }
 
 /// One pooled RPC lifecycle and completion target.
@@ -50,6 +51,7 @@ struct CallContextInner {
     completion_notifier: Option<CompletionNotifier>,
     connection_activity: Option<ClientActivityGuard>,
     detached_variables: Option<RpcCallGuard>,
+    h2_trace_id: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -80,6 +82,7 @@ impl CallContext {
                 completion_notifier: None,
                 connection_activity,
                 detached_variables: None,
+                h2_trace_id: None,
             }),
         }
     }
@@ -91,6 +94,10 @@ impl CallContext {
         debug_assert_eq!(self.state.load(Ordering::Acquire), ACTIVE);
         debug_assert!(inner.connection_activity.is_none());
         inner.connection_activity = Some(activity);
+    }
+
+    pub(crate) fn set_h2_trace_id(&self, id: u32) {
+        self.inner.lock().unwrap().h2_trace_id = Some(id);
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {
@@ -171,7 +178,7 @@ impl CallContext {
             return false;
         }
         let status_code = status.as_ref().map(Status::code);
-        let (waker, notifier, connection_activity, detached_variables) = {
+        let (waker, notifier, connection_activity, detached_variables, trace_id) = {
             let mut inner = self.inner.lock().expect("call context mutex poisoned");
             inner.completion = Some(CallOutput {
                 payload,
@@ -181,6 +188,7 @@ impl CallContext {
                 status,
                 latency: self.started.elapsed(),
                 profile_sampled: self.profile_sampled,
+                h2_trace_id: inner.h2_trace_id,
             });
             self.state.store(COMPLETED, Ordering::Release);
             (
@@ -188,11 +196,15 @@ impl CallContext {
                 inner.completion_notifier.take(),
                 inner.connection_activity.take(),
                 inner.detached_variables.take(),
+                inner.h2_trace_id,
             )
         };
         drop(connection_activity);
         if let Some(variables) = detached_variables {
             variables.finish(status_code);
+        }
+        if let Some(id) = trace_id {
+            crate::runtime::profile::h2::point(false, id, "completion_ready");
         }
         if let Some(waker) = waker {
             crate::runtime::sched::wake_lifo(waker);

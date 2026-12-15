@@ -24,6 +24,7 @@ struct RecvStreamState {
 
 impl RecvStreamState {
     fn new(shared: Resource<H2StreamShared>, driver: Option<H2StreamDriver>) -> Self {
+        let direct = driver.is_some();
         Self {
             shared,
             driver,
@@ -34,7 +35,7 @@ impl RecvStreamState {
             accepted: false,
             remote_closed: false,
             failed: false,
-            direct: false,
+            direct,
         }
     }
 }
@@ -43,6 +44,7 @@ struct H2ReaderCore {
     role: ConnectionRole,
     input: IoBuf,
     read_ready: bool,
+    read_at: Option<std::time::Instant>,
     streams: HashMap<StreamId, RecvStreamState>,
     hpack_decoder: HpackDecoder,
     continuation: Option<HeaderContinuation>,
@@ -77,6 +79,7 @@ impl H2Reader {
             core: H2ReaderCore {
                 role,
                 read_ready: !input.is_empty(),
+                read_at: None,
                 input,
                 streams: HashMap::new(),
                 hpack_decoder: HpackDecoder::new(config),
@@ -97,15 +100,26 @@ impl H2Reader {
     }
 
     pub(crate) async fn read_batch(&mut self) -> Option<Vec<H2ReadEvent>> {
+        let server = self.core.role == ConnectionRole::Server;
+        let _batch_time = Scope::new(server, Step::ReadBatch);
         if self.core.closed {
             let error = self.error.take().unwrap_or(RecvStreamError::ConnectionClosed);
             self.fail_all(error);
             return None;
         }
         loop {
-            tokio::task::coop::consume_budget().await;
-            self.drain_commands();
-            self.core.drain_receive_credits(&self.connection);
+            {
+                let _time = Scope::new(server, Step::ReadCoopWait);
+                tokio::task::coop::consume_budget().await;
+            }
+            {
+                let _time = Scope::new(server, Step::ReadCommands);
+                self.drain_commands();
+            }
+            {
+                let _time = Scope::new(server, Step::ReadCredits);
+                self.core.drain_receive_credits(&self.connection);
+            }
             if self.core.closed {
                 if !self.core.events.is_empty() {
                     return Some(std::mem::take(&mut self.core.events));
@@ -125,7 +139,7 @@ impl H2Reader {
                 continue;
             }
             if self.core.read_ready {
-                if let Err(error) = self.core.read_available(&self.connection) {
+                if let Err(error) = self.core.read_available(&self.connection).await {
                     self.error = Some(error);
                     self.core.meta.push(WriterMeta::Error(error));
                 }
@@ -140,6 +154,7 @@ impl H2Reader {
             if self.core.read_ready {
                 continue;
             }
+            let _wait = Scope::new(server, Step::ReadReadinessWait);
             tokio::select! {
                 _ = self.connection.reader_notify.notified() => {},
                 result = self.connection.socket.transport().readable() => {
@@ -156,6 +171,7 @@ impl H2Reader {
     }
 
     fn publish_meta(&mut self) {
+        let _time = Scope::new(self.core.role == ConnectionRole::Server, Step::ReadPublishMeta);
         self.connection.publish_read_batch(std::mem::take(&mut self.core.meta));
     }
 
@@ -192,44 +208,7 @@ impl H2Reader {
     }
 
     pub(crate) fn deliver(&mut self, id: StreamId, event: ReceivedEvent) {
-        let Some(stream) = self.core.streams.get_mut(&id) else {
-            return;
-        };
-        let end = match &event {
-            ReceivedEvent::Headers { end_stream, .. } => *end_stream,
-            ReceivedEvent::Data(data) => data.end_stream,
-        };
-        if let Some(driver) = stream.driver.as_ref() {
-            if end {
-                stream.shared.state.fetch_or(STREAM_REMOTE_CLOSED, Ordering::AcqRel);
-            }
-            match driver.event(event) {
-                H2StreamDisposition::Continue => {}
-                H2StreamDisposition::Complete => {
-                    stream.driver.take();
-                }
-                H2StreamDisposition::Cancel => {
-                    stream.driver.take();
-                    stream.failed = true;
-                    stream.shared.state.fetch_or(STREAM_FAILED, Ordering::AcqRel);
-                    self.core.meta.push(WriterMeta::Reset(id, ErrorCode::Cancel));
-                }
-            }
-        } else {
-            match stream.shared.push_inbound(event) {
-                Ok(()) => {
-                    if end {
-                        stream.shared.state.fetch_or(STREAM_REMOTE_CLOSED, Ordering::AcqRel);
-                    }
-                    stream.shared.wake_receiver();
-                }
-                Err(_) => {
-                    stream.shared.fail_receiver(RecvStreamError::ResourceExhausted);
-                    stream.failed = true;
-                    self.core.meta.push(WriterMeta::Reset(id, ErrorCode::EnhanceYourCalm));
-                }
-            }
-        }
+        self.core.deliver(id, event);
         self.publish_meta();
     }
 
@@ -286,6 +265,67 @@ impl H2Reader {
 }
 
 impl H2ReaderCore {
+    fn emit(&mut self, id: StreamId, event: ReceivedEvent) {
+        if self.role == ConnectionRole::Client
+            && self.streams.get(&id).is_some_and(|stream| stream.driver.is_some())
+        {
+            let end = match &event {
+                ReceivedEvent::Headers { end_stream, .. } => *end_stream,
+                ReceivedEvent::Data(data) => data.end_stream,
+            };
+            if end {
+                timing::point(false, id.as_u32(), "decoded");
+            }
+            self.deliver(id, event);
+        } else {
+            self.events.push(H2ReadEvent::Stream { id, event });
+        }
+    }
+
+    fn deliver(&mut self, id: StreamId, event: ReceivedEvent) {
+        let _time = Scope::new(self.role == ConnectionRole::Server, Step::ReadDeliver);
+        timing::point(self.role == ConnectionRole::Server, id.as_u32(), "deliver");
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return;
+        };
+        let end = match &event {
+            ReceivedEvent::Headers { end_stream, .. } => *end_stream,
+            ReceivedEvent::Data(data) => data.end_stream,
+        };
+        if let Some(driver) = stream.driver.as_ref() {
+            if end {
+                stream.shared.state.fetch_or(STREAM_REMOTE_CLOSED, Ordering::AcqRel);
+            }
+            match driver.event(event) {
+                H2StreamDisposition::Continue => {}
+                H2StreamDisposition::Complete => {
+                    timing::point(false, id.as_u32(), "completed");
+                    stream.driver.take();
+                }
+                H2StreamDisposition::Cancel => {
+                    stream.driver.take();
+                    stream.failed = true;
+                    stream.shared.state.fetch_or(STREAM_FAILED, Ordering::AcqRel);
+                    self.meta.push(WriterMeta::Reset(id, ErrorCode::Cancel));
+                }
+            }
+        } else {
+            match stream.shared.push_inbound(event) {
+                Ok(()) => {
+                    if end {
+                        stream.shared.state.fetch_or(STREAM_REMOTE_CLOSED, Ordering::AcqRel);
+                    }
+                    stream.shared.wake_receiver();
+                }
+                Err(_) => {
+                    stream.shared.fail_receiver(RecvStreamError::ResourceExhausted);
+                    stream.failed = true;
+                    self.meta.push(WriterMeta::Reset(id, ErrorCode::EnhanceYourCalm));
+                }
+            }
+        }
+    }
+
     fn drain_commands(&mut self, connection: &Resource<H2Connection>) -> Option<RecvStreamError> {
         let mut closed = None;
         while let Some(command) = connection.reader_commands.pop() {
@@ -309,7 +349,16 @@ impl H2ReaderCore {
                     }
                 }
                 ReaderCommand::Retire(id) => {
-                    self.events.push(H2ReadEvent::Retired(id));
+                    if self.role == ConnectionRole::Client
+                        && self
+                            .streams
+                            .get(&id)
+                            .is_some_and(|stream| stream.direct && stream.driver.is_none())
+                    {
+                        self.streams.remove(&id);
+                    } else {
+                        self.events.push(H2ReadEvent::Retired(id));
+                    }
                 }
                 ReaderCommand::Fail(id, error) => self.fail(id, error),
                 ReaderCommand::Close(error) => {
@@ -328,8 +377,10 @@ impl H2ReaderCore {
         block: IoBuf,
         end_stream: bool,
     ) -> Result<(), RecvStreamError> {
-        let headers =
-            self.hpack_decoder.decode(block).map_err(|_| RecvStreamError::ProtocolError)?;
+        let headers = {
+            let _time = Scope::new(self.role == ConnectionRole::Server, Step::ReadHpack);
+            self.hpack_decoder.decode(block).map_err(|_| RecvStreamError::ProtocolError)?
+        };
         let Some(recv) = self.streams.get_mut(&id) else {
             return Err(RecvStreamError::ProtocolError);
         };
@@ -386,6 +437,10 @@ impl H2ReaderCore {
             }
             false
         };
+        if end_stream {
+            recv.remote_closed = true;
+            self.meta.push(WriterMeta::PeerEnd(id));
+        }
         if self.role == ConnectionRole::Server && !final_headers && !recv.accepted {
             recv.accepted = true;
             self.events.push(H2ReadEvent::Accepted(AcceptedStream {
@@ -398,56 +453,53 @@ impl H2ReaderCore {
                 end_stream,
             }));
         } else {
-            self.events.push(H2ReadEvent::Stream {
-                id,
-                event: ReceivedEvent::Headers { headers, end_stream, trailers },
-            });
-        }
-        if end_stream {
-            recv.remote_closed = true;
-            self.meta.push(WriterMeta::PeerEnd(id));
+            self.emit(id, ReceivedEvent::Headers { headers, end_stream, trailers });
         }
         Ok(())
     }
 
-    fn read_available(
+    async fn read_available(
         &mut self,
         connection: &Resource<H2Connection>,
     ) -> Result<(), RecvStreamError> {
+        let _time = Scope::new(self.role == ConnectionRole::Server, Step::ReadAvailable);
         self.read_ready = false;
-        let mut total = 0;
         let mut frames = 0;
-        loop {
-            // A registration is published before its request bytes. Drain it
-            // after every read, before decoding a response that may already
-            // be in the same input batch.
-            if let Some(error) = self.drain_commands(connection) {
-                return Err(error);
-            }
-            self.decode_frames(connection, &mut frames)?;
-            if frames == READ_FRAMES || total >= READ_BYTES {
-                self.read_ready = true;
-                break;
-            }
+        if let Some(error) = self.drain_commands(connection) {
+            return Err(error);
+        }
+        self.decode_frames(connection, &mut frames).await?;
+        let result = {
+            let reserve_time = Scope::new(self.role == ConnectionRole::Server, Step::ReadReserve);
             let mut reservation = self.input.reserve::<READV_SLICES>();
             let result = {
                 let mut slices: [IoSliceMut<'_>; READV_SLICES] =
                     std::array::from_fn(|_| IoSliceMut::new(&mut []));
                 let count = reservation.fill_io_slices(&mut slices);
+                drop(reserve_time);
+                let _time = Scope::new(self.role == ConnectionRole::Server, Step::ReadSyscall);
                 connection.socket.transport().try_read_vectored(&mut slices[..count])
             };
-            match result {
-                Ok(0) => return Err(RecvStreamError::ConnectionClosed),
-                Ok(read) => {
-                    reservation.commit(read);
-                    total += read;
-                    if profile::enabled() {
-                        profile::record_event(ProfileEvent::H2ReadOkBytes, read as u64);
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => return Err(RecvStreamError::ConnectionClosed),
+            if let Ok(read) = result {
+                self.read_at = timing::active().then(std::time::Instant::now);
+                reservation.commit(read);
             }
+            result
+        };
+        match result {
+            Ok(0) => return Err(RecvStreamError::ConnectionClosed),
+            Ok(read) => {
+                if profile::enabled() {
+                    profile::record_event(ProfileEvent::H2ReadOkBytes, read as u64);
+                }
+                if let Some(error) = self.drain_commands(connection) {
+                    return Err(error);
+                }
+                self.decode_frames(connection, &mut frames).await?;
+                self.read_ready = true;
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(_) => return Err(RecvStreamError::ConnectionClosed),
         }
         if frames != 0 && profile::enabled() {
             profile::record_event(ProfileEvent::H2ReadFrames, frames as u64);
@@ -455,18 +507,34 @@ impl H2ReaderCore {
         Ok(())
     }
 
-    fn decode_frames(
+    async fn decode_frames(
         &mut self,
         connection: &Resource<H2Connection>,
         frames: &mut usize,
     ) -> Result<(), RecvStreamError> {
-        while *frames < READ_FRAMES {
-            let Some(frame) = frame::decode(&mut self.input, Settings::default().max_frame_size)
-                .map_err(|_| RecvStreamError::ProtocolError)?
-            else {
+        loop {
+            tokio::task::coop::consume_budget().await;
+            let decode_time =
+                Scope::new(self.role == ConnectionRole::Server, Step::ReadFrameDecode);
+            let decoded = frame::decode(&mut self.input, Settings::default().max_frame_size)
+                .map_err(|_| RecvStreamError::ProtocolError)?;
+            drop(decode_time);
+            let Some(frame) = decoded else {
                 break;
             };
             let header = frame.header;
+            let terminal = header.flags.contains(FrameFlags::END_STREAM)
+                && matches!(header.kind, FrameKind::Data | FrameKind::Headers);
+            if terminal && let Some(at) = self.read_at {
+                timing::point_at(
+                    self.role == ConnectionRole::Server,
+                    header.stream_id.as_u32(),
+                    "socket_read",
+                    at,
+                );
+            }
+            let handle_time =
+                Scope::new(self.role == ConnectionRole::Server, Step::ReadFrameHandle);
             if let Err(error) = self.handle_inbound_frame(connection, frame) {
                 log::warn!(
                     "HTTP/2 inbound frame rejected: socket={}, kind={:?}, stream={:?}, error={error:?}",
@@ -475,6 +543,17 @@ impl H2ReaderCore {
                     header.stream_id
                 );
                 return Err(error);
+            }
+            drop(handle_time);
+            if terminal
+                && !(self.role == ConnectionRole::Client
+                    && self.streams.get(&header.stream_id).is_some_and(|stream| stream.direct))
+            {
+                timing::point(
+                    self.role == ConnectionRole::Server,
+                    header.stream_id.as_u32(),
+                    "decoded",
+                );
             }
             *frames += 1;
         }
@@ -564,18 +643,16 @@ impl H2ReaderCore {
                     recv.remote_closed = true;
                     self.meta.push(WriterMeta::PeerEnd(id));
                 }
-                self.events.push(H2ReadEvent::Stream {
-                    id,
-                    event: ReceivedEvent::Data(ReceivedData {
-                        payload: frame.payload,
-                        end_stream,
-                        _credit: FlowCredit {
-                            connection: recv.shared.connection,
-                            stream: recv.shared.id(),
-                            bytes,
-                        },
-                    }),
+                let event = ReceivedEvent::Data(ReceivedData {
+                    payload: frame.payload,
+                    end_stream,
+                    _credit: FlowCredit {
+                        connection: recv.shared.connection,
+                        stream: recv.shared.id(),
+                        bytes,
+                    },
                 });
+                self.emit(id, event);
             }
             FrameKind::Headers => self.handle_headers(connection, frame)?,
             FrameKind::Continuation => self.handle_continuation(connection, frame)?,

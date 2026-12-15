@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::runtime::variables::{self, Counter, Gauge, LatencyRecorder, MaxRecorder};
 
+pub mod h2;
+
 const STAGE_COUNT: usize = 22;
 const EVENT_COUNT: usize = 36;
 

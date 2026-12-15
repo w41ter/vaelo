@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +10,7 @@ use tokio::sync::Barrier;
 
 use super::*;
 use crate::StaticResource;
+use crate::protocol::http2::frame::DEFAULT_MAX_FRAME_SIZE;
 use crate::transport::TcpTransport;
 
 const CLIENT_SETTINGS_PAYLOAD: usize = 24;
@@ -251,7 +251,7 @@ fn window_update_core(role: ConnectionRole) -> H2WriterCore {
         terminal_streams: VecDeque::new(),
         pending_opens: VecDeque::new(),
         control_frames: VecDeque::new(),
-        write_batch: IoBuf::new(),
+        write_bytes: 0,
         write_segments: VecDeque::new(),
         peer_settings: Settings::default(),
         hpack_encoder: HpackEncoder::new(HpackConfig::default()),
@@ -521,7 +521,7 @@ async fn server_refuses_only_the_excess_stream() {
             assert_eq!(settings.max_concurrent_streams, limit);
 
             // With no advertised limit, fill the accept queue without polling it.
-            let accepted = limit.unwrap_or(PENDING_COMMANDS as u32);
+            let accepted = limit.unwrap_or(ACCEPTED_STREAMS as u32);
             let refused_id = 2 * accepted + 1;
             let mut encoder = HpackEncoder::new(HpackConfig::default());
             let mut wire = flatten(&frame::encode(Settings::default().frame(false)).unwrap());
@@ -661,7 +661,7 @@ async fn endpoint_drop_keeps_queued_end_stream_when_peer_finishes_during_the_sam
             cancel.cancel();
         }
         connection.writer_owned.store(false, Ordering::Release);
-        H2Connection::try_drive(connection.clone(), DriveQuota::INLINE);
+        H2Connection::try_drive(connection.clone());
 
         let frame =
             tokio::time::timeout(Duration::from_secs(2), read_wire_frame(&mut peer)).await.unwrap();
@@ -698,7 +698,7 @@ async fn abandoning_before_headers_reach_the_batch_emits_nothing() {
     drop(send);
     drop(recv);
     connection.writer_owned.store(false, Ordering::Release);
-    H2Connection::try_drive(connection.clone(), DriveQuota::INLINE);
+    H2Connection::try_drive(connection.clone());
 
     let mut byte = [0_u8; 1];
     assert!(
@@ -1050,7 +1050,7 @@ async fn unary_direct_send_keeps_trailers_after_flow_control_resume() {
     assert!(send.shared.outbound.get().is_none());
     assert_ne!(send.shared.state.load(Ordering::Acquire) & STREAM_DIRECT_SEND_PENDING, 0);
     connection.writer_owned.store(false, Ordering::Release);
-    H2Connection::try_drive(connection.clone(), DriveQuota::INLINE);
+    H2Connection::try_drive(connection.clone());
 
     let mut initial = vec![0; CLIENT_HANDSHAKE_SIZE + 9 + 3 + INITIAL_WINDOW_SIZE as usize + 4 * 9];
     tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut initial))
@@ -1133,7 +1133,7 @@ async fn large_streams_take_turns_at_the_data_quantum() {
         .send_data(payload(&vec![2_u8; BODY]), true)
         .unwrap_or_else(|_| panic!("second data failed"));
     connection.writer_owned.store(false, Ordering::Release);
-    H2Connection::try_drive(connection.clone(), DriveQuota::INLINE);
+    H2Connection::try_drive(connection.clone());
 
     let mut wire = vec![0; CLIENT_HANDSHAKE_SIZE + 2 * (9 + 3) + 4 * 9 + 2 * BODY];
     tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut wire))
@@ -1154,10 +1154,10 @@ async fn large_streams_take_turns_at_the_data_quantum() {
     assert_eq!(
         sequence,
         [
-            (1, STREAM_DATA_QUANTUM),
-            (3, STREAM_DATA_QUANTUM),
-            (1, BODY - STREAM_DATA_QUANTUM),
-            (3, BODY - STREAM_DATA_QUANTUM),
+            (1, DEFAULT_MAX_FRAME_SIZE as usize),
+            (3, DEFAULT_MAX_FRAME_SIZE as usize),
+            (1, BODY - DEFAULT_MAX_FRAME_SIZE as usize),
+            (3, BODY - DEFAULT_MAX_FRAME_SIZE as usize),
         ]
     );
     connection.close();

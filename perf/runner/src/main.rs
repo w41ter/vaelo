@@ -425,9 +425,8 @@ fn run_local_mode(config: Config) -> Result<(), Box<dyn Error>> {
     if print_summary(&config, reports) != 0 {
         return Err("one or more measured RPCs failed".into());
     }
-    print_profile_summary();
-
     drop(local_server);
+    print_profile_summary();
     Ok(())
 }
 
@@ -496,6 +495,7 @@ fn run_client_tasks(
             }
 
             ready.wait().await;
+            vaelo::__private::profile::h2::begin(config.profile_sample);
             let client_start = client_cpu.sample()?;
             let server_start = server_cpu.map(WorkerCpu::sample).transpose()?;
             ready.wait().await;
@@ -504,6 +504,7 @@ fn run_client_tasks(
                 reports
                     .push(result.map_err(|error| format!("client workload panicked: {error}"))??);
             }
+            vaelo::__private::profile::h2::end();
             let client_end = client_cpu.sample()?;
             let server_end = server_cpu.map(WorkerCpu::sample).transpose()?;
             client_cpu.print("client", client_start, client_end);
@@ -1109,6 +1110,33 @@ fn print_summary(config: &Config, mut reports: Vec<TaskReport>) -> usize {
 }
 
 fn print_profile_summary() {
+    let (steps, points) = vaelo::__private::profile::h2::snapshot();
+    if !steps.is_empty() {
+        println!("h2 timing (ns): role step calls samples avg p50 p99 max");
+        for step in steps {
+            println!(
+                "h2_step {} {} {} {} {:.3} {} {} {}",
+                if step.server { "server" } else { "client" },
+                step.step,
+                step.calls,
+                step.samples,
+                step.average_ns,
+                step.p50_ns,
+                step.p99_ns,
+                step.max_ns
+            );
+        }
+        println!("h2 timelines (ns from measured start): role stream event timestamp");
+        for point in points {
+            println!(
+                "h2_point {} {} {} {}",
+                if point.server { "server" } else { "client" },
+                point.stream,
+                point.event,
+                point.ns
+            );
+        }
+    }
     let snapshots = vaelo::__private::profile::snapshot();
     let events = vaelo::__private::profile::event_snapshot();
     if snapshots.is_empty() && events.is_empty() {

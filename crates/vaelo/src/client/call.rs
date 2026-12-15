@@ -276,9 +276,17 @@ impl<ResponseMessage: Decode + Default> Future for CallHandle<ResponseMessage> {
         let result = match &mut this.state {
             RpcCallState::Active(token) => {
                 let completion = std::task::ready!(token.poll(cx));
+                let trace_id = completion.h2_trace_id;
+                if let Some(id) = trace_id {
+                    crate::runtime::profile::h2::point(false, id, "caller_resumed");
+                }
                 if completion.profile_sampled {
                     profile::record(ProfileStage::ClientRpcLatency, completion.latency);
                 }
+                let protobuf_time = crate::runtime::profile::h2::Scope::new(
+                    false,
+                    crate::runtime::profile::h2::Step::ReadProtobufDecode,
+                );
                 let decode_start = profile::start_if(completion.profile_sampled);
                 let result = if let Some(status) = completion.status {
                     Err(status)
@@ -300,6 +308,10 @@ impl<ResponseMessage: Decode + Default> Future for CallHandle<ResponseMessage> {
                 };
                 if let Some(start) = decode_start {
                     profile::record_elapsed(ProfileStage::ClientResponseDecode, start);
+                }
+                drop(protobuf_time);
+                if let Some(id) = trace_id {
+                    crate::runtime::profile::h2::point(false, id, "caller_decoded");
                 }
                 result
             }

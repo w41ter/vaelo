@@ -10,6 +10,8 @@ pub type BoxResponseStream = Pin<Box<dyn Stream<Item = Result<IoBuf, Status>> + 
 
 pub enum ServerResponseBody {
     Unary(IoBuf),
+    /// A unary protobuf response already encoded with its gRPC message prefix.
+    GrpcUnary(IoBuf),
     Stream(Vec<IoBuf>),
     Incremental(BoxResponseStream),
 }
@@ -26,6 +28,10 @@ impl ServerResponseBody {
     pub fn into_unary(self) -> IoBuf {
         match self {
             Self::Unary(payload) => payload,
+            Self::GrpcUnary(mut payload) => {
+                payload.consume(5);
+                payload
+            }
             Self::Stream(mut messages) => messages.pop().unwrap_or_else(IoBuf::new),
             Self::Incremental(_) => IoBuf::new(),
         }
@@ -53,7 +59,7 @@ impl ServerResponse {
         Self::success_body(ServerResponseBody::Incremental(stream))
     }
 
-    fn success_body(body: ServerResponseBody) -> Self {
+    pub(crate) fn success_body(body: ServerResponseBody) -> Self {
         Self {
             body,
             attachment: IoBuf::new(),

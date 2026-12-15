@@ -19,6 +19,7 @@ use crate::error::{Error, Result};
 use crate::http::{Frame as HttpFrame, Incoming, SizeHint};
 use crate::protocol::grpc::server::PendingRequest;
 use crate::runtime::TimeScheduler;
+use crate::runtime::profile::h2::{self as timing, Scope, Step};
 use crate::server::ServerSessionContext;
 use crate::server::http::{HttpResponse, dispatch};
 use crate::transport::tcp::TcpConnection;
@@ -138,6 +139,7 @@ impl ServerSession {
                         H2Reader::prepare_accepted(&accepted);
                         let id = accepted.stream.id();
                         let accepted = if is_grpc(&accepted.headers) {
+                            let _time = Scope::new(true, Step::ReadRoute);
                             match PendingRequest::new(
                                 remote_addr,
                                 &self.context.services,
@@ -177,7 +179,10 @@ impl ServerSession {
                                 } => *end_stream,
                                 super::connection::ReceivedEvent::Data(data) => data.end_stream,
                             };
-                            let result = request.receive(event);
+                            let result = {
+                                let _time = Scope::new(true, Step::ReadGrpcReceive);
+                                request.receive(event)
+                            };
                             if end {
                                 reader.mark_remote_end(id);
                             }
@@ -226,10 +231,14 @@ impl ServerSession {
                     }
                 }
             }
+            let dispatch_time = Scope::new(true, Step::ReadDispatch);
             for request in ready.drain(..) {
+                let trace_id = request.trace_id();
+                timing::point(true, trace_id, "handler_published");
                 let session = self.clone();
                 spawn_service(
                     move || async move {
+                        timing::point(true, trace_id, "handler_started");
                         if let Err(error) = crate::protocol::grpc::server::handle_unary_request(
                             session.context.services.clone(),
                             request,
@@ -245,6 +254,7 @@ impl ServerSession {
                     remote_addr,
                 );
             }
+            drop(dispatch_time);
         }
     }
 

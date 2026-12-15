@@ -61,6 +61,13 @@ impl MessageStreamDecoder {
         mut emit: impl FnMut(IoBuf) -> Result<(), Status>,
     ) -> Result<(), Status> {
         while !data.is_empty() {
+            if self.prefix_len == 0 && data.len() >= MESSAGE_PREFIX_LEN {
+                for (target, byte) in self.prefix.iter_mut().zip(data.chunks().flatten()) {
+                    *target = *byte;
+                }
+                data.consume(MESSAGE_PREFIX_LEN);
+                self.prefix_len = MESSAGE_PREFIX_LEN;
+            }
             while self.prefix_len < MESSAGE_PREFIX_LEN && !data.is_empty() {
                 self.prefix[self.prefix_len] = first_byte(&data);
                 data.consume(1);
@@ -96,6 +103,18 @@ impl MessageStreamDecoder {
             if let Some(expected_len) = self.expected_len {
                 let missing = expected_len.saturating_sub(self.payload.len());
                 let take = missing.min(data.len());
+                if self.payload.is_empty() && take == expected_len {
+                    let message = if take == data.len() {
+                        std::mem::take(&mut data)
+                    } else {
+                        data.split_to(take)
+                    };
+                    emit(message)?;
+                    self.prefix = [0; MESSAGE_PREFIX_LEN];
+                    self.prefix_len = 0;
+                    self.expected_len = None;
+                    continue;
+                }
                 if take > 0 {
                     let mut chunk = data.split_to(take);
                     self.payload.append_movable(&mut chunk);
@@ -126,24 +145,33 @@ struct StreamDecodeProgress {
     messages: Vec<IoBuf>,
 }
 
+pub(crate) fn encode_prefix(
+    builder: &mut IoBufBuilder,
+    len: usize,
+    max_size: usize,
+    direction: MessageDirection,
+) -> Result<(), Status> {
+    if len > max_size || len > u32::MAX as usize {
+        return Err(Status::new(
+            StatusCode::ResourceExhausted,
+            format!(
+                "gRPC {} message size {len} exceeds encoding limit {max_size}",
+                direction.as_str()
+            ),
+        ));
+    }
+    builder.put_u8(0);
+    builder.put_u32(len as u32);
+    Ok(())
+}
+
 pub(crate) fn encode_message(
     mut payload: IoBuf,
     max_size: usize,
     direction: MessageDirection,
 ) -> Result<IoBuf, Status> {
-    if payload.len() > max_size || payload.len() > u32::MAX as usize {
-        return Err(Status::new(
-            StatusCode::ResourceExhausted,
-            format!(
-                "gRPC {} message size {} exceeds encoding limit {max_size}",
-                direction.as_str(),
-                payload.len(),
-            ),
-        ));
-    }
     let mut builder = IoBufBuilder::new();
-    builder.put_u8(0);
-    builder.put_u32(payload.len() as u32);
+    encode_prefix(&mut builder, payload.len(), max_size, direction)?;
     let mut output = builder.finish();
     output.append_movable(&mut payload);
     Ok(output)
