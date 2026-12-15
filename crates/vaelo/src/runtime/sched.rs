@@ -16,7 +16,7 @@ use std::task::Waker;
 #[cfg(feature = "patched-tokio")]
 #[inline]
 pub(crate) fn wake_lifo(waker: Waker) {
-    tokio::task::wake_lifo(waker);
+    waker.wake();
 }
 
 #[cfg(not(feature = "patched-tokio"))]
