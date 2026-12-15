@@ -33,17 +33,82 @@ Reader ←──── HEADERS + DATA + trailers(END) ──────── T
 4. [交接写入](../../crates/vaelo/src/protocol/http2/connection.rs#L791)。先把组好的帧发布到 TCP 队列，释放 H2 所有权并复查新命令，然后才写 socket。期间其他提交者可以继续组帧。竞争者入队后的原子交换和释放者的原子交换配对，避免退出时丢失工作。
 5. [TCP 发送](../../crates/vaelo/src/transport/tcp/write_queue.rs#L87)。队列按 socket 管理在写和待写缓冲，锁外调用 [H2 的向量写适配器](../../crates/vaelo/src/protocol/http2/connection/send.rs#L100)。部分写的余量排在新数据之前。WouldBlock 由持有发送权的 continuation 等可写，发送预算恢复会通知 H2。TCP 层无需解析 stream ID。
 6. [服务端接收](../../crates/vaelo/src/protocol/http2/connection/reader.rs#L201)。Reader 同步解帧。PeerOpen、PeerEnd 先入命令队列，保证快速 handler 的响应不会超过开流事件。挂起的 unary 请求由对应 stream 持有。消息完整且收到 END_STREAM 时[立即发布 handler](../../crates/vaelo/src/protocol/http2/server.rs#L103)，不等待同一次 read 的其他帧。未完成请求的 deadline 由 Reader 统一等待，reset 和 retire 同时清理登记。普通 HTTP 和 streaming 继续使用各自的接收队列。
-7. [写回响应](../../crates/vaelo/src/protocol/http2/connection.rs#L2129)。handler 执行 protobuf 解码、服务方法与编码。SendComplete 复用相同的 H2 和 TCP 写路径，无需分配新 ID。
-8. [完成调用](../../crates/vaelo/src/protocol/grpc/client.rs#L786)。Reader 直接持有响应接收对象，逐帧处理 headers、body 与 trailers。成功需要最终 grpc-status。完成时清除取消绑定并唤醒 caller。GOAWAY 在通知重试方之前将连接切换到 draining。
+7. [写回响应](../../crates/vaelo/src/protocol/http2/connection.rs#L2131)。handler 执行 protobuf 解码、服务方法与编码。SendComplete 复用相同的 H2 和 TCP 写路径，无需分配新 ID。
+8. [完成调用](../../crates/vaelo/src/protocol/grpc/client.rs#L784)。Reader 直接持有响应接收对象，逐帧处理 headers、body 与 trailers。成功需要最终 grpc-status。完成时清除取消绑定并唤醒 caller。GOAWAY 在通知重试方之前将连接切换到 draining。
 
 ## 设计取舍
 
 - H2 和 bRPC 均移除了显式 consume_budget。H2 读取在 socket readiness、控制通知和 deadline 处等待。逐帧解析没有 await。
-- [HPACK](../../crates/vaelo/src/protocol/http2/hpack/mod.rs#L171) 的动态表跨流共享，仍由 Reader 按 wire order 更新。每个解码器最多复用一个连续且不超过 256 B 的完整头块，逐字节相等才命中。插入和表大小变更会清空缓存，包含 NeverIndexed 字段的块不写入缓存。命中时克隆结果，调用方可独立修改。频繁变化的 metadata 会降低命中率。
+- [HPACK](../../crates/vaelo/src/protocol/http2/hpack/mod.rs#L167) 的动态表跨流共享，仍由 Reader 按 wire order 更新。每个解码器最多复用一个连续且不超过 256 B 的完整头块，逐字节相等才命中。插入和表大小变更会清空缓存，包含 NeverIndexed 字段的块不写入缓存。命中时共享只读存储，修改时按需复制。频繁变化的 metadata 会降低命中率。
 - 取消了读取后的事件批次、ready 列表和常驻写 driver。一次 readv 可以取回多个帧，一次 writev 可以发送已就绪的多个流。两者都不需要等待凑满。
 - 试过每次抢到所有权都同步推进。8/8、25 万正式请求、1 万预热、1/97 采样时，两端累计成功写入 157,152 次，旧版 30,251 次，吞吐从约 37.4 万降至 8.8 万 QPS。这是采用多流 continuation 的原因。采样轮只用来分析机制。
 
-## 单连接复测
+## Reader 优化与 worker 梯度
+
+以 `6a2f99d` 为基线。本机 macOS，14 个逻辑 CPU，默认 release，同进程 loopback，固定一条 TCP 连接。两端各用独立 Tokio runtime。请求和响应 payload 各 16 B，256 个闭环 caller，无 deadline 和业务延迟。每轮预热 10,000 次，正式 400,000 次。关闭采样，每轮打乱 worker 顺序、交错前后版本，各列独立取三轮中位数。
+
+| C/S | 原 QPS | 新 QPS | 变化 | 原 P99 µs | 新 P99 µs | 新 QPS 范围（千） |
+|---|---:|---:|---:|---:|---:|---:|
+| 1/1 | 191,358 | 208,794 | +9.1% | 1980 | 1590 | 200–212 |
+| 2/2 | 395,462 | 461,085 | +16.6% | 1120 | 952 | 426–472 |
+| 3/3 | 430,748 | 453,233 | +5.2% | 924 | 876 | 450–454 |
+| 4/4 | 438,271 | 508,001 | +15.9% | 859 | 850 | 507–515 |
+| 5/5 | 427,209 | 503,609 | +17.9% | 768 | 761 | 503–504 |
+| 6/6 | 430,386 | 506,780 | +17.8% | 778 | 704 | 503–508 |
+| 7/7 | 431,213 | 505,635 | +17.3% | 739 | 697 | 503–509 |
+| 8/8 | 431,465 | 508,574 | +17.9% | 756 | 716 | 493–511 |
+
+8/8 相比 2/2 的增幅从 9.1% 变为 10.3%。4/4 到 8/8 仅增加 0.1%，P99 从 850 µs 降至 716 µs。主要收益是提高了单连接吞吐上限。8/8 两端合计 16 个 worker，超过本机逻辑 CPU 数，不能据此推断两台独立主机的扩展性。
+
+另测两组边界条件，各跑三轮。2/2、并发 1、16 B（预热 2,000 次，正式 20,000 次）从 13,181 降到 13,069 QPS（−0.8%），P99 从 121 升到 128 µs。8/8、并发 64、双向 128 KiB（预热 600 次，正式 6,000 次）从 2,810 降到 2,750 QPS（−2.1%），P99 从 29.21 降到 27.56 ms。两组前后吞吐范围均重叠，仍需更长测试确认是否有回退。
+
+复现 8/8 主测试可运行以下命令，改变两端 worker 数即可复测其他行。
+
+```sh
+cargo run --offline --release -p vaelo-perf -- --protocol grpc --scenario ping-pong --connections single --client-workers 8 --server-workers 8 --concurrency 256 --payload-size 16 --response-size 16 --warmup 10000 --iters 400000
+```
+
+### 执行路径的变化
+
+- [流控记账](../../crates/vaelo/src/protocol/http2/connection/reader.rs#L793)。unary 接收方在 Reader 上同步消费 DATA，直接按剩余流窗口判断何时更新。省去每帧按 ID 获取连接和 stream、增加和释放两个资源引用、跨线程发布流级额度的工作。streaming 仍在释放 DATA 时归还额度。两类请求共用连接计数，避免各自未达到阈值时推迟 WINDOW_UPDATE。
+- [HPACK 头块](../../crates/vaelo/src/protocol/http2/hpack/mod.rs#L88)。相同头块命中解码缓存时只克隆资源句柄，第一次修改共享内容时才复制。动态表仍按连接顺序更新。频繁改变请求头、携带超时或自定义 metadata 时，收益可能较小。
+- [客户端完成通知](../../crates/vaelo/src/transport/inflight.rs#L170)。每个 unary exchange 只绑定一次取消句柄。协议正常完成时，在发布结果的同一把锁下取走取消通知，不再单独加锁清理。超时或主动取消先赢得完成权时，仍然触发一次协议取消。
+
+### 为什么选择这三处
+
+基线临时加了 1/97 采样，单连接 60 万次正式请求，每组一轮。下表是采样墙钟均值，包含调度和计时开销，短操作不宜当作精确的单条指令耗时。流控数据合并了两端。
+
+| 操作 | 2/2 ns | 8/8 ns |
+|---|---:|---:|
+| 服务端克隆 session 句柄 | 36 | 64 |
+| 服务端分配 stream | 102 | 119 |
+| 服务端设置远端结束标记 | 23 | 26 |
+| 服务端 spawn_service 调用 | 238 | 584 |
+| 客户端更新完成状态和取出 waiter | 82 | 126 |
+| 客户端释放连接活跃计数 | 38 | 67 |
+| 客户端唤醒 waiter | 97 | 306 |
+| DATA 释放时归还额度 | 95 | 199 |
+
+发布任务和唤醒的时间随 worker 数明显上升。实验中把客户端唤醒从 LIFO 换成普通 wake、将 writer 所有权标记单独按 128 B 对齐、取消 unary 注册时的 Reader 通知、将服务端 PendingRequest 内联到每个接收流，都没有稳定改善 8/8 吞吐。保留原调度与布局。单次原子操作的测量无法证明或排除其他位置的缓存行竞争。
+
+TCP 单独测试了 writev 前再次加锁合并新到的缓冲。在仅含初版流控优化的实验上，8/8 无采样两轮约 459k、474k QPS，同阶段未加锁约 465k、467k。收益不明确，未增加这次锁操作。TCP 仍在一次发送结束后收集积压数据，没有固定凑批阈值或新选项。
+
+### 优化后仍有的开销
+
+另开 1/97 采样，预热 10,000 次，正式 600,000 次。下表为单轮 8/8 的采样均值，部分操作包含在帧处理内，耗时不能相加。
+
+| 操作 | 原 ns | 新 ns |
+|---|---:|---:|
+| 服务端处理帧 | 983 | 770 |
+| 服务端 HPACK | 405 | 94 |
+| 服务端派发 | 625 | 564 |
+| 客户端处理帧 | 666 | 551 |
+| 客户端 HPACK | 194 | 141 |
+| 客户端完成调用 | 557 | 496 |
+
+同轮两端累计成功写入从 66,397 次降到 41,314 次，平均每次提交的 iovec 数从约 18 增至 29。TCP 代码未改，写入聚合程度也会随上游生产节奏变化。优化后 2/2 平均每次提交约 56 个 iovec，服务端派发和客户端完成分别耗时 251 和 236 ns。下一步可固定一端的 worker 数，分别看另一端的调度开销和写入次数。
+
+## 上一轮单连接复测（36434e9 → 6a2f99d）
 
 基线为 `36434e9`。本机 macOS，默认 release，同进程两个 Tokio runtime，loopback，固定一条 TCP 连接。256 个闭环 caller，请求和响应 payload 各 16 B，无业务延迟、无超时。每轮预热 10,000，正式 600,000，关闭采样，前后版本交错各三轮。C/S 为两端 worker 数，各列独立取中位数。
 
@@ -64,7 +129,7 @@ cargo run --offline --release -p vaelo-perf -- --protocol grpc --scenario ping-p
   --payload-size 16 --response-size 16 --warmup 10000 --iters 600000
 ```
 
-## 8/8 的额外开销
+## 上一轮 8/8 的额外开销
 
 另开 1/97 采样各跑一轮，配对得到每组 6,185 条完整时间线。以下为改造后的平均墙钟间隔，单位 µs。写入次数含预热。采样会影响调度，结论需再用无采样实验验证。
 

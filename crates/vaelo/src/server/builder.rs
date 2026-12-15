@@ -887,6 +887,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grpc_unary_replenishes_stream_and_connection_windows_in_both_directions() {
+        static ECHO: MethodDescriptor = MethodDescriptor::new(
+            "test.Flow",
+            "Echo",
+            MethodKind::Unary,
+            Idempotency::NoSideEffects,
+        );
+        struct Echo;
+        impl RegisterService for Echo {
+            fn register(self, registry: &mut ServiceRegistryBuilder) {
+                registry.register(
+                    &ECHO,
+                    crate::server::UnaryProstMethod::new(
+                        Arc::new(()),
+                        |_: Arc<()>, request: Request<BlobMessage>| async move {
+                            Ok(Response::new(request.into_inner()))
+                        },
+                    ),
+                );
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let server = ServerBuilder::new()
+                .rpc_protocols([RpcProtocol::Grpc])
+                .add_service(Echo)
+                .bind("127.0.0.1:0")
+                .await
+                .unwrap();
+            let channel = crate::RpcChannel::grpc(server.local_addr()).build().unwrap();
+            let handle = server.handle();
+            let serving = tokio::spawn(server.serve());
+            // Each call exceeds the 1 MiB stream window. Together they
+            // exceed the 16 MiB connection window without a reconnect.
+            for value in 0..9 {
+                let message = BlobMessage { data: vec![value; 2 * 1024 * 1024] };
+                let response = channel
+                    .call::<_, BlobMessage>(&ECHO, Request::new(message.clone()))
+                    .await
+                    .unwrap();
+                assert_eq!(response.into_inner(), message);
+            }
+            handle.shutdown();
+            serving.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn grpc_server_streaming_crosses_flow_control_windows() {
         let server = ServerBuilder::new()
             .rpc_protocols([RpcProtocol::Grpc])

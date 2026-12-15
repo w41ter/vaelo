@@ -40,6 +40,7 @@ pub(crate) struct HeaderField {
     pub indexing: HeaderIndexing,
 }
 
+#[derive(Clone)]
 pub(crate) struct HeaderBlock {
     storage: Resource<HeaderBlockStorage>,
 }
@@ -71,16 +72,6 @@ impl HeaderBlock {
     }
 }
 
-impl Clone for HeaderBlock {
-    fn clone(&self) -> Self {
-        Self {
-            storage: HeaderBlockStorage::resource_pool()
-                .acquire_with_init(|| (**self).clone())
-                .expect("HTTP/2 header block resource pool exhausted"),
-        }
-    }
-}
-
 impl std::fmt::Debug for HeaderBlock {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.storage.fmt(formatter)
@@ -97,10 +88,15 @@ impl Deref for HeaderBlock {
 
 impl DerefMut for HeaderBlock {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: HeaderBlock never exposes its ResourceId, and Clone performs
-        // a deep copy instead of sharing the backing resource.
-        unsafe { self.storage.get_mut_unchecked() }
-            .expect("HTTP/2 header block mutated after being shared")
+        // SAFETY: the ResourceId never escapes HeaderBlock. A clone shares
+        // only immutable storage until a writer takes its own copy.
+        if unsafe { self.storage.get_mut_unchecked() }.is_none() {
+            self.storage = HeaderBlockStorage::resource_pool()
+                .acquire_with_init(|| (**self).clone())
+                .expect("HTTP/2 header block resource pool exhausted");
+        }
+        // SAFETY: the only handle is now behind this exclusive borrow.
+        unsafe { self.storage.get_mut_unchecked() }.expect("unique header storage")
     }
 }
 
@@ -778,6 +774,18 @@ mod tests {
         let field = actual.fields().next().unwrap();
         assert_eq!(field.name, "content-type");
         assert_eq!(field.value, "application/grpc");
+    }
+
+    #[test]
+    fn cached_headers_are_immutable_across_streams() {
+        let mut decoder = HpackDecoder::new(HpackConfig::default());
+        let mut first = decoder.decode(input(&[0x88])).unwrap();
+        let second = decoder.decode(input(&[0x88])).unwrap();
+        assert_eq!(first.storage.id(), second.storage.id());
+        first.pseudo.status = Some(500);
+        assert_eq!(second.pseudo.status, Some(200));
+        assert_eq!(decoder.decode(input(&[0x88])).unwrap().pseudo.status, Some(200));
+        assert_eq!(first.pseudo.status, Some(500));
     }
 
     #[test]

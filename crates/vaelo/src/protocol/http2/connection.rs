@@ -1869,6 +1869,15 @@ impl Drop for H2Stream {
     }
 }
 
+impl H2Connection {
+    /// True when the caller must drain credits or wake the reader.
+    fn consume_connection_bytes(&self, bytes: usize) -> bool {
+        let consumed = self.recv_consumed.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        consumed >= CONNECTION_WINDOW_UPDATE_THRESHOLD
+            && !self.credit_notified.swap(true, Ordering::AcqRel)
+    }
+}
+
 impl Drop for FlowCredit {
     fn drop(&mut self) {
         if self.bytes == 0 {
@@ -1879,9 +1888,7 @@ impl Drop for FlowCredit {
             return;
         }
 
-        let connection_consumed =
-            connection.recv_consumed.fetch_add(self.bytes, Ordering::AcqRel) + self.bytes;
-        let mut published = false;
+        let mut published = connection.consume_connection_bytes(self.bytes);
         if let Some(stream) = H2StreamShared::resource_pool().get(self.stream) {
             let stream_consumed =
                 stream.recv_consumed.fetch_add(self.bytes, Ordering::AcqRel) + self.bytes;
@@ -1891,11 +1898,6 @@ impl Drop for FlowCredit {
                 connection.ready_credits.push(stream);
                 published = true;
             }
-        }
-        if connection_consumed >= CONNECTION_WINDOW_UPDATE_THRESHOLD
-            && !connection.credit_notified.swap(true, Ordering::AcqRel)
-        {
-            published = true;
         }
         if published {
             connection.reader_notify.notify_one();

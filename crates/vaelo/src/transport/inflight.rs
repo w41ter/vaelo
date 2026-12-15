@@ -152,22 +152,29 @@ impl CallContext {
         attachment: IoBuf,
         status: Option<Status>,
     ) -> bool {
-        self.complete_with_metadata(
-            payload,
-            attachment,
-            status,
-            MetadataMap::new(),
-            MetadataMap::new(),
-        )
+        self.finish(payload, attachment, status, MetadataMap::new(), MetadataMap::new(), true)
     }
 
-    pub(crate) fn complete_with_metadata(
+    /// Protocol completion disarms the cancellation hook under the same
+    /// lock that publishes the result. A competing timeout can still win.
+    pub(crate) fn complete_from_protocol(
+        &self,
+        payload: IoBuf,
+        status: Option<Status>,
+        metadata: MetadataMap,
+        trailers: MetadataMap,
+    ) -> bool {
+        self.finish(payload, IoBuf::new(), status, metadata, trailers, false)
+    }
+
+    fn finish(
         &self,
         payload: IoBuf,
         attachment: IoBuf,
         status: Option<Status>,
         metadata: MetadataMap,
         trailers: MetadataMap,
+        notify_protocol: bool,
     ) -> bool {
         if self
             .state
@@ -209,7 +216,7 @@ impl CallContext {
         if let Some(waker) = waker {
             crate::runtime::sched::wake_lifo(waker);
         }
-        if let Some(notifier) = notifier {
+        if notify_protocol && let Some(notifier) = notifier {
             (notifier.notify)(notifier.token);
         }
         true
@@ -362,6 +369,32 @@ mod tests {
         assert!(context.complete_deadline_exceeded());
         assert!(!context.complete_deadline_exceeded());
         assert_eq!(EXTERNAL_NOTIFIED.load(Ordering::Relaxed), 7);
+    }
+
+    #[test]
+    fn protocol_result_and_timeout_only_notify_the_winning_side() {
+        for timeout_first in [true, false] {
+            let context = CallContext::new(None, false);
+            static NOTIFICATIONS: AtomicUsize = AtomicUsize::new(0);
+            NOTIFICATIONS.store(0, Ordering::Relaxed);
+            assert!(context.set_completion_notifier(1, |_| {
+                NOTIFICATIONS.fetch_add(1, Ordering::Relaxed);
+            }));
+            if timeout_first {
+                assert!(context.complete_deadline_exceeded());
+            }
+            assert_eq!(
+                context.complete_from_protocol(
+                    IoBuf::new(),
+                    None,
+                    MetadataMap::new(),
+                    MetadataMap::new()
+                ),
+                !timeout_first
+            );
+            assert!(!context.complete_deadline_exceeded());
+            assert_eq!(NOTIFICATIONS.load(Ordering::Relaxed), usize::from(timeout_first));
+        }
     }
 
     #[test]

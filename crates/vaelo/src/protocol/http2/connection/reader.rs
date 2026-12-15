@@ -582,16 +582,25 @@ impl H2Reader {
                     recv.remote_closed = true;
                     self.connection.commands.push(ConnectionCommand::Read(WriterMeta::PeerEnd(id)));
                 }
+                // Unary decoders consume DATA synchronously on this reader.
+                // Streaming buffers can outlive delivery and return their own credit.
+                let unary = recv.unary_server || recv.receiver.is_some();
+                let replenish_stream = !end_stream
+                    && LOCAL_STREAM_RECV_WINDOW as i64 - recv.recv_window
+                        >= STREAM_WINDOW_UPDATE_THRESHOLD as i64;
                 let event = ReceivedEvent::Data(ReceivedData {
                     payload: frame.payload,
                     end_stream,
                     _credit: FlowCredit {
                         connection: recv.shared.connection,
                         stream: recv.shared.id(),
-                        bytes,
+                        bytes: if unary { 0 } else { bytes },
                     },
                 });
                 self.deliver(id, event);
+                if unary {
+                    self.return_unary_credit(id, bytes, replenish_stream);
+                }
             }
             FrameKind::Headers => self.handle_headers(frame)?,
             FrameKind::Continuation => self.handle_continuation(frame)?,
@@ -781,6 +790,25 @@ impl H2Reader {
         Ok(true)
     }
 
+    fn return_unary_credit(&mut self, id: StreamId, bytes: usize, replenish_stream: bool) {
+        // Streaming and unary share one connection window. Each alone
+        // may be below the update threshold while their sum exceeds it.
+        if self.connection.consume_connection_bytes(bytes) {
+            self.drain_receive_credits();
+        }
+        if replenish_stream
+            && let Some(stream) = self.streams.get_mut(&id)
+            && !stream.failed
+        {
+            let consumed = LOCAL_STREAM_RECV_WINDOW as i64 - stream.recv_window;
+            stream.recv_window += consumed;
+            self.publish(WriterMeta::Outgoing(H2Connection::window_update_frame(
+                id,
+                consumed as u32,
+            )));
+        }
+    }
+
     fn drain_receive_credits(&mut self) {
         if self.connection.credit_notified.swap(false, Ordering::AcqRel) {
             let consumed = self.connection.recv_consumed.swap(0, Ordering::AcqRel);
@@ -939,5 +967,48 @@ impl H2Reader {
             self.continuation = Some(continuation);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+    use crate::transport::TcpTransport;
+
+    #[tokio::test]
+    async fn streaming_and_unary_contribute_to_one_connection_update() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (_peer, _) = listener.accept().await.unwrap();
+        let socket = TcpSocket::resource_pool()
+            .acquire_with_init(|| TcpSocket::new(TcpTransport::new(client)))
+            .unwrap();
+        let (connection, mut reader) =
+            H2Connection::with_input(ConnectionRole::Client, socket, IoBuf::new(), None).unwrap();
+        let stream = H2Connection::new_stream_shared(
+            StreamId::new(1).unwrap(),
+            connection.resource_id(),
+            INITIAL_WINDOW_SIZE as u32,
+        )
+        .unwrap();
+        reader.connection_recv_window -= CONNECTION_WINDOW_UPDATE_THRESHOLD as i64;
+        drop(FlowCredit { connection: connection.resource_id(), stream: stream.id(), bytes: 1 });
+        assert!(connection.commands.is_empty());
+        reader.return_unary_credit(
+            StreamId::new(3).unwrap(),
+            CONNECTION_WINDOW_UPDATE_THRESHOLD - 1,
+            false,
+        );
+        assert_eq!(reader.connection_recv_window, LOCAL_CONNECTION_RECV_WINDOW as i64);
+        let Some(ConnectionCommand::Read(WriterMeta::Outgoing(update))) = connection.commands.pop()
+        else {
+            panic!("missing connection update");
+        };
+        assert_eq!(update.header.kind, FrameKind::WindowUpdate);
+        assert!(update.header.stream_id.is_connection());
+        assert!(connection.commands.is_empty());
+        connection.close();
     }
 }

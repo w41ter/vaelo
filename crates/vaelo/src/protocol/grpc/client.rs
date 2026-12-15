@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
@@ -59,7 +59,7 @@ struct GrpcUnaryExchange {
     next: AtomicU64,
     submitted_at: Option<Instant>,
     context: Resource<CallContext>,
-    cancel: Mutex<Option<H2StreamCancel>>,
+    cancel: OnceLock<H2StreamCancel>,
     state: UnsafeCell<GrpcExchangeState>,
 }
 
@@ -160,7 +160,7 @@ pub(crate) fn submit_unary(
             next: AtomicU64::new(UNCONNECTED_ID),
             submitted_at: timing::active().then(Instant::now),
             context,
-            cancel: Mutex::new(None),
+            cancel: OnceLock::new(),
             state: UnsafeCell::new(GrpcExchangeState::Unary(GrpcUnaryState {
                 published_at: None,
                 pending_send: None,
@@ -222,7 +222,7 @@ pub(crate) fn submit_streaming(
             next: AtomicU64::new(UNCONNECTED_ID),
             submitted_at: timing::active().then(Instant::now),
             context,
-            cancel: Mutex::new(None),
+            cancel: OnceLock::new(),
             state: UnsafeCell::new(GrpcExchangeState::Streaming(call.clone())),
         })
         .map_err(|_| Status::new(StatusCode::ResourceExhausted, "gRPC call resources exhausted"))?;
@@ -775,12 +775,10 @@ impl UnaryReceiver {
         if let Some(at) = state.published_at {
             timing::point_at(false, id, "published", at);
         }
-        *exchange.cancel.lock().unwrap() = Some(cancel);
-        if !exchange.context.set_completion_notifier(token, GrpcUnaryExchange::cancel) {
-            exchange.cancel.lock().unwrap().take();
-            return false;
-        }
-        true
+        // The call context invokes this hook at most once. The cancellation
+        // handle contains IDs only and can live until the exchange is dropped.
+        assert!(exchange.cancel.set(cancel).is_ok());
+        exchange.context.set_completion_notifier(token, GrpcUnaryExchange::cancel)
     }
 
     pub(crate) fn receive(&mut self, event: ReceivedEvent) -> H2StreamDisposition {
@@ -829,8 +827,7 @@ impl GrpcUnaryExchange {
         let Some(exchange) = Self::get(token) else {
             return;
         };
-        let cancel = exchange.cancel.lock().unwrap().take();
-        if let Some(cancel) = cancel {
+        if let Some(cancel) = exchange.cancel.get() {
             cancel.cancel();
         }
     }
@@ -857,21 +854,23 @@ impl GrpcUnaryExchange {
             call.fail(status);
             return;
         }
-        self.context.clear_completion_notifier();
-        self.cancel.lock().unwrap().take();
         let complete_start = profile::start_if(self.context.profile_sampled());
         match result {
             Ok(output) => {
-                let _ = self.context.complete_with_metadata(
+                let _ = self.context.complete_from_protocol(
                     output.payload,
-                    IoBuf::new(),
                     None,
                     output.metadata,
                     output.trailers,
                 );
             }
             Err(status) => {
-                let _ = self.context.complete(IoBuf::new(), IoBuf::new(), Some(status));
+                let _ = self.context.complete_from_protocol(
+                    IoBuf::new(),
+                    Some(status),
+                    crate::MetadataMap::new(),
+                    crate::MetadataMap::new(),
+                );
             }
         }
         if let Some(start) = complete_start {
@@ -1564,7 +1563,7 @@ mod tests {
                 next: AtomicU64::new(UNCONNECTED_ID),
                 submitted_at: timing::active().then(Instant::now),
                 context,
-                cancel: Mutex::new(None),
+                cancel: OnceLock::new(),
                 state: UnsafeCell::new(GrpcExchangeState::Unary(GrpcUnaryState {
                     published_at: None,
                     pending_send: None,
