@@ -94,10 +94,8 @@ pub(crate) fn encode_headers(
     headers: &crate::protocol::http2::hpack::HeaderBlock,
     server: bool,
 ) -> Result<crate::IoBuf, Status> {
-    let _time = crate::runtime::profile::h2::Scope::new(
-        server,
-        crate::runtime::profile::h2::Step::WriteHpack,
-    );
+    let _time = crate::runtime::profile::h2::Timeline::new(server)
+        .scope(crate::runtime::profile::h2::Step::WriteHpack);
     crate::protocol::http2::hpack::HpackEncoder::new(Default::default())
         .encode(headers)
         .map_err(|error| Status::internal(error.to_string()))

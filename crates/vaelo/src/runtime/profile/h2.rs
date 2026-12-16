@@ -73,11 +73,11 @@ pub fn end() {
     SAMPLE.store(0, Ordering::Relaxed);
 }
 
-pub fn active() -> bool {
+fn active() -> bool {
     SAMPLE.load(Ordering::Relaxed) != 0
 }
 
-pub fn sampled(stream: u32) -> bool {
+fn sampled(stream: u32) -> bool {
     let every = SAMPLE.load(Ordering::Relaxed);
     every != 0 && u64::from(stream.div_ceil(2)).is_multiple_of(every)
 }
@@ -87,8 +87,54 @@ pub struct Scope {
     start: Option<Instant>,
 }
 
+/// Timeline handle bound to one connection role. It keeps call sites free of
+/// repeated role checks and becomes a zero-sized no-op without the feature.
+#[derive(Clone, Copy, Debug)]
+pub struct Timeline {
+    server: bool,
+}
+
+impl Timeline {
+    pub const fn new(server: bool) -> Self {
+        Self { server }
+    }
+
+    pub const fn client() -> Self {
+        Self { server: false }
+    }
+
+    pub const fn server() -> Self {
+        Self { server: true }
+    }
+
+    #[inline]
+    pub fn scope(self, step: Step) -> Scope {
+        Scope::new(self.server, step)
+    }
+
+    #[inline]
+    pub fn point(self, stream: u32, event: &'static str) {
+        point(self.server, stream, event);
+    }
+
+    #[inline]
+    pub fn point_at(self, stream: u32, event: &'static str, at: Instant) {
+        point_at(self.server, stream, event, at);
+    }
+
+    #[inline]
+    pub fn sampled(self, stream: u32) -> bool {
+        sampled(stream)
+    }
+
+    #[inline]
+    pub fn now(self) -> Option<Instant> {
+        active().then(Instant::now)
+    }
+}
+
 impl Scope {
-    pub fn new(server: bool, step: Step) -> Self {
+    fn new(server: bool, step: Step) -> Self {
         let index = usize::from(server) * STEPS.len() + step as usize;
         let every = SAMPLE.load(Ordering::Relaxed);
         let sample = every != 0
@@ -118,13 +164,13 @@ impl Drop for Scope {
     }
 }
 
-pub fn point(server: bool, stream: u32, event: &'static str) {
+fn point(server: bool, stream: u32, event: &'static str) {
     if sampled(stream) {
         point_sampled(server, stream, event, Instant::now());
     }
 }
 
-pub fn point_at(server: bool, stream: u32, event: &'static str, at: Instant) {
+fn point_at(server: bool, stream: u32, event: &'static str, at: Instant) {
     if !sampled(stream) {
         return;
     }

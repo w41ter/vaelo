@@ -24,12 +24,14 @@ use crate::protocol::http2::connection::{
 };
 use crate::protocol::http2::hpack::{HeaderBlock, HeaderField, HeaderIndexing};
 use crate::runtime::TimeScheduler;
-use crate::runtime::profile::h2::{self as timing, Scope, Step};
+use crate::runtime::profile::h2::{Step, Timeline};
 use crate::server::{MethodId, ServerCall, ServerRequestContext, ServerResponseBody};
 use crate::{
     IoBuf, MetadataMap, MethodKind, RequestProtocol, Resource, ServerResponse, ServiceRegistry,
     StaticResource, Status, StatusCode,
 };
+
+const TIMELINE: Timeline = Timeline::server();
 
 pub(crate) struct GrpcServerRecvStream {
     h2: H2RecvStream,
@@ -241,7 +243,7 @@ impl PendingRequest {
     }
 
     pub(crate) fn finish(self, message: Result<IoBuf, Status>) -> ReadyRequest {
-        timing::point(true, self.send.trace_id(), "request_ready");
+        TIMELINE.point(self.send.trace_id(), "request_ready");
         ReadyRequest {
             headers: self.headers,
             method: self.method,
@@ -337,7 +339,7 @@ pub(crate) async fn handle_unary_request(
 ) -> Result<(), Status> {
     let ReadyRequest { headers, method, mut context, mut send, mut message } = request;
     {
-        let _time = Scope::new(true, Step::ReadMetadata);
+        let _time = TIMELINE.scope(Step::ReadMetadata);
         match metadata_from_headers(&headers) {
             Ok(metadata) => context.metadata = metadata,
             Err(error) => {
@@ -381,7 +383,7 @@ async fn handle_call(
     let trace_id = send.trace_id();
     let mut execution = None;
     let work = async {
-        let execute_time = Scope::new(true, Step::ServiceExecute);
+        let execute_time = TIMELINE.scope(Step::ServiceExecute);
         let resource = GrpcCallExecution::resource_pool()
             .acquire_with_init(call_execution)
             .map_err(|_| Status::resource_exhausted("gRPC call resources exhausted"))?;
@@ -390,7 +392,7 @@ async fn handle_call(
             std::future::poll_fn(|cx| state.poll(cx)).await.unwrap_or_else(ServerResponse::failed);
         drop(execution.take());
         drop(execute_time);
-        timing::point(true, trace_id, "response_ready");
+        TIMELINE.point(trace_id, "response_ready");
         send_response(&mut send, response, config.limits).finish().await
     };
     let wait_for_deadline = async {
@@ -617,7 +619,7 @@ fn send_response<'a>(
     response: ServerResponse,
     config: GrpcOptions,
 ) -> SendResponse<'a> {
-    let _time = Scope::new(true, Step::WriteGrpcResponse);
+    let _time = TIMELINE.scope(Step::WriteGrpcResponse);
     let ServerResponse { body, status, metadata, trailing_metadata, .. } = response;
     let mut headers = response_headers();
     let mut status = status;

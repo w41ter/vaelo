@@ -239,6 +239,7 @@ fn goaway_frame(last_stream_id: u32, error_code: u32) -> Frame {
 fn window_update_core(role: ConnectionRole) -> H2WriterCore {
     H2WriterCore {
         role,
+        timeline: Timeline::new(role == ConnectionRole::Server),
         next_local_stream_id: 9,
         next_wire_stream_id: 9,
         last_peer_stream_id: 0,

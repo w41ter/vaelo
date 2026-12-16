@@ -121,22 +121,16 @@ impl BrpcClientSession {
         request: PreparedRequest,
         activity: Option<ClientActivityGuard>,
     ) -> Result<CallToken> {
-        let profile_sampled = request.options.profile_sampled;
-        let stage_start = profile::start_if(profile_sampled);
+        let sample = request.options.sample;
+        let stage_start = sample.start();
         let context = CallContext::resource_pool()
             .acquire_with_init(|| {
-                CallContext::new_with_activity(
-                    request.options.deadline,
-                    request.options.profile_sampled,
-                    activity,
-                )
+                CallContext::new_with_activity(request.options.deadline, sample, activity)
             })
             .map_err(|_| Error::ResourceExhausted)?;
-        if let Some(start) = stage_start {
-            profile::record_elapsed(ProfileStage::ClientCallContextAlloc, start);
-        }
+        sample.record_elapsed(ProfileStage::ClientCallContextAlloc, stage_start);
         let correlation_id = context.id().as_u64();
-        let stage_start = profile::start_if(profile_sampled);
+        let stage_start = sample.start();
         let frame = self.protocol.encode_request(
             RequestEncodeContext {
                 method: request.method,
@@ -146,16 +140,12 @@ impl BrpcClientSession {
             request.payload,
             request.attachment,
         )?;
-        if let Some(start) = stage_start {
-            profile::record_elapsed(ProfileStage::ClientFrameEncode, start);
-        }
+        sample.record_elapsed(ProfileStage::ClientFrameEncode, stage_start);
 
         let token = CallToken::new(context.clone());
-        let stage_start = profile::start_if(profile_sampled);
+        let stage_start = sample.start();
         TcpConnection::submit_write(self.connection.clone(), frame, WriteOptions::client(context))?;
-        if let Some(start) = stage_start {
-            profile::record_elapsed(ProfileStage::ClientSubmitWrite, start);
-        }
+        sample.record_elapsed(ProfileStage::ClientSubmitWrite, stage_start);
         Ok(token)
     }
 }
@@ -205,7 +195,7 @@ async fn read_next_response(
     mut input: IoBuf,
 ) {
     let failure = loop {
-        let decode_start = profile::enabled().then(Instant::now);
+        let decode_start = profile::start_enabled();
         match protocol.decode_response(&mut input) {
             Ok(Some(response)) => {
                 if mode == BrpcClientConnectionMode::CloseAfterResponse {
@@ -249,15 +239,11 @@ fn complete_response(response: InboundResponse, decode_start: Option<Instant>) {
         log::debug!("discarding late bRPC response: correlation_id={}", response.correlation_id);
         return;
     };
-    let profile_sampled = context.profile_sampled();
-    if profile_sampled && let Some(start) = decode_start {
-        profile::record_elapsed(ProfileStage::ClientFrameDecode, start);
-    }
-    let complete_start = profile::start_if(profile_sampled);
+    let sample = context.sample();
+    sample.record_elapsed(ProfileStage::ClientFrameDecode, decode_start);
+    let complete_start = sample.start();
     let _ = context.complete(response.payload, response.attachment, response.status);
-    if let Some(start) = complete_start {
-        profile::record_elapsed(ProfileStage::ClientCompleteContext, start);
-    }
+    sample.record_elapsed(ProfileStage::ClientCompleteContext, complete_start);
 }
 
 #[cfg(test)]

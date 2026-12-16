@@ -33,7 +33,7 @@ use super::hpack::{HeaderBlock, HpackConfig, HpackDecoder, HpackEncoder};
 use super::settings::Settings;
 use super::{CLIENT_PREFACE, ErrorCode, Frame};
 use crate::protocol::grpc::client::UnaryReceiver;
-use crate::runtime::profile::h2::{self as timing, Scope, Step};
+use crate::runtime::profile::h2::{Step, Timeline};
 use crate::runtime::profile::{self, ProfileEvent};
 use crate::transport::tcp::TcpSocket;
 use crate::{IoBuf, IoBufBuilder, Resource, ResourceId, StaticResource, Transport, UninitResource};
@@ -95,6 +95,7 @@ pub(crate) struct H2ServerLimits {
 pub(crate) struct H2Connection {
     id: AtomicU64,
     role: ConnectionRole,
+    timeline: Timeline,
     state: AtomicU8,
     writer_owned: AtomicBool,
     multiplexed: AtomicBool,
@@ -120,6 +121,7 @@ unsafe impl Sync for H2Connection {}
 
 struct H2WriterCore {
     role: ConnectionRole,
+    timeline: Timeline,
     next_local_stream_id: u32,
     next_wire_stream_id: u32,
     last_peer_stream_id: u32,
@@ -598,6 +600,7 @@ impl H2Connection {
             .acquire_with_init(|| Self {
                 id: AtomicU64::new(NULL_ID),
                 role,
+                timeline: Timeline::new(role == ConnectionRole::Server),
                 state: AtomicU8::new(CONNECTION_OPEN),
                 writer_owned: AtomicBool::new(false),
                 multiplexed: AtomicBool::new(false),
@@ -612,6 +615,7 @@ impl H2Connection {
                 socket,
                 writer: UnsafeCell::new(H2WriterCore {
                     role,
+                    timeline: Timeline::new(role == ConnectionRole::Server),
                     next_local_stream_id,
                     next_wire_stream_id: next_local_stream_id,
                     last_peer_stream_id: 0,
@@ -776,8 +780,7 @@ impl H2Connection {
     }
 
     fn try_drive(connection: Resource<Self>) -> bool {
-        let acquire_time =
-            Scope::new(connection.role == ConnectionRole::Server, Step::WriteOwnerAcquire);
+        let acquire_time = connection.timeline.scope(Step::WriteOwnerAcquire);
         // The losing RMW publishes the preceding enqueue to the releasing
         // owner. A producer arriving after release becomes the next owner.
         if connection.writer_owned.swap(true, Ordering::AcqRel) {
@@ -823,8 +826,7 @@ impl H2Connection {
     }
 
     fn drive_core(&self, core: &mut H2WriterCore) -> DriveOutcome {
-        let server = core.role == ConnectionRole::Server;
-        let _turn = Scope::new(server, Step::WriteOwnerTurn);
+        let _turn = core.timeline.scope(Step::WriteOwnerTurn);
         if self.state.load(Ordering::Acquire) == CONNECTION_CLOSED {
             self.close_core(core, RecvStreamError::ConnectionClosed);
             return DriveOutcome::Closed;
@@ -833,7 +835,7 @@ impl H2Connection {
 
         core.pending_opens.retain(PendingOpen::is_active);
 
-        let command_time = Scope::new(server, Step::WriteCommands);
+        let command_time = core.timeline.scope(Step::WriteCommands);
         while let Some(command) = self.commands.pop() {
             match command {
                 ConnectionCommand::OpenStream(open) => {
@@ -900,14 +902,13 @@ impl H2Connection {
     }
 
     fn prepare_batch(&self, core: &mut H2WriterCore) -> Result<(), ()> {
-        let server = core.role == ConnectionRole::Server;
         if core.write_limit > 0 {
-            let _time = Scope::new(server, Step::WriteControlFrames);
+            let _time = core.timeline.scope(Step::WriteControlFrames);
             Self::fill_control_frames(core).map_err(|_| ())?;
         }
         // Even at zero budget we can register streams without producing bytes.
         let mut streams = self.service_pending_opens(core)?;
-        let ready_time = Scope::new(server, Step::WriteReadyStreams);
+        let ready_time = core.timeline.scope(Step::WriteReadyStreams);
         while core.batch.bytes < core.write_limit {
             let Some(stream) = core.ready_streams.pop_front() else { break };
             stream.ready_queued.store(false, Ordering::Release);
@@ -919,22 +920,26 @@ impl H2Connection {
             }
             let batch_len = core.batch.bytes;
             self.drain_stream(core, stream)?;
-            if core.batch.bytes == batch_len && profile::enabled() {
-                profile::record_event(ProfileEvent::H2ReadyDrainNoOutput, 1);
+            if core.batch.bytes == batch_len
+                && let Some(events) = profile::events()
+            {
+                events.record(ProfileEvent::H2ReadyDrainNoOutput, 1);
             }
             streams += 1;
         }
         drop(ready_time);
         {
-            let _time = Scope::new(server, Step::WriteReapStreams);
+            let _time = core.timeline.scope(Step::WriteReapStreams);
             self.reap_terminal_streams(core);
         }
         if !core.pending_opens.is_empty() {
             streams += self.service_pending_opens(core)?;
         }
-        if streams != 0 && profile::enabled() {
-            profile::record_event(ProfileEvent::H2DriveReadyStreams, streams as u64);
-            profile::record_event(
+        if streams != 0
+            && let Some(events) = profile::events()
+        {
+            events.record(ProfileEvent::H2DriveReadyStreams, streams as u64);
+            events.record(
                 match core.role {
                     ConnectionRole::Client => ProfileEvent::H2ClientDriveReadyStreams,
                     ConnectionRole::Server => ProfileEvent::H2ServerDriveReadyStreams,
@@ -1179,8 +1184,8 @@ impl H2Connection {
             return;
         }
         owner.flow_blocked = false;
-        if profile::enabled() {
-            profile::record_event(ProfileEvent::H2FlowResumed, 1);
+        if let Some(events) = profile::events() {
+            events.record(ProfileEvent::H2FlowResumed, 1);
         }
         if let Some(connection) = H2Connection::resource_pool().get(stream.connection) {
             connection.publish_ready(stream.clone());
@@ -1189,7 +1194,7 @@ impl H2Connection {
 
     fn service_pending_opens(&self, core: &mut H2WriterCore) -> Result<usize, ()> {
         let mut drained = 0;
-        let _time = Scope::new(core.role == ConnectionRole::Server, Step::WriteOpenStreams);
+        let _time = core.timeline.scope(Step::WriteOpenStreams);
         if self.state.load(Ordering::Acquire) != CONNECTION_OPEN {
             while let Some(open) = core.pending_opens.pop_front() {
                 open.fail(OpenStreamError::ConnectionDraining);
@@ -1237,7 +1242,7 @@ impl H2Connection {
             core.streams.insert(id, stream.clone());
             if let Some(H2UnaryOpen { headers, body, mut receiver }) = unary {
                 let cancel = H2StreamCancel { connection: stream.connection, stream_id: id };
-                timing::point(false, id.as_u32(), "opened");
+                Timeline::client().point(id.as_u32(), "opened");
                 if receiver.bind(cancel) {
                     let direct = H2DirectSend::complete_encoded(headers, body);
                     unsafe { &mut *stream.send.get() }.initial_send = Some(direct);
@@ -1427,9 +1432,9 @@ impl H2Connection {
     }
 
     fn append_frame(core: &mut H2WriterCore, frame: Frame) -> Result<(), super::error::H2Error> {
-        let _time = Scope::new(core.role == ConnectionRole::Server, Step::WriteFrameEncode);
+        let _time = core.timeline.scope(Step::WriteFrameEncode);
         let terminal_stream = (frame.header.flags.contains(FrameFlags::END_STREAM)
-            && timing::sampled(frame.header.stream_id.as_u32()))
+            && core.timeline.sampled(frame.header.stream_id.as_u32()))
         .then_some(frame.header.stream_id.as_u32());
         let kind = frame.header.kind;
         let class = match kind {
@@ -1449,14 +1454,14 @@ impl H2Connection {
         let mut header = [0; frame::FRAME_HEADER_LEN];
         frame.header.encode_into(&mut header);
         let encoded_len = frame::FRAME_HEADER_LEN + frame.payload.len();
-        if profile::enabled() {
+        if let Some(events) = profile::events() {
             let event = match kind {
                 FrameKind::Data => ProfileEvent::H2DataEncodedBytes,
                 FrameKind::Headers | FrameKind::Continuation => ProfileEvent::H2HeadersEncodedBytes,
                 FrameKind::WindowUpdate => ProfileEvent::H2WindowUpdateEncodedBytes,
                 _ => ProfileEvent::H2ControlEncodedBytes,
             };
-            profile::record_event(event, encoded_len as u64);
+            events.record(event, encoded_len as u64);
         }
         core.batch.bytes += encoded_len;
         let (header_len, payload) = if let Some(builder) = &mut core.packing {
@@ -1480,7 +1485,7 @@ impl H2Connection {
             terminal_stream,
         });
         if let Some(stream) = terminal_stream {
-            timing::point(core.role == ConnectionRole::Server, stream, "encoded");
+            core.timeline.point(stream, "encoded");
         }
         Ok(())
     }
@@ -1526,11 +1531,11 @@ impl H2Connection {
         // Complete unary sends use one inline slot instead of allocating and
         // traversing a streaming outbound queue.
         let direct = unsafe { &mut *stream.send.get() }.initial_send.take();
-        timing::point(core.role == ConnectionRole::Server, stream.id.as_u32(), "drain");
+        core.timeline.point(stream.id.as_u32(), "drain");
         if let Some(direct) = direct {
             let headers_end_stream = direct.payload.is_none() && direct.trailers.is_none();
             let encoded = {
-                let _time = Scope::new(core.role == ConnectionRole::Server, Step::WriteHpack);
+                let _time = core.timeline.scope(Step::WriteHpack);
                 direct.headers.encode(&mut core.hpack_encoder).map_err(|_| ())?
             };
             // A complete small send can be emitted directly into one contiguous
@@ -1600,7 +1605,7 @@ impl H2Connection {
         let trailers = unsafe { &mut *stream.send.get() }.pending_trailers.take();
         if let Some(trailers) = trailers {
             let encoded = {
-                let _time = Scope::new(core.role == ConnectionRole::Server, Step::WriteHpack);
+                let _time = core.timeline.scope(Step::WriteHpack);
                 trailers.encode(&mut core.hpack_encoder).map_err(|_| ())?
             };
             Self::append_header_frames(core, stream.id, encoded, true)?;
@@ -1613,8 +1618,7 @@ impl H2Connection {
             match item {
                 OutboundItem::Headers { headers, end_stream } => {
                     let encoded = {
-                        let _time =
-                            Scope::new(core.role == ConnectionRole::Server, Step::WriteHpack);
+                        let _time = core.timeline.scope(Step::WriteHpack);
                         core.hpack_encoder.encode(&headers).map_err(|_| ())?
                     };
                     Self::append_header_frames(core, stream.id, encoded, end_stream)?;
@@ -1678,7 +1682,7 @@ impl H2Connection {
         mut block: IoBuf,
         end_stream: bool,
     ) -> Result<(), ()> {
-        let _time = Scope::new(core.role == ConnectionRole::Server, Step::WriteHeaderFrames);
+        let _time = core.timeline.scope(Step::WriteHeaderFrames);
         let max_frame_size = core.peer_settings.max_frame_size as usize;
         let mut first = true;
         loop {
@@ -1710,7 +1714,7 @@ impl H2Connection {
         stream: &Resource<H2StreamShared>,
         mut pending: PendingData,
     ) -> Result<Option<DataRemainder>, ()> {
-        let _time = Scope::new(core.role == ConnectionRole::Server, Step::WriteDataFrames);
+        let _time = core.timeline.scope(Step::WriteDataFrames);
         // SAFETY: DATA framing runs under the connection owner.
         let owner = unsafe { &mut *stream.send.get() };
         if pending.payload.is_empty() {
@@ -1733,8 +1737,8 @@ impl H2Connection {
 
         let available = core.connection_send_window.min(owner.send_window).max(0) as usize;
         if available == 0 {
-            if profile::enabled() {
-                profile::record_event(ProfileEvent::H2FlowBlocked, 1);
+            if let Some(events) = profile::events() {
+                events.record(ProfileEvent::H2FlowBlocked, 1);
             }
             return Ok(Some(DataRemainder { pending, flow_blocked: true }));
         }
@@ -1768,8 +1772,8 @@ impl H2Connection {
                     return Ok(None);
                 }
                 let flow_blocked = core.connection_send_window <= 0 || owner.send_window <= 0;
-                if flow_blocked && profile::enabled() {
-                    profile::record_event(ProfileEvent::H2FlowBlocked, 1);
+                if flow_blocked && let Some(events) = profile::events() {
+                    events.record(ProfileEvent::H2FlowBlocked, 1);
                 }
                 return Ok(Some(DataRemainder { pending, flow_blocked }));
             }
@@ -2160,11 +2164,7 @@ impl H2SendStream {
         self.shared
             .state
             .fetch_or(STREAM_SEND_CLOSED | STREAM_DIRECT_SEND_PENDING, Ordering::AcqRel);
-        timing::point(
-            connection.role == ConnectionRole::Server,
-            self.shared.id.as_u32(),
-            "published",
-        );
+        connection.timeline.point(self.shared.id.as_u32(), "published");
         connection.commands.push(ConnectionCommand::SendComplete(self.shared.clone(), direct));
         connection.drive_published();
         Ok(())

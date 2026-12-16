@@ -17,7 +17,7 @@ pub(crate) struct WriteBatch {
 impl WriteBatch {
     fn consume(
         &mut self,
-        server: bool,
+        timeline: Timeline,
         mut bytes: usize,
         written_at: Option<std::time::Instant>,
     ) -> (usize, usize) {
@@ -40,7 +40,7 @@ impl WriteBatch {
             }
             if segment.header_pos == segment.header_len && segment.payload.is_empty() {
                 if let (Some(stream), Some(at)) = (segment.terminal_stream, written_at) {
-                    timing::point_at(server, stream, "written", at);
+                    timeline.point_at(stream, "written", at);
                 }
                 self.segments.pop_front();
             }
@@ -98,11 +98,11 @@ impl SocketWriter for Resource<H2Connection> {
     }
 
     fn flush(&self, batch: &mut WriteBatch, budget: usize) -> io::Result<bool> {
-        let server = self.role == ConnectionRole::Server;
-        let _time = Scope::new(server, Step::WriteFlush);
+        let timeline = self.timeline;
+        let _time = timeline.scope(Step::WriteFlush);
         let mut written = 0;
         while batch.bytes != 0 && written < budget {
-            let iov_time = Scope::new(server, Step::WriteIovBuild);
+            let iov_time = timeline.scope(Step::WriteIovBuild);
             let mut slots = [const { MaybeUninit::<IoSlice<'_>>::uninit() }; WRITEV_SLICES];
             let mut count = 0;
             for segment in &batch.segments {
@@ -130,29 +130,29 @@ impl SocketWriter for Resource<H2Connection> {
             // segment storage remains borrowed until the syscall returns.
             let slices =
                 unsafe { std::slice::from_raw_parts(slots.as_ptr().cast::<IoSlice<'_>>(), count) };
-            if profile::enabled() {
-                profile::record_event(ProfileEvent::H2WriteIovCount, count as u64);
-                profile::record_event(
+            if let Some(events) = profile::events() {
+                events.record(ProfileEvent::H2WriteIovCount, count as u64);
+                events.record(
                     ProfileEvent::H2WriteAttemptBytes,
                     slices[..count].iter().map(|slice| slice.len() as u64).sum(),
                 );
             }
             drop(iov_time);
-            let syscall_time = Scope::new(server, Step::WriteSyscall);
+            let syscall_time = timeline.scope(Step::WriteSyscall);
             let result = self.socket.transport().try_write_vectored(&slices[..count]);
-            let written_at = timing::active().then(std::time::Instant::now);
+            let written_at = timeline.now();
             drop(syscall_time);
             match result {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(count) => {
-                    let consume_time = Scope::new(server, Step::WriteConsume);
-                    let (application, control) = batch.consume(server, count, written_at);
+                    let consume_time = timeline.scope(Step::WriteConsume);
+                    let (application, control) = batch.consume(timeline, count, written_at);
                     drop(consume_time);
                     written += count;
-                    if profile::enabled() {
-                        profile::record_event(ProfileEvent::H2WriteOk, 1);
-                        profile::record_event(ProfileEvent::H2WriteOkBytes, count as u64);
-                        profile::record_event(
+                    if let Some(events) = profile::events() {
+                        events.record(ProfileEvent::H2WriteOk, 1);
+                        events.record(ProfileEvent::H2WriteOkBytes, count as u64);
+                        events.record(
                             match self.role {
                                 ConnectionRole::Client => ProfileEvent::H2ClientWriteOk,
                                 ConnectionRole::Server => ProfileEvent::H2ServerWriteOk,
@@ -160,18 +160,12 @@ impl SocketWriter for Resource<H2Connection> {
                             1,
                         );
                         if application != 0 {
-                            profile::record_event(
-                                ProfileEvent::H2AppWriteBytes,
-                                application as u64,
-                            );
+                            events.record(ProfileEvent::H2AppWriteBytes, application as u64);
                         }
                         if control != 0 {
-                            profile::record_event(
-                                ProfileEvent::H2ControlWriteBytes,
-                                control as u64,
-                            );
+                            events.record(ProfileEvent::H2ControlWriteBytes, control as u64);
                         }
-                        profile::record_event(
+                        events.record(
                             match (application != 0, control != 0) {
                                 (true, false) => ProfileEvent::H2AppOnlyWrite,
                                 (false, true) => ProfileEvent::H2ControlOnlyWrite,
@@ -185,8 +179,8 @@ impl SocketWriter for Resource<H2Connection> {
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if profile::enabled() {
-                        profile::record_event(ProfileEvent::H2WriteWouldBlock, 1);
+                    if let Some(events) = profile::events() {
+                        events.record(ProfileEvent::H2WriteWouldBlock, 1);
                     }
                     return Ok(false);
                 }
@@ -225,7 +219,7 @@ mod tests {
             queue.pending.bytes = WRITE_BYTES - 13;
             assert!(queue.wait_for_capacity());
             assert_eq!(queue.available(), 0);
-            assert_eq!(first.consume(false, consumed, None), (consumed, 0));
+            assert_eq!(first.consume(Timeline::client(), consumed, None), (consumed, 0));
             assert_eq!(queue.finish(&mut first), consumed > 0);
             assert_eq!(queue.available(), consumed);
 
@@ -234,7 +228,7 @@ mod tests {
             assert_eq!(head.header_pos as usize, consumed.min(9));
             assert_eq!(head.payload.len(), 4 - consumed.saturating_sub(9));
             assert_eq!(resumed.segments[1].header[0], 3);
-            resumed.consume(false, resumed.bytes, None);
+            resumed.consume(Timeline::client(), resumed.bytes, None);
             assert_eq!(queue.finish(&mut resumed), consumed == 0);
             assert_eq!(queue.available(), WRITE_BYTES);
         }

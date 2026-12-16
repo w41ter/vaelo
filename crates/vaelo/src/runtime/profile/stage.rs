@@ -228,41 +228,109 @@ pub fn configure(sample_every: u64) {
 }
 
 #[inline]
-pub fn enabled() -> bool {
+fn enabled() -> bool {
     ENABLED.load(Ordering::Acquire)
 }
 
 #[inline]
-pub fn sample_next() -> bool {
+pub fn start_enabled() -> Option<Instant> {
+    enabled().then(Instant::now)
+}
+
+#[inline]
+fn sample_next() -> bool {
     let sample_every = SAMPLE_EVERY.load(Ordering::Relaxed);
     sample_every != 0
         && SAMPLE_SEQUENCE.fetch_add(1, Ordering::Relaxed).is_multiple_of(sample_every)
 }
 
 #[inline]
-pub fn sample_key(key: u64) -> bool {
-    let sample_every = SAMPLE_EVERY.load(Ordering::Relaxed);
-    sample_every != 0 && key.is_multiple_of(sample_every)
-}
-
-#[inline]
-pub fn start_if(sample: bool) -> Option<Instant> {
-    sample.then(Instant::now)
-}
-
-#[inline]
-pub fn record_elapsed(stage: ProfileStage, start: Instant) {
+fn record_elapsed(stage: ProfileStage, start: Instant) {
     record(stage, start.elapsed());
 }
 
 #[inline]
-pub fn record(stage: ProfileStage, duration: Duration) {
+fn record(stage: ProfileStage, duration: Duration) {
     LazyLock::force(&PROFILE_VARIABLES).stages[stage as usize].record(duration);
 }
 
 #[inline]
-pub fn record_event(event: ProfileEvent, value: u64) {
+fn record_event(event: ProfileEvent, value: u64) {
     LazyLock::force(&PROFILE_VARIABLES).events[event as usize].record(value);
+}
+
+/// Global event sink, available only while profiling is active.
+#[derive(Clone, Copy)]
+pub struct EventRecorder;
+
+#[inline]
+pub fn events() -> Option<EventRecorder> {
+    enabled().then_some(EventRecorder)
+}
+
+impl EventRecorder {
+    #[inline]
+    pub fn record(self, event: ProfileEvent, value: u64) {
+        record_event(event, value);
+    }
+}
+
+/// Per-request sampling decision carried through the call lifecycle.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sample {
+    sampled: bool,
+}
+
+impl Sample {
+    #[inline]
+    pub fn next() -> Self {
+        Self { sampled: sample_next() }
+    }
+
+    #[inline]
+    pub fn new(sampled: bool) -> Self {
+        Self { sampled }
+    }
+
+    #[inline]
+    pub fn is_sampled(self) -> bool {
+        self.sampled
+    }
+
+    #[inline]
+    pub fn start(self) -> Option<Instant> {
+        self.sampled.then(Instant::now)
+    }
+
+    #[inline]
+    pub fn record_elapsed(self, stage: ProfileStage, start: Option<Instant>) {
+        if self.sampled
+            && let Some(start) = start
+        {
+            record_elapsed(stage, start);
+        }
+    }
+
+    #[inline]
+    pub fn record(self, stage: ProfileStage, duration: Duration) {
+        if self.sampled {
+            record(stage, duration);
+        }
+    }
+
+    #[inline]
+    pub fn event(self, event: ProfileEvent, value: u64) {
+        if self.sampled {
+            record_event(event, value);
+        }
+    }
+}
+
+impl From<bool> for Sample {
+    #[inline]
+    fn from(sampled: bool) -> Self {
+        Self::new(sampled)
+    }
 }
 
 pub fn snapshot() -> Vec<ProfileStageSnapshot> {

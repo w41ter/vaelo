@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::client::recycler::ClientActivityGuard;
 use crate::foundation::intrusive_forward_list::IntrusiveForwardListLink;
+use crate::runtime::profile::Sample;
 use crate::runtime::rpc_variables::RpcCallGuard;
 use crate::{IoBuf, MetadataMap, Resource, ResourceId, StaticResource, Status, StatusCode};
 
@@ -25,7 +26,7 @@ pub(crate) struct CallOutput {
     pub trailers: MetadataMap,
     pub status: Option<Status>,
     pub latency: Duration,
-    pub profile_sampled: bool,
+    pub sample: Sample,
     pub(crate) h2_trace_id: Option<u32>,
 }
 
@@ -39,7 +40,7 @@ pub(crate) struct CallOutput {
 pub(crate) struct CallContext {
     state: AtomicU8,
     deadline: Option<Instant>,
-    profile_sampled: bool,
+    sample: Sample,
     started: Instant,
     timer_link: IntrusiveForwardListLink<CallContext>,
     inner: Mutex<CallContextInner>,
@@ -61,19 +62,20 @@ struct CompletionNotifier {
 }
 
 impl CallContext {
-    pub(crate) fn new(deadline: Option<Instant>, profile_sampled: bool) -> Self {
-        Self::new_with_activity(deadline, profile_sampled, None)
+    pub(crate) fn new(deadline: Option<Instant>, sample: impl Into<Sample>) -> Self {
+        Self::new_with_activity(deadline, sample, None)
     }
 
     pub(crate) fn new_with_activity(
         deadline: Option<Instant>,
-        profile_sampled: bool,
+        sample: impl Into<Sample>,
         connection_activity: Option<ClientActivityGuard>,
     ) -> Self {
+        let sample = sample.into();
         Self {
             state: AtomicU8::new(ACTIVE),
             deadline,
-            profile_sampled,
+            sample,
             started: Instant::now(),
             timer_link: IntrusiveForwardListLink::new(),
             inner: Mutex::new(CallContextInner {
@@ -104,8 +106,8 @@ impl CallContext {
         self.deadline
     }
 
-    pub(crate) fn profile_sampled(&self) -> bool {
-        self.profile_sampled
+    pub(crate) fn sample(&self) -> Sample {
+        self.sample
     }
 
     pub(crate) fn timer_link(&self) -> &IntrusiveForwardListLink<Self> {
@@ -194,7 +196,7 @@ impl CallContext {
                 trailers,
                 status,
                 latency: self.started.elapsed(),
-                profile_sampled: self.profile_sampled,
+                sample: self.sample,
                 h2_trace_id: inner.h2_trace_id,
             });
             self.state.store(COMPLETED, Ordering::Release);
@@ -211,7 +213,7 @@ impl CallContext {
             variables.finish(status_code);
         }
         if let Some(id) = trace_id {
-            crate::runtime::profile::h2::point(false, id, "completion_ready");
+            crate::runtime::profile::h2::Timeline::client().point(id, "completion_ready");
         }
         if let Some(waker) = waker {
             crate::runtime::sched::wake_lifo(waker);

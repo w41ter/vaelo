@@ -14,7 +14,7 @@ use super::hpack::{HeaderBlock, HeaderField, HeaderIndexing};
 use crate::error::{Error, Result};
 use crate::http::{Frame as HttpFrame, Incoming, SizeHint};
 use crate::protocol::grpc::server::PendingRequest;
-use crate::runtime::profile::h2::{self as timing, Scope, Step};
+use crate::runtime::profile::h2::{Step, Timeline};
 use crate::server::ServerSessionContext;
 use crate::server::http::{HttpResponse, dispatch};
 use crate::transport::tcp::TcpConnection;
@@ -79,7 +79,7 @@ impl ServerSession {
     ) -> Option<PendingRequest> {
         let remote_addr = *self.connection.remote_addr();
         let accepted = if is_grpc(&accepted.headers) {
-            let _time = Scope::new(true, Step::ReadRoute);
+            let _time = Timeline::server().scope(Step::ReadRoute);
             match PendingRequest::new(
                 remote_addr,
                 &self.context.services,
@@ -104,14 +104,15 @@ impl ServerSession {
         self: &Resource<Self>,
         request: crate::protocol::grpc::server::ReadyRequest,
     ) {
-        let _time = Scope::new(true, Step::ReadDispatch);
+        let timeline = Timeline::server();
+        let _time = timeline.scope(Step::ReadDispatch);
         let remote_addr = *self.connection.remote_addr();
         let trace_id = request.trace_id();
-        timing::point(true, trace_id, "handler_published");
+        timeline.point(trace_id, "handler_published");
         let session = self.clone();
         spawn_service(
             move || async move {
-                timing::point(true, trace_id, "handler_started");
+                timeline.point(trace_id, "handler_started");
                 if let Err(error) = crate::protocol::grpc::server::handle_unary_request(
                     session.context.services.clone(),
                     request,

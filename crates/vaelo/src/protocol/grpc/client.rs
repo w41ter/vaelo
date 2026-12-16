@@ -26,8 +26,8 @@ use crate::protocol::http2::connection::{
 };
 use crate::protocol::http2::hpack::{HeaderBlock, HeaderField, HeaderIndexing};
 use crate::request_options::RequestOptions;
-use crate::runtime::profile::h2::{self as timing, Scope, Step};
-use crate::runtime::profile::{self, ProfileStage};
+use crate::runtime::profile::ProfileStage;
+use crate::runtime::profile::h2::{Step, Timeline};
 use crate::transport::connection::ConnectionKey;
 use crate::transport::inflight::CallContext;
 use crate::transport::tcp::TcpSocket;
@@ -41,6 +41,7 @@ const CONNECTION_DISCONNECTED: u8 = 0;
 const CONNECTION_CONNECTING: u8 = 1;
 const CONNECTION_CONNECTED: u8 = 2;
 const CONNECTION_CLOSED: u8 = 3;
+const TIMELINE: Timeline = Timeline::client();
 
 #[derive(StaticResource)]
 struct GrpcConnection {
@@ -144,21 +145,21 @@ pub(crate) fn submit_unary(
     config: GrpcOptions,
     context: Resource<CallContext>,
 ) -> Result<(), Status> {
-    let prepare_time = Scope::new(false, Step::WriteGrpcPrepare);
+    let prepare_time = TIMELINE.scope(Step::WriteGrpcPrepare);
     let headers =
         super::encode_headers(&grpc_request_headers(key.remote, method, &options)?, false)?;
     drop(prepare_time);
-    let lookup_time = Scope::new(false, Step::WriteConnectionLookup);
+    let lookup_time = TIMELINE.scope(Step::WriteConnectionLookup);
     let (connection, activity) = connection_for(key, short_connection)?;
     drop(lookup_time);
     if let Some(activity) = activity {
         context.set_connection_activity(activity);
     }
-    let alloc_time = Scope::new(false, Step::WriteExchangeAlloc);
+    let alloc_time = TIMELINE.scope(Step::WriteExchangeAlloc);
     let exchange = GrpcUnaryExchange::resource_pool()
         .acquire_with_init(|| GrpcUnaryExchange {
             next: AtomicU64::new(UNCONNECTED_ID),
-            submitted_at: timing::active().then(Instant::now),
+            submitted_at: TIMELINE.now(),
             context,
             cancel: OnceLock::new(),
             state: UnsafeCell::new(GrpcExchangeState::Unary(GrpcUnaryState {
@@ -220,7 +221,7 @@ pub(crate) fn submit_streaming(
     let exchange = GrpcUnaryExchange::resource_pool()
         .acquire_with_init(|| GrpcUnaryExchange {
             next: AtomicU64::new(UNCONNECTED_ID),
-            submitted_at: timing::active().then(Instant::now),
+            submitted_at: TIMELINE.now(),
             context,
             cancel: OnceLock::new(),
             state: UnsafeCell::new(GrpcExchangeState::Streaming(call.clone())),
@@ -316,7 +317,7 @@ impl GrpcConnection {
         exchange: Resource<GrpcUnaryExchange>,
         send: Option<(IoBuf, IoBuf)>,
     ) {
-        let _time = Scope::new(false, Step::WriteSubmitQueue);
+        let _time = TIMELINE.scope(Step::WriteSubmitQueue);
         if connection.state.load(Ordering::Acquire) == CONNECTION_CONNECTED
             && let Some(h2) = connection.current_h2()
             && h2.is_accepting_streams()
@@ -494,7 +495,7 @@ impl GrpcConnection {
         h2: Resource<H2Connection>,
         mut cursor: SubmitCursor,
     ) {
-        let _time = Scope::new(false, Step::WriteSubmitDrain);
+        let _time = TIMELINE.scope(Step::WriteSubmitDrain);
         let mut published = false;
         loop {
             let current_id = cursor.exchange.id().as_u64();
@@ -659,7 +660,7 @@ impl GrpcUnaryExchange {
     ) -> GrpcOpenPublication {
         // SAFETY: the submitter owns the exchange until publication.
         if let GrpcExchangeState::Unary(state) = unsafe { &mut *exchange.state.get() } {
-            state.published_at = timing::active().then(Instant::now);
+            state.published_at = TIMELINE.now();
             let (headers, body) =
                 send.or_else(|| state.pending_send.take()).expect("unary request published once");
             GrpcOpenPublication::Unary(H2UnaryOpen {
@@ -762,9 +763,9 @@ impl UnaryReceiver {
         let exchange = &self.0;
         let token = exchange.id().as_u64();
         let id = cancel.trace_id();
-        if timing::sampled(id) {
+        if TIMELINE.sampled(id) {
             if let Some(at) = exchange.submitted_at {
-                timing::point_at(false, id, "submitted", at);
+                TIMELINE.point_at(id, "submitted", at);
             }
             exchange.context.set_h2_trace_id(id);
         }
@@ -773,7 +774,7 @@ impl UnaryReceiver {
             unreachable!()
         };
         if let Some(at) = state.published_at {
-            timing::point_at(false, id, "published", at);
+            TIMELINE.point_at(id, "published", at);
         }
         // The call context invokes this hook at most once. The cancellation
         // handle contains IDs only and can live until the exchange is dropped.
@@ -782,7 +783,7 @@ impl UnaryReceiver {
     }
 
     pub(crate) fn receive(&mut self, event: ReceivedEvent) -> H2StreamDisposition {
-        let _time = Scope::new(false, Step::ReadGrpcReceive);
+        let _time = TIMELINE.scope(Step::ReadGrpcReceive);
         let exchange = &self.0;
         if !exchange.context.is_active() {
             return H2StreamDisposition::Cancel;
@@ -844,7 +845,7 @@ impl GrpcUnaryExchange {
     }
 
     fn complete(&self, result: Result<GrpcUnaryOutput, Status>) {
-        let _time = Scope::new(false, Step::ReadComplete);
+        let _time = TIMELINE.scope(Step::ReadComplete);
         // SAFETY: completion runs before publication or on the owning H2 reader.
         if let GrpcExchangeState::Streaming(call) = unsafe { &*self.state.get() } {
             let status = match result {
@@ -854,7 +855,8 @@ impl GrpcUnaryExchange {
             call.fail(status);
             return;
         }
-        let complete_start = profile::start_if(self.context.profile_sampled());
+        let sample = self.context.sample();
+        let complete_start = sample.start();
         match result {
             Ok(output) => {
                 let _ = self.context.complete_from_protocol(
@@ -873,9 +875,7 @@ impl GrpcUnaryExchange {
                 );
             }
         }
-        if let Some(start) = complete_start {
-            profile::record_elapsed(ProfileStage::ClientCompleteContext, start);
-        }
+        sample.record_elapsed(ProfileStage::ClientCompleteContext, complete_start);
     }
 }
 
@@ -1561,7 +1561,7 @@ mod tests {
         GrpcUnaryExchange::resource_pool()
             .acquire_with_init(|| GrpcUnaryExchange {
                 next: AtomicU64::new(UNCONNECTED_ID),
-                submitted_at: timing::active().then(Instant::now),
+                submitted_at: TIMELINE.now(),
                 context,
                 cancel: OnceLock::new(),
                 state: UnsafeCell::new(GrpcExchangeState::Unary(GrpcUnaryState {

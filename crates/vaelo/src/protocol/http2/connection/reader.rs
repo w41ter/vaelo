@@ -42,6 +42,7 @@ impl RecvStreamState {
 
 pub(crate) struct H2Reader {
     role: ConnectionRole,
+    timeline: Timeline,
     input: IoBuf,
     read_ready: bool,
     read_at: Option<std::time::Instant>,
@@ -72,6 +73,7 @@ impl H2Reader {
     ) -> Self {
         Self {
             role,
+            timeline: Timeline::new(role == ConnectionRole::Server),
             read_ready: !input.is_empty(),
             read_at: None,
             input,
@@ -99,12 +101,12 @@ impl H2Reader {
     }
 
     pub(super) async fn run(mut self) {
-        let server = self.role == ConnectionRole::Server;
+        let timeline = self.timeline;
         let mut timer = None;
         let mut armed = None;
         loop {
             {
-                let _time = Scope::new(server, Step::ReadCommands);
+                let _time = timeline.scope(Step::ReadCommands);
                 if let Some(error) = self.drain_commands() {
                     self.error.get_or_insert(error);
                 }
@@ -121,7 +123,7 @@ impl H2Reader {
                 continue;
             }
             {
-                let _time = Scope::new(server, Step::ReadCredits);
+                let _time = timeline.scope(Step::ReadCredits);
                 self.drain_receive_credits();
             }
             self.expire(None);
@@ -142,7 +144,7 @@ impl H2Reader {
                 armed = next;
                 timer = next.map(|deadline| Box::pin(TimeScheduler::wait_until(deadline)));
             }
-            let _wait = Scope::new(server, Step::ReadReadinessWait);
+            let _wait = timeline.scope(Step::ReadReadinessWait);
             tokio::select! {
                 _ = self.connection.reader_notify.notified() => {},
                 result = async { timer.as_mut().unwrap().await }, if timer.is_some() => {
@@ -229,8 +231,8 @@ impl H2Reader {
     }
 
     fn deliver(&mut self, id: StreamId, event: ReceivedEvent) {
-        let _time = Scope::new(self.role == ConnectionRole::Server, Step::ReadDeliver);
-        timing::point(self.role == ConnectionRole::Server, id.as_u32(), "deliver");
+        let _time = self.timeline.scope(Step::ReadDeliver);
+        self.timeline.point(id.as_u32(), "deliver");
         let Some(stream) = self.streams.get_mut(&id) else {
             return;
         };
@@ -239,7 +241,7 @@ impl H2Reader {
             ReceivedEvent::Data(data) => data.end_stream,
         };
         if end {
-            timing::point(self.role == ConnectionRole::Server, id.as_u32(), "decoded");
+            self.timeline.point(id.as_u32(), "decoded");
         }
         if stream.unary_server {
             if end {
@@ -249,7 +251,7 @@ impl H2Reader {
                 return;
             };
             let completed = {
-                let _time = Scope::new(true, Step::ReadGrpcReceive);
+                let _time = Timeline::server().scope(Step::ReadGrpcReceive);
                 match request.receive(event) {
                     Ok(()) => request.take_ready(),
                     Err(status) => Some(Some(Err(status))),
@@ -271,7 +273,7 @@ impl H2Reader {
             match receiver.receive(event) {
                 H2StreamDisposition::Continue => {}
                 H2StreamDisposition::Complete => {
-                    timing::point(false, id.as_u32(), "completed");
+                    Timeline::client().point(id.as_u32(), "completed");
                     stream.receiver.take();
                 }
                 H2StreamDisposition::Cancel => {
@@ -339,7 +341,7 @@ impl H2Reader {
         end_stream: bool,
     ) -> Result<(), RecvStreamError> {
         let headers = {
-            let _time = Scope::new(self.role == ConnectionRole::Server, Step::ReadHpack);
+            let _time = self.timeline.scope(Step::ReadHpack);
             self.hpack_decoder.decode(block).map_err(|_| RecvStreamError::ProtocolError)?
         };
         let Some(recv) = self.streams.get_mut(&id) else {
@@ -414,7 +416,7 @@ impl H2Reader {
                 end_stream,
             };
             if end_stream {
-                timing::point(true, id.as_u32(), "decoded");
+                Timeline::server().point(id.as_u32(), "decoded");
             }
             self.accept(accepted);
         } else {
@@ -424,23 +426,23 @@ impl H2Reader {
     }
 
     fn read_available(&mut self) -> Result<(), RecvStreamError> {
-        let _time = Scope::new(self.role == ConnectionRole::Server, Step::ReadAvailable);
+        let _time = self.timeline.scope(Step::ReadAvailable);
         self.read_ready = false;
         let mut frames = 0;
         self.decode_frames(&mut frames)?;
         let result = {
-            let reserve_time = Scope::new(self.role == ConnectionRole::Server, Step::ReadReserve);
+            let reserve_time = self.timeline.scope(Step::ReadReserve);
             let mut reservation = self.input.reserve::<READV_SLICES>();
             let result = {
                 let mut slices: [IoSliceMut<'_>; READV_SLICES] =
                     std::array::from_fn(|_| IoSliceMut::new(&mut []));
                 let count = reservation.fill_io_slices(&mut slices);
                 drop(reserve_time);
-                let _time = Scope::new(self.role == ConnectionRole::Server, Step::ReadSyscall);
+                let _time = self.timeline.scope(Step::ReadSyscall);
                 self.connection.socket.transport().try_read_vectored(&mut slices[..count])
             };
             if let Ok(read) = result {
-                self.read_at = timing::active().then(std::time::Instant::now);
+                self.read_at = self.timeline.now();
                 reservation.commit(read);
             }
             result
@@ -448,8 +450,8 @@ impl H2Reader {
         match result {
             Ok(0) => return Err(RecvStreamError::ConnectionClosed),
             Ok(read) => {
-                if profile::enabled() {
-                    profile::record_event(ProfileEvent::H2ReadOkBytes, read as u64);
+                if let Some(events) = profile::events() {
+                    events.record(ProfileEvent::H2ReadOkBytes, read as u64);
                 }
                 if let Some(error) = self.drain_commands() {
                     return Err(error);
@@ -459,16 +461,17 @@ impl H2Reader {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(_) => return Err(RecvStreamError::ConnectionClosed),
         }
-        if frames != 0 && profile::enabled() {
-            profile::record_event(ProfileEvent::H2ReadFrames, frames as u64);
+        if frames != 0
+            && let Some(events) = profile::events()
+        {
+            events.record(ProfileEvent::H2ReadFrames, frames as u64);
         }
         Ok(())
     }
 
     fn decode_frames(&mut self, frames: &mut usize) -> Result<(), RecvStreamError> {
         loop {
-            let decode_time =
-                Scope::new(self.role == ConnectionRole::Server, Step::ReadFrameDecode);
+            let decode_time = self.timeline.scope(Step::ReadFrameDecode);
             let decoded = frame::decode(&mut self.input, Settings::default().max_frame_size)
                 .map_err(|_| RecvStreamError::ProtocolError)?;
             drop(decode_time);
@@ -479,15 +482,9 @@ impl H2Reader {
             let terminal = header.flags.contains(FrameFlags::END_STREAM)
                 && matches!(header.kind, FrameKind::Data | FrameKind::Headers);
             if terminal && let Some(at) = self.read_at {
-                timing::point_at(
-                    self.role == ConnectionRole::Server,
-                    header.stream_id.as_u32(),
-                    "socket_read",
-                    at,
-                );
+                self.timeline.point_at(header.stream_id.as_u32(), "socket_read", at);
             }
-            let handle_time =
-                Scope::new(self.role == ConnectionRole::Server, Step::ReadFrameHandle);
+            let handle_time = self.timeline.scope(Step::ReadFrameHandle);
             if let Err(error) = self.handle_inbound_frame(frame) {
                 log::warn!(
                     "HTTP/2 inbound frame rejected: socket={}, kind={:?}, stream={:?}, error={error:?}",

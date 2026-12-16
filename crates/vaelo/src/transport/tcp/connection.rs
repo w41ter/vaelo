@@ -11,7 +11,7 @@ use tokio::net::TcpStream;
 
 use super::socket::RegisterPendingError;
 use super::{TcpSocket, TcpTransport};
-use crate::runtime::profile::{self, ProfileEvent, ProfileStage};
+use crate::runtime::profile::{ProfileEvent, ProfileStage, Sample};
 use crate::runtime::{TimeScheduler, rpc_variables};
 use crate::transport::inflight::{CallContext, call_id};
 use crate::{
@@ -66,7 +66,7 @@ pub(crate) struct WriteRequest {
     next: AtomicU64,
     context_id: AtomicU64,
     flags: u8,
-    profile_sampled: bool,
+    sample: Sample,
     frame: UnsafeCell<IoBuf>,
 }
 
@@ -82,7 +82,7 @@ impl WriteRequest {
                 options.context.map_or(NULL_ID, |context| context.into_owned_id().as_u64()),
             ),
             flags: options.flags,
-            profile_sampled: options.profile_sampled,
+            sample: options.sample,
             frame: UnsafeCell::new(frame),
         }
     }
@@ -163,8 +163,8 @@ impl WriteRequest {
         self.flags & WRITE_COMPLETE_AFTER != 0
     }
 
-    fn profile_sampled(&self) -> bool {
-        self.profile_sampled
+    fn sample(&self) -> Sample {
+        self.sample
     }
 }
 
@@ -181,13 +181,13 @@ impl Drop for WriteRequest {
 pub(crate) struct WriteOptions {
     context: Option<Resource<CallContext>>,
     flags: u8,
-    profile_sampled: bool,
+    sample: Sample,
 }
 
 impl WriteOptions {
     pub(crate) fn client(context: Resource<CallContext>) -> Self {
-        let profile_sampled = context.profile_sampled();
-        Self { context: Some(context), flags: 0, profile_sampled }
+        let sample = context.sample();
+        Self { context: Some(context), flags: 0, sample }
     }
 
     pub(crate) fn server() -> Self {
@@ -195,11 +195,11 @@ impl WriteOptions {
     }
 
     fn tracked(context: Resource<CallContext>) -> Self {
-        Self { context: Some(context), flags: WRITE_COMPLETE_AFTER, profile_sampled: false }
+        Self { context: Some(context), flags: WRITE_COMPLETE_AFTER, sample: Sample::from(false) }
     }
 
-    pub(crate) fn profile_sampled(mut self, profile_sampled: bool) -> Self {
-        self.profile_sampled = profile_sampled;
+    pub(crate) fn sample(mut self, sample: Sample) -> Self {
+        self.sample = sample;
         self
     }
 
@@ -286,24 +286,20 @@ impl TcpConnection {
         options: WriteOptions,
     ) -> Result<()> {
         rpc_variables::transport().write_submitted();
-        let profile_sampled = options.profile_sampled;
+        let sample = options.sample;
         let deadline_context = options.deadline_context();
-        let stage_start = profile::start_if(profile_sampled);
+        let stage_start = sample.start();
         let request = WriteRequest::resource_pool()
             .acquire_with_init(|| WriteRequest::new(frame, options))
             .map_err(pool_error)?;
-        if let Some(start) = stage_start {
-            profile::record_elapsed(ProfileStage::TransportWriteRequestAlloc, start);
-        }
+        sample.record_elapsed(ProfileStage::TransportWriteRequestAlloc, stage_start);
 
         if let Some(context) = deadline_context {
             TimeScheduler::register(context);
         }
-        let stage_start = profile::start_if(profile_sampled);
+        let stage_start = sample.start();
         Self::submit_request(connection, request);
-        if let Some(start) = stage_start {
-            profile::record_elapsed(ProfileStage::TransportSubmitQueue, start);
-        }
+        sample.record_elapsed(ProfileStage::TransportSubmitQueue, stage_start);
         Ok(())
     }
 
@@ -334,21 +330,17 @@ impl TcpConnection {
     }
 
     fn submit_request(connection: Resource<Self>, request: Resource<WriteRequest>) {
-        let profile_sampled = request.profile_sampled();
+        let sample = request.sample();
         let request_id = request.id().as_u64();
         let previous = connection.write_head.swap(request_id, Ordering::AcqRel);
         if previous == NULL_ID {
             request.set_next_none();
             rpc_variables::transport().write_became_writer();
-            if profile_sampled {
-                profile::record_event(ProfileEvent::TransportSubmitBecameWriter, 1);
-            }
+            sample.event(ProfileEvent::TransportSubmitBecameWriter, 1);
             Self::ensure_connected_then_write(connection, request);
             return;
         }
-        if profile_sampled {
-            profile::record_event(ProfileEvent::TransportSubmitQueued, 1);
-        }
+        sample.event(ProfileEvent::TransportSubmitQueued, 1);
         rpc_variables::transport().write_queued();
 
         request.set_next_raw(previous);
@@ -683,11 +675,9 @@ impl TcpConnection {
         let mut bytes = 0;
         let mut frames = 0;
         loop {
-            let profile_sampled = cursor.request.profile_sampled();
-            let stage_start = profile::start_if(profile_sampled);
-            if let Some(start) = stage_start {
-                profile::record_elapsed(ProfileStage::TransportCurrentSocket, start);
-            }
+            let sample = cursor.request.sample();
+            let stage_start = sample.start();
+            sample.record_elapsed(ProfileStage::TransportCurrentSocket, stage_start);
 
             while cursor.request.frame().is_empty() {
                 frames += 1;
@@ -700,7 +690,7 @@ impl TcpConnection {
             Self::refresh_published(&connection, &mut cursor);
 
             let result = {
-                let stage_start = profile::start_if(profile_sampled);
+                let stage_start = sample.start();
                 let mut batch: [Option<Resource<WriteRequest>>; WRITEV_SLICES] =
                     std::array::from_fn(|_| None);
                 let mut batch_len = 0;
@@ -714,11 +704,9 @@ impl TcpConnection {
                     }
                     next = batch[batch_len - 1].as_ref().unwrap().peek_next();
                 }
-                if let Some(start) = stage_start {
-                    profile::record_elapsed(ProfileStage::TransportBuildBatch, start);
-                }
+                sample.record_elapsed(ProfileStage::TransportBuildBatch, stage_start);
 
-                let stage_start = profile::start_if(profile_sampled);
+                let stage_start = sample.start();
                 let mut slices: [IoSlice<'_>; WRITEV_SLICES] =
                     std::array::from_fn(|_| IoSlice::new(&[]));
                 let mut count = 0;
@@ -730,50 +718,36 @@ impl TcpConnection {
                 }
                 debug_assert!(count > 0);
                 let attempted = slices[..count].iter().map(|slice| slice.len() as u64).sum::<u64>();
-                if profile_sampled {
-                    profile::record_event(ProfileEvent::TransportWriteAttemptBytes, attempted);
-                    profile::record_event(ProfileEvent::TransportWriteIovCount, count as u64);
-                }
+                sample.event(ProfileEvent::TransportWriteAttemptBytes, attempted);
+                sample.event(ProfileEvent::TransportWriteIovCount, count as u64);
                 rpc_variables::transport().write_attempt(attempted, count as u64);
-                if let Some(start) = stage_start {
-                    profile::record_elapsed(ProfileStage::TransportBuildIoSlices, start);
-                }
+                sample.record_elapsed(ProfileStage::TransportBuildIoSlices, stage_start);
 
-                let stage_start = profile::start_if(profile_sampled);
+                let stage_start = sample.start();
                 let result = socket.transport().try_write_vectored(&slices[..count]);
-                if let Some(start) = stage_start {
-                    profile::record_elapsed(ProfileStage::TransportSyscallWrite, start);
-                }
+                sample.record_elapsed(ProfileStage::TransportSyscallWrite, stage_start);
                 result
             };
 
             let written = match result {
                 Ok(0) => {
-                    if profile_sampled {
-                        profile::record_event(ProfileEvent::TransportWriteZero, 1);
-                    }
+                    sample.event(ProfileEvent::TransportWriteZero, 1);
                     rpc_variables::transport().write_zero();
                     return WriteDrain::WouldBlock { cursor };
                 }
                 Ok(written) => {
-                    if profile_sampled {
-                        profile::record_event(ProfileEvent::TransportWriteOk, 1);
-                        profile::record_event(ProfileEvent::TransportWriteOkBytes, written as u64);
-                    }
+                    sample.event(ProfileEvent::TransportWriteOk, 1);
+                    sample.event(ProfileEvent::TransportWriteOkBytes, written as u64);
                     rpc_variables::transport().write_ok(written as u64);
                     written
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if profile_sampled {
-                        profile::record_event(ProfileEvent::TransportWriteWouldBlock, 1);
-                    }
+                    sample.event(ProfileEvent::TransportWriteWouldBlock, 1);
                     rpc_variables::transport().write_would_block();
                     return WriteDrain::WouldBlock { cursor };
                 }
                 Err(error) => {
-                    if profile_sampled {
-                        profile::record_event(ProfileEvent::TransportWriteError, 1);
-                    }
+                    sample.event(ProfileEvent::TransportWriteError, 1);
                     log::warn!(
                         "TCP write failed: remote={}, socket={}, error={error}",
                         connection.remote_addr,
@@ -791,7 +765,7 @@ impl TcpConnection {
 
             bytes += written;
             let mut remaining = written;
-            let stage_start = profile::start_if(profile_sampled);
+            let stage_start = sample.start();
             while remaining > 0 {
                 let frame_len = cursor.request.frame().len();
                 let consumed = remaining.min(frame_len);
@@ -807,9 +781,7 @@ impl TcpConnection {
                     WriteProgress::Done => return WriteDrain::Done,
                 }
             }
-            if let Some(start) = stage_start {
-                profile::record_elapsed(ProfileStage::TransportConsumeWritten, start);
-            }
+            sample.record_elapsed(ProfileStage::TransportConsumeWritten, stage_start);
 
             if bytes >= quota.bytes || frames >= quota.frames {
                 return WriteDrain::Yield { cursor };
@@ -843,12 +815,10 @@ impl TcpConnection {
         socket: Resource<TcpSocket>,
         cursor: WriteCursor,
     ) -> WriteProgress {
-        let profile_sampled = cursor.request.profile_sampled();
-        let stage_start = profile::start_if(profile_sampled);
-        let progress = Self::finish_request_inner(connection, socket, cursor, profile_sampled);
-        if let Some(start) = stage_start {
-            profile::record_elapsed(ProfileStage::TransportFinishRequest, start);
-        }
+        let sample = cursor.request.sample();
+        let stage_start = sample.start();
+        let progress = Self::finish_request_inner(connection, socket, cursor, sample);
+        sample.record_elapsed(ProfileStage::TransportFinishRequest, stage_start);
         progress
     }
 
@@ -856,7 +826,7 @@ impl TcpConnection {
         connection: Resource<Self>,
         socket: Resource<TcpSocket>,
         cursor: WriteCursor,
-        profile_sampled: bool,
+        sample: Sample,
     ) -> WriteProgress {
         let WriteCursor { request, tail_id } = cursor;
         let close_after_write = request.close_after_write();
@@ -864,11 +834,9 @@ impl TcpConnection {
             if request.complete_after_write() {
                 context.complete(IoBuf::new(), IoBuf::new(), None);
             } else {
-                let stage_start = profile::start_if(profile_sampled);
+                let stage_start = sample.start();
                 let add_result = socket.register_pending(context);
-                if let Some(start) = stage_start {
-                    profile::record_elapsed(ProfileStage::TransportPendingAdd, start);
-                }
+                sample.record_elapsed(ProfileStage::TransportPendingAdd, stage_start);
                 match add_result {
                     Ok(()) => {}
                     Err(RegisterPendingError::Failed { context, status }) => {

@@ -77,18 +77,16 @@ where
     }
     let endpoint = channel.pick_endpoint()?;
     let key = channel.connection_key_with_tag(endpoint, connection_tag);
-    let profile_sampled = profile::sample_next();
+    let sample = profile::Sample::next();
     let (message, mut options, attachment) = request.into_wire_parts();
-    let stage_start = profile::start_if(profile_sampled);
+    let stage_start = sample.start();
     let mut builder = IoBufBuilder::new();
     if let Err(error) = message.encode_to(&mut builder) {
         return Err(error.into());
     }
     let payload = builder.finish();
-    if let Some(start) = stage_start {
-        profile::record_elapsed(ProfileStage::ClientPayloadEncode, start);
-    }
-    options.profile_sampled = profile_sampled;
+    sample.record_elapsed(ProfileStage::ClientPayloadEncode, stage_start);
+    options.sample = sample;
     let request = PreparedRequest { method, options, payload, attachment };
     match channel.options().connection_mode {
         ConnectionMode::Single | ConnectionMode::Pool { .. } => {

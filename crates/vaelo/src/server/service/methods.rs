@@ -8,11 +8,14 @@ use bytes::BufMut;
 use tokio_stream::StreamExt;
 
 use super::{RegisteredMethod, ServerCall};
+use crate::runtime::profile::h2::{Step, Timeline};
 use crate::server::ServerResponse;
 use crate::server::http::{HttpRpcRequest, RpcBodyEncoding, RpcResponseEncoding};
 use crate::{
     IoBuf, IoBufBuilder, Request, Response, ServerController, Status, StatusCode, Streaming,
 };
+
+const TIMELINE: Timeline = Timeline::server();
 
 /// Generic prost unary method. `Req`, `Resp`, and the service type remain known
 /// here even though the registry stores this value as `dyn RegisteredMethod`.
@@ -105,10 +108,7 @@ where
         let service = self.service.clone();
         let call = &self.invoke;
         let grpc = controller.protocol() == crate::RequestProtocol::Grpc;
-        let decode_time = crate::runtime::profile::h2::Scope::new(
-            true,
-            crate::runtime::profile::h2::Step::ServiceProtobufDecode,
-        );
+        let decode_time = TIMELINE.scope(Step::ServiceProtobufDecode);
         let request = match Req::decode(payload) {
             Ok(request) => request,
             Err(error) => {
@@ -122,18 +122,12 @@ where
         // Construct the concrete future before erasing it into ServerCall.
         let future = call(service, controller.into_request(request));
         ServerCall::new(async move {
-            let handler_time = crate::runtime::profile::h2::Scope::new(
-                true,
-                crate::runtime::profile::h2::Step::ServiceHandler,
-            );
+            let handler_time = TIMELINE.scope(Step::ServiceHandler);
             let result = future.await;
             drop(handler_time);
             match result {
                 Ok(response) => {
-                    let _time = crate::runtime::profile::h2::Scope::new(
-                        true,
-                        crate::runtime::profile::h2::Step::ServiceProtobufEncode,
-                    );
+                    let _time = TIMELINE.scope(Step::ServiceProtobufEncode);
                     encode_rpc_response(response, grpc)
                 }
                 Err(status) => ServerResponse::failed(status),

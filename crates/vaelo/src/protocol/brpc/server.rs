@@ -54,19 +54,22 @@ impl ServerSession {
     /// reader before handling the final request locally.
     async fn read_next_request(self: Resource<Self>, mut input: IoBuf) {
         loop {
-            let decode_start = profile::enabled().then(Instant::now);
+            let decode_start = profile::start_enabled();
             match self.protocol.cut_frame(&mut input) {
                 Ok(Some(frame)) => {
                     let received = Instant::now();
+                    let sample = profile::Sample::next();
                     let cut_time = decode_start
-                        .filter(|_| profile::sample_next())
+                        .filter(|_| sample.is_sampled())
                         .map(|start| received.duration_since(start));
                     if !input.is_empty() {
-                        tokio::spawn(self.clone().handle_request(frame, received, cut_time));
+                        tokio::spawn(
+                            self.clone().handle_request(frame, received, sample, cut_time),
+                        );
                         continue;
                     }
                     Self::handle_read_event(self.clone(), input);
-                    self.handle_request(frame, received, cut_time).await;
+                    self.handle_request(frame, received, sample, cut_time).await;
                     return;
                 }
                 Ok(None) => match self.connection.read_more(&mut input).await {
@@ -106,10 +109,10 @@ impl ServerSession {
         self: Resource<Self>,
         frame: BrpcFrame,
         received: Instant,
+        sample: profile::Sample,
         cut_time: Option<Duration>,
     ) {
-        let profile_sampled = cut_time.is_some();
-        let decode_start = profile::start_if(profile_sampled);
+        let decode_start = sample.start();
         let request = match frame.decode_request(received) {
             Ok(request) => request,
             Err(error) => {
@@ -123,22 +126,18 @@ impl ServerSession {
         };
         if let (Some(cut), Some(start)) = (cut_time, decode_start) {
             // Exclude time spent waiting in the scheduler.
-            profile::record(ProfileStage::ServerFrameDecode, cut + start.elapsed());
+            sample.record(ProfileStage::ServerFrameDecode, cut + start.elapsed());
         }
         let correlation_id = request.correlation_id;
         let remote_addr = *self.connection.remote_addr();
-        let dispatch_start = profile::start_if(profile_sampled);
+        let dispatch_start = sample.start();
         let call = self.services.start(remote_addr, request);
-        if let Some(start) = dispatch_start {
-            profile::record_elapsed(ProfileStage::ServerServiceDispatch, start);
-        }
-        let finish_start = profile::start_if(profile_sampled);
+        sample.record_elapsed(ProfileStage::ServerServiceDispatch, dispatch_start);
+        let finish_start = sample.start();
         let response = call.finish().await;
-        if let Some(start) = finish_start {
-            profile::record_elapsed(ProfileStage::ServerServiceFinish, start);
-        }
+        sample.record_elapsed(ProfileStage::ServerServiceFinish, finish_start);
         let encode_ctx = ResponseEncodeContext { correlation_id, status: response.status.as_ref() };
-        let encode_start = profile::start_if(profile_sampled);
+        let encode_start = sample.start();
         let frame = match self.protocol.encode_response(
             encode_ctx,
             response.body.into_unary(),
@@ -154,15 +153,13 @@ impl ServerSession {
                 return;
             }
         };
-        if let Some(start) = encode_start {
-            profile::record_elapsed(ProfileStage::ServerFrameEncode, start);
-        }
+        sample.record_elapsed(ProfileStage::ServerFrameEncode, encode_start);
 
-        let submit_start = profile::start_if(profile_sampled);
+        let submit_start = sample.start();
         if let Err(error) = TcpConnection::submit_write(
             self.connection.clone(),
             frame,
-            WriteOptions::server().profile_sampled(profile_sampled),
+            WriteOptions::server().sample(sample),
         ) {
             log::error!(
                 "bRPC response submission failed: remote={}, correlation_id={correlation_id}, error={error}",
@@ -170,8 +167,6 @@ impl ServerSession {
             );
             self.connection.close();
         }
-        if let Some(start) = submit_start {
-            profile::record_elapsed(ProfileStage::ServerSubmitWrite, start);
-        }
+        sample.record_elapsed(ProfileStage::ServerSubmitWrite, submit_start);
     }
 }

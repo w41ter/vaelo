@@ -7,11 +7,14 @@ use std::time::{Duration, Instant};
 
 use super::{Channel, ConnectionTag, Request, Response};
 use crate::protocol::grpc::client::GrpcClientRecvStream;
-use crate::runtime::profile::{self, ProfileStage};
+use crate::runtime::profile::ProfileStage;
+use crate::runtime::profile::h2::{Step, Timeline};
 use crate::runtime::rpc_variables;
 use crate::runtime::rpc_variables::RpcCallGuard;
 use crate::transport::inflight::CallToken;
 use crate::{Decode, Encode, Error, MethodDescriptor, MethodKind, Protocol, Status, StatusCode};
+
+const TIMELINE: Timeline = Timeline::client();
 
 // Keeping the active transport inline avoids one allocation on every RPC.
 #[allow(clippy::large_enum_variant)]
@@ -278,16 +281,11 @@ impl<ResponseMessage: Decode + Default> Future for CallHandle<ResponseMessage> {
                 let completion = std::task::ready!(token.poll(cx));
                 let trace_id = completion.h2_trace_id;
                 if let Some(id) = trace_id {
-                    crate::runtime::profile::h2::point(false, id, "caller_resumed");
+                    TIMELINE.point(id, "caller_resumed");
                 }
-                if completion.profile_sampled {
-                    profile::record(ProfileStage::ClientRpcLatency, completion.latency);
-                }
-                let protobuf_time = crate::runtime::profile::h2::Scope::new(
-                    false,
-                    crate::runtime::profile::h2::Step::ReadProtobufDecode,
-                );
-                let decode_start = profile::start_if(completion.profile_sampled);
+                completion.sample.record(ProfileStage::ClientRpcLatency, completion.latency);
+                let protobuf_time = TIMELINE.scope(Step::ReadProtobufDecode);
+                let decode_start = completion.sample.start();
                 let result = if let Some(status) = completion.status {
                     Err(status)
                 } else {
@@ -306,12 +304,10 @@ impl<ResponseMessage: Decode + Default> Future for CallHandle<ResponseMessage> {
                         Err(error) => Err(Status::from(error)),
                     }
                 };
-                if let Some(start) = decode_start {
-                    profile::record_elapsed(ProfileStage::ClientResponseDecode, start);
-                }
+                completion.sample.record_elapsed(ProfileStage::ClientResponseDecode, decode_start);
                 drop(protobuf_time);
                 if let Some(id) = trace_id {
-                    crate::runtime::profile::h2::point(false, id, "caller_decoded");
+                    TIMELINE.point(id, "caller_decoded");
                 }
                 result
             }
