@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::BrpcProtocol;
+use std::time::{Duration, Instant};
+
+use super::{BrpcFrame, BrpcProtocol};
 use crate::error::{Error, Result};
-use crate::protocol::{InboundRequest, ResponseEncodeContext};
+use crate::protocol::ResponseEncodeContext;
 use crate::runtime::profile::{self, ProfileStage};
 use crate::server::ServerSessionContext;
 use crate::transport::tcp::{TcpConnection, WriteOptions};
@@ -52,19 +54,19 @@ impl ServerSession {
     /// reader before handling the final request locally.
     async fn read_next_request(self: Resource<Self>, mut input: IoBuf) {
         loop {
-            let decode_start = profile::enabled().then(std::time::Instant::now);
-            match self.protocol.decode_request(&mut input) {
-                Ok(Some(request)) => {
-                    let profile_sampled = profile::sample_next();
-                    if profile_sampled && let Some(start) = decode_start {
-                        profile::record_elapsed(ProfileStage::ServerFrameDecode, start);
-                    }
+            let decode_start = profile::enabled().then(Instant::now);
+            match self.protocol.cut_frame(&mut input) {
+                Ok(Some(frame)) => {
+                    let received = Instant::now();
+                    let cut_time = decode_start
+                        .filter(|_| profile::sample_next())
+                        .map(|start| received.duration_since(start));
                     if !input.is_empty() {
-                        tokio::spawn(self.clone().handle_request(request, profile_sampled));
+                        tokio::spawn(self.clone().handle_request(frame, received, cut_time));
                         continue;
                     }
                     Self::handle_read_event(self.clone(), input);
-                    self.handle_request(request, profile_sampled).await;
+                    self.handle_request(frame, received, cut_time).await;
                     return;
                 }
                 Ok(None) => match self.connection.read_more(&mut input).await {
@@ -100,7 +102,29 @@ impl ServerSession {
     /// The payload and attachment stay opaque at the bRPC layer. Typed protobuf
     /// decoding belongs to the registered service implementation, while this
     /// method only wraps the returned payload into a bRPC response frame.
-    async fn handle_request(self: Resource<Self>, request: InboundRequest, profile_sampled: bool) {
+    async fn handle_request(
+        self: Resource<Self>,
+        frame: BrpcFrame,
+        received: Instant,
+        cut_time: Option<Duration>,
+    ) {
+        let profile_sampled = cut_time.is_some();
+        let decode_start = profile::start_if(profile_sampled);
+        let request = match frame.decode_request(received) {
+            Ok(request) => request,
+            Err(error) => {
+                log::warn!(
+                    "bRPC request metadata decode failed: remote={}, error={error}",
+                    self.connection.remote_addr()
+                );
+                self.connection.close();
+                return;
+            }
+        };
+        if let (Some(cut), Some(start)) = (cut_time, decode_start) {
+            // Exclude time spent waiting in the scheduler.
+            profile::record(ProfileStage::ServerFrameDecode, cut + start.elapsed());
+        }
         let correlation_id = request.correlation_id;
         let remote_addr = *self.connection.remote_addr();
         let dispatch_start = profile::start_if(profile_sampled);

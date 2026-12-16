@@ -45,8 +45,47 @@ pub(crate) struct BrpcProtocol {
     config: BrpcProtocolConfig,
 }
 
+/// The reader checks lengths before handing this complete frame to a task.
+struct BrpcFrame {
+    meta_size: usize,
+    body: IoBuf,
+}
+
+impl BrpcFrame {
+    fn decode(self) -> Result<(BrpcRpcMeta, IoBuf)> {
+        let mut body = self.body;
+        let meta = BrpcRpcMeta::decode(body.split_to(self.meta_size))
+            .map_err(|error| Error::Protocol(error.to_string().into()))?;
+        Ok((meta, body))
+    }
+
+    fn decode_request(self, received: Instant) -> Result<InboundRequest> {
+        let (meta, mut body) = self.decode()?;
+        BrpcCompression::from_wire_optional(meta.compress_type)?;
+        let correlation_id = required_correlation_id(&meta)?;
+        let attachment_size = attachment_size(&meta, body.len())?;
+        let payload = body.split_to(body.len() - attachment_size);
+        let request = meta.request.ok_or_else(|| Error::Protocol("missing request meta".into()))?;
+        let deadline = request
+            .timeout_ms
+            .filter(|timeout_ms| *timeout_ms > 0)
+            .map(|timeout_ms| received + Duration::from_millis(timeout_ms as u64));
+        Ok(InboundRequest {
+            protocol: Protocol::Brpc,
+            correlation_id,
+            service: request.service_name,
+            method: request.method_name,
+            log_id: request.log_id.map(|value| value as u64),
+            request_id: request.request_id,
+            deadline,
+            payload,
+            attachment: body,
+        })
+    }
+}
+
 impl BrpcProtocol {
-    fn parse_frame(&self, input: &mut IoBuf) -> Result<Option<(BrpcRpcMeta, IoBuf)>> {
+    fn cut_frame(&self, input: &mut IoBuf) -> Result<Option<BrpcFrame>> {
         let Some(header) = peek_header(input) else {
             return Ok(None);
         };
@@ -68,11 +107,7 @@ impl BrpcProtocol {
             return Ok(None);
         }
         input.advance(HEADER_LEN);
-        let meta_bytes = input.split_to(meta_size);
-        let payload = input.split_to(body_size - meta_size);
-        let meta = BrpcRpcMeta::decode(meta_bytes)
-            .map_err(|error| Error::Protocol(error.to_string().into()))?;
-        Ok(Some((meta, payload)))
+        Ok(Some(BrpcFrame { meta_size, body: input.split_to(body_size) }))
     }
 }
 
@@ -156,9 +191,10 @@ impl BrpcProtocol {
     /// Returns `Ok(None)` without consuming input until a complete frame
     /// arrives.
     fn decode_response(&self, input: &mut IoBuf) -> Result<Option<InboundResponse>> {
-        let Some((meta, mut body)) = self.parse_frame(input)? else {
+        let Some(frame) = self.cut_frame(input)? else {
             return Ok(None);
         };
+        let (meta, mut body) = frame.decode()?;
         BrpcCompression::from_wire_optional(meta.compress_type)?;
         let correlation_id = required_correlation_id(&meta)?;
         let attachment_size = attachment_size(&meta, body.len())?;
@@ -172,30 +208,10 @@ impl BrpcProtocol {
         });
         Ok(Some(InboundResponse { correlation_id, payload, attachment: body, status }))
     }
+
+    #[cfg(test)]
     fn decode_request(&self, input: &mut IoBuf) -> Result<Option<InboundRequest>> {
-        let Some((meta, mut body)) = self.parse_frame(input)? else {
-            return Ok(None);
-        };
-        BrpcCompression::from_wire_optional(meta.compress_type)?;
-        let correlation_id = required_correlation_id(&meta)?;
-        let attachment_size = attachment_size(&meta, body.len())?;
-        let payload = body.split_to(body.len() - attachment_size);
-        let request = meta.request.ok_or_else(|| Error::Protocol("missing request meta".into()))?;
-        let deadline = request
-            .timeout_ms
-            .filter(|timeout_ms| *timeout_ms > 0)
-            .map(|timeout_ms| Instant::now() + Duration::from_millis(timeout_ms as u64));
-        Ok(Some(InboundRequest {
-            protocol: Protocol::Brpc,
-            correlation_id,
-            service: request.service_name,
-            method: request.method_name,
-            log_id: request.log_id.map(|value| value as u64),
-            request_id: request.request_id,
-            deadline,
-            payload,
-            attachment: body,
-        }))
+        self.cut_frame(input)?.map(|frame| frame.decode_request(Instant::now())).transpose()
     }
 
     fn encode_response(
@@ -613,6 +629,26 @@ mod tests {
     }
 
     #[test]
+    fn frame_boundary_does_not_require_decoding_metadata() {
+        let protocol = BrpcProtocol::default();
+        let mut builder = IoBufBuilder::new();
+        builder.put_slice(MAGIC);
+        builder.put_u32(1);
+        builder.put_u32(1);
+        let mut input = builder.finish();
+        assert!(protocol.cut_frame(&mut input).unwrap().is_none());
+        assert_eq!(input.len(), HEADER_LEN);
+        let mut tail = IoBufBuilder::new();
+        tail.put_u8(0x80);
+        tail.put_slice(MAGIC);
+        input.append_movable(&mut tail.finish());
+        let frame = protocol.cut_frame(&mut input).unwrap().unwrap();
+        assert_eq!(input.len(), MAGIC.len());
+        assert!(frame.decode_request(Instant::now()).is_err());
+        assert_eq!(input.chunk(), MAGIC);
+    }
+
+    #[test]
     fn standard_request_delivers_request_id_and_deadline_to_rust() {
         let standard = StandardRpcMeta {
             request: Some(StandardRequestMeta {
@@ -635,14 +671,14 @@ mod tests {
         builder.put_slice(&meta);
         let mut frame = builder.finish();
 
-        let before_decode = Instant::now();
-        let request = BrpcProtocol::default().decode_request(&mut frame).unwrap().unwrap();
-        let delivered_timeout = request.deadline.unwrap().duration_since(before_decode);
+        let frame = BrpcProtocol::default().cut_frame(&mut frame).unwrap().unwrap();
+        // Queue time must count against the timeout even if the task starts late.
+        let received = Instant::now() - Duration::from_secs(1);
+        let request = frame.decode_request(received).unwrap();
 
         assert_eq!(request.correlation_id, 23);
         assert_eq!(request.log_id, Some(17));
         assert_eq!(request.request_id.as_deref(), Some("request-42"));
-        assert!(delivered_timeout >= Duration::from_millis(200));
-        assert!(delivered_timeout <= Duration::from_millis(300));
+        assert_eq!(request.deadline, Some(received + Duration::from_millis(250)));
     }
 }
