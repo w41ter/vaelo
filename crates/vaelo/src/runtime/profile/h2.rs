@@ -9,97 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
-pub const STEPS: &[&str] = &[
-    "write.grpc_prepare",
-    "write.connection_lookup",
-    "write.exchange_alloc",
-    "write.submit_queue",
-    "write.submit_drain",
-    "write.owner_turn",
-    "write.commands",
-    "write.open_streams",
-    "write.control_frames",
-    "write.ready_streams",
-    "write.hpack",
-    "write.header_frames",
-    "write.data_frames",
-    "write.frame_encode",
-    "write.reap_streams",
-    "write.flush",
-    "write.iov_build",
-    "write.syscall",
-    "write.consume",
-    "read.commands",
-    "read.credits",
-    "read.available",
-    "read.reserve",
-    "read.syscall",
-    "read.frame_decode",
-    "read.frame_handle",
-    "read.hpack",
-    "read.readiness_wait",
-    "read.deliver",
-    "read.grpc_receive",
-    "read.complete",
-    "read.route",
-    "read.dispatch",
-    "service.execute",
-    "write.grpc_response",
-    "write.owner_acquire",
-    "write.protobuf_encode",
-    "write.context_alloc",
-    "service.protobuf_decode",
-    "service.handler",
-    "service.protobuf_encode",
-    "read.protobuf_decode",
-    "read.metadata",
-];
-#[derive(Clone, Copy)]
-pub enum Step {
-    WriteGrpcPrepare,
-    WriteConnectionLookup,
-    WriteExchangeAlloc,
-    WriteSubmitQueue,
-    WriteSubmitDrain,
-    WriteOwnerTurn,
-    WriteCommands,
-    WriteOpenStreams,
-    WriteControlFrames,
-    WriteReadyStreams,
-    WriteHpack,
-    WriteHeaderFrames,
-    WriteDataFrames,
-    WriteFrameEncode,
-    WriteReapStreams,
-    WriteFlush,
-    WriteIovBuild,
-    WriteSyscall,
-    WriteConsume,
-    ReadCommands,
-    ReadCredits,
-    ReadAvailable,
-    ReadReserve,
-    ReadSyscall,
-    ReadFrameDecode,
-    ReadFrameHandle,
-    ReadHpack,
-    ReadReadinessWait,
-    ReadDeliver,
-    ReadGrpcReceive,
-    ReadComplete,
-    ReadRoute,
-    ReadDispatch,
-    ServiceExecute,
-    WriteGrpcResponse,
-    WriteOwnerAcquire,
-    WriteProtobufEncode,
-    WriteContextAlloc,
-    ServiceProtobufDecode,
-    ServiceHandler,
-    ServiceProtobufEncode,
-    ReadProtobufDecode,
-    ReadMetadata,
-}
+pub use super::h2_types::{Point, STEPS, Step, Summary};
 
 const COUNT: usize = STEPS.len() * 2;
 const BUFFER: usize = 1024;
@@ -193,33 +103,24 @@ impl Scope {
 
 impl Drop for Scope {
     fn drop(&mut self) {
+        let Some(start) = self.start else { return };
         if !active() {
             return;
         }
-        if let Some(start) = self.start {
-            let ns = start.elapsed().as_nanos() as u64;
-            LOCAL.with(|local| {
-                let mut local = local.borrow_mut();
-                local.spans.push((self.index, ns));
-                if local.spans.len() + local.points.len() >= BUFFER {
-                    local.flush();
-                }
-            });
-        }
+        let ns = start.elapsed().as_nanos() as u64;
+        LOCAL.with(|local| {
+            let mut local = local.borrow_mut();
+            local.spans.push((self.index, ns));
+            if local.spans.len() + local.points.len() >= BUFFER {
+                local.flush();
+            }
+        });
     }
-}
-
-#[derive(Clone)]
-pub struct Point {
-    pub server: bool,
-    pub stream: u32,
-    pub event: &'static str,
-    pub ns: u64,
 }
 
 pub fn point(server: bool, stream: u32, event: &'static str) {
     if sampled(stream) {
-        point_at(server, stream, event, Instant::now());
+        point_sampled(server, stream, event, Instant::now());
     }
 }
 
@@ -227,6 +128,10 @@ pub fn point_at(server: bool, stream: u32, event: &'static str, at: Instant) {
     if !sampled(stream) {
         return;
     }
+    point_sampled(server, stream, event, at);
+}
+
+fn point_sampled(server: bool, stream: u32, event: &'static str, at: Instant) {
     let ns = at.saturating_duration_since(*ORIGIN.get().unwrap()).as_nanos() as u64;
     LOCAL.with(|local| {
         let mut local = local.borrow_mut();
@@ -235,17 +140,6 @@ pub fn point_at(server: bool, stream: u32, event: &'static str, at: Instant) {
             local.flush();
         }
     });
-}
-
-pub struct Summary {
-    pub server: bool,
-    pub step: &'static str,
-    pub calls: u64,
-    pub samples: usize,
-    pub average_ns: f64,
-    pub p50_ns: u64,
-    pub p99_ns: u64,
-    pub max_ns: u64,
 }
 
 /// Called after both runtimes stop, including their worker TLS destructors.

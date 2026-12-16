@@ -31,6 +31,9 @@ vaelo-derive = { workspace = true }
 default = ["patched-tokio"]
 # Use `spawn_continuation` / `wake_lifo` from `patches/tokio-lifo.patch`.
 patched-tokio = []
+# Compile sampled stage, event, and HTTP/2 timeline probes. Off by default so
+# production builds contain no profiling checks or retained probe state.
+profile = []
 
 [dev-dependencies]
 criterion = "0.5"

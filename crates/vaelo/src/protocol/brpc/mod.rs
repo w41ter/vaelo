@@ -9,7 +9,7 @@ use super::{
     InboundRequest, InboundResponse, ProbeResult, ProtocolProbe, RequestEncodeContext,
     ResponseEncodeContext, ServerProtocol,
 };
-use crate::runtime::profile;
+use crate::runtime::coalesce_small_frames_enabled;
 use crate::{Error, IoBuf, IoBufBuilder, Protocol, Result, Status, StatusCode};
 
 pub(crate) static BRPC_PROTOCOL: BrpcProtocol = BrpcProtocol {
@@ -255,9 +255,7 @@ fn finish_frame(
     mut attachment: IoBuf,
     body_size: usize,
 ) -> IoBuf {
-    if profile::coalesce_small_frames_enabled()
-        && HEADER_LEN + body_size <= COALESCE_SMALL_FRAME_BYTES
-    {
+    if coalesce_small_frames_enabled() && HEADER_LEN + body_size <= COALESCE_SMALL_FRAME_BYTES {
         let mut builder = IoBufBuilder::new();
         append_iobuf_copy(&mut builder, &header_and_meta);
         append_iobuf_copy(&mut builder, &payload);

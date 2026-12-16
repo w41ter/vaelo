@@ -332,6 +332,10 @@ def main():
         run("format", ["cargo", "fmt", "--all", "--", "--check"])
         run("tests", cargo("test", "--workspace", "--locked"))
         run("clippy", cargo("clippy", "--workspace", "--all-targets", "--locked") + ["--", "-D", "warnings"])
+        # Workspace feature unification enables `profile` through the perf
+        # runner, so also verify the default production build on its own.
+        run("tests-no-profile", cargo("test", "-p", "vaelo", "--locked"))
+        run("clippy-no-profile", cargo("clippy", "-p", "vaelo", "--all-targets", "--locked") + ["--", "-D", "warnings"])
         run("docs", cargo("doc", "--workspace", "--no-deps", "--locked"))
     if args.profile == "test":
         command = cargo("test", "--workspace", "--locked") if not args.selection else cargo("test", "-p", "vaelo", "--locked", filters[args.selection])

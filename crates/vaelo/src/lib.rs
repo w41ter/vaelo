@@ -71,7 +71,7 @@ pub mod __private {
         Resource, ResourceLocal, ResourcePool, ResourcePoolConfig, StaticResource,
     };
     pub use crate::protocol::{Decode, Encode, ProtocolSet};
-    pub use crate::runtime::profile;
+    pub use crate::runtime::{configure_coalesce_small_frames, profile};
     pub use crate::server::{
         AcceptedTcpSocket, Acceptor, BidiStreamingProstMethod, BuiltinServices,
         ClientStreamingProstMethod, HttpRegistry, HttpRequest, HttpResponse, HttpServerOptions,

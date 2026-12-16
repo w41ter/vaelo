@@ -13,7 +13,7 @@ tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "signal"
 tokio-stream = { workspace = true, features = ["net"] }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
-vaelo = { workspace = true }
+vaelo = { workspace = true, features = ["profile"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

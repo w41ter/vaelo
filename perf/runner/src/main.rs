@@ -457,7 +457,7 @@ fn run_server_mode(config: Config) -> Result<(), Box<dyn Error>> {
 
 fn configure_profile(config: &Config) {
     vaelo::__private::profile::configure(config.profile_sample);
-    vaelo::__private::profile::configure_coalesce_small_frames(config.coalesce_small_frames);
+    vaelo::__private::configure_coalesce_small_frames(config.coalesce_small_frames);
 }
 
 fn run_client_tasks(

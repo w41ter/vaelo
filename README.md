@@ -39,7 +39,7 @@ adopting the gRPC ecosystem, or expose RPC and HTTP interfaces through one servi
 | Connection strategies | Reuse, pooling, short connections, connection groups, connect timeout, one-shot endpoint resolution, and explicit cache eviction |
 | Service discovery | Direct `SocketAddr`, built-in `dns://` and `list://` targets, pluggable naming schemes, TTL-bounded stale snapshots, and fail-fast unresolved calls |
 | Load balancing | Lock-free round-robin selection across discovered endpoints |
-| Observability | Logging, runtime metrics, performance sampling, and built-in health/status endpoints |
+| Observability | Logging, runtime metrics, opt-in performance sampling (`profile` feature), and built-in health/status endpoints |
 
 Vaelo does not yet promise support for TLS, load-balancing policies beyond round robin, or automatic
 retries. Server shutdown stops new connection admission; applications remain responsible for
@@ -113,6 +113,10 @@ cargo xtask check
 
 This checks formatting, runs workspace tests and Clippy, and verifies code generation and gRPC
 interoperability. Add `--offline` when the dependencies are already cached.
+
+Performance probes for stage, event, and HTTP/2 timeline experiments are compiled only with the
+`profile` Cargo feature. The default build compiles out all probing checks and data collection;
+the perf runner enables the feature for its measurements.
 
 ## License and Attribution
 
