@@ -15,7 +15,10 @@ use super::naming::{
 };
 use super::{BidiStreamingCall, ClientStreamingCall, Request, ServerStreamingCall, UnaryCall};
 use crate::transport::connection::ConnectionKey;
-use crate::{Decode, Encode, Error, GrpcOptions, MethodDescriptor, Protocol, Result, RpcProtocol};
+use crate::{
+    Decode, Encode, Error, GrpcOptions, Http2Options, MethodDescriptor, Protocol, Result,
+    RpcProtocol,
+};
 
 /// Selects an independent local traffic class.
 ///
@@ -83,6 +86,7 @@ pub(crate) struct ChannelOptions {
     pub connect_timeout: Option<Duration>,
     pub observation: ObservationPolicy,
     pub grpc_options: GrpcOptions,
+    pub http2_options: Http2Options,
 }
 
 impl Default for ChannelOptions {
@@ -94,6 +98,7 @@ impl Default for ChannelOptions {
             connect_timeout: None,
             observation: ObservationPolicy::Disabled,
             grpc_options: GrpcOptions::default(),
+            http2_options: Http2Options::default(),
         }
     }
 }
@@ -186,6 +191,11 @@ impl RpcChannelBuilder {
     /// Configures per-message limits for gRPC channels.
     pub fn grpc_options(mut self, options: GrpcOptions) -> Self {
         self.options.grpc_options = options;
+        self
+    }
+
+    pub fn http2_options(mut self, options: Http2Options) -> Self {
+        self.options.http2_options = options;
         self
     }
 

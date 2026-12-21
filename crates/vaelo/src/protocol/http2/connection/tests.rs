@@ -484,6 +484,7 @@ async fn server_reader_dispatches_buffered_request_before_reading_socket() {
             max_header_size: 32 * 1024,
             max_body_size: 1024 * 1024,
             max_concurrent_streams: None,
+            http2: Http2Options::default(),
         },
     )
     .unwrap();
@@ -518,6 +519,7 @@ async fn server_refuses_only_the_excess_stream() {
                     max_header_size: 32 * 1024,
                     max_body_size: 64 * 1024 * 1024,
                     max_concurrent_streams: limit,
+                    http2: Http2Options::default(),
                 },
             )
             .unwrap();
@@ -724,7 +726,11 @@ async fn data_outliving_a_reaped_stream_still_restores_connection_credit() {
     let socket = TcpSocket::resource_pool()
         .acquire_with_init(|| TcpSocket::new(TcpTransport::new(client)))
         .unwrap();
-    let connection = H2Connection::new(super::ConnectionRole::Client, socket);
+    let connection = H2Connection::new_with_options(
+        super::ConnectionRole::Client,
+        socket,
+        Http2Options::default().stream_window_size(64 * 1024 * 1024),
+    );
     let stream = connection.open_stream().await.unwrap();
     let (mut send, mut recv) = stream.split();
     send.send_headers(request_headers(), true).unwrap_or_else(|_| panic!("send headers failed"));
@@ -1180,7 +1186,11 @@ async fn dropping_received_data_batches_connection_and_stream_window_updates() {
     let socket = TcpSocket::resource_pool()
         .acquire_with_init(|| TcpSocket::new(TcpTransport::new(client)))
         .unwrap();
-    let connection = H2Connection::new(super::ConnectionRole::Client, socket);
+    let connection = H2Connection::new_with_options(
+        super::ConnectionRole::Client,
+        socket,
+        Http2Options::default().stream_window_size(64 * 1024 * 1024),
+    );
     let stream = connection.open_stream().await.unwrap();
     let (_send, mut recv) = stream.split();
 
@@ -1223,7 +1233,7 @@ async fn dropping_received_data_batches_connection_and_stream_window_updates() {
     // Once END_STREAM is processed the stream no longer needs its final
     // half-window restored; only the still-live connection credit matters.
     assert!(stream_credit >= STREAM_WINDOW_UPDATE_THRESHOLD as u32);
-    assert!(stream_credit < CONNECTION_WINDOW_UPDATE_THRESHOLD as u32);
+    assert!(stream_credit <= CONNECTION_WINDOW_UPDATE_THRESHOLD as u32);
     connection.close();
 }
 
@@ -1777,7 +1787,9 @@ async fn grpc_streams_use_per_message_instead_of_cumulative_http_body_limit() {
             max_header_size: 32768,
             max_body_size: 4,
             max_concurrent_streams: None,
+            http2: Http2Options::default(),
         }),
+        Http2Options::default(),
     );
     tokio::spawn(reader.run());
     let accepted = [

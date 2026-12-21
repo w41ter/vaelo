@@ -58,6 +58,7 @@ impl ServerSession {
             max_header_size: self.context.http_options.max_header_size,
             max_body_size: self.context.http_options.max_body_size,
             max_concurrent_streams: self.context.http_options.max_concurrent_streams,
+            http2: self.context.http_options.http2_options,
         };
         let connection = match H2Connection::new_server(socket, input, limits) {
             Ok(connection) => connection,

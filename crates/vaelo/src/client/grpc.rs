@@ -46,7 +46,14 @@ where
     sample.record_elapsed(ProfileStage::ClientCallContextAlloc, alloc_start);
     drop(alloc_time);
     let token = CallToken::new(context.clone());
-    submit_unary(key, short_connection, send, config, context.clone())?;
+    submit_unary(
+        key,
+        short_connection,
+        send,
+        config,
+        channel.options().http2_options,
+        context.clone(),
+    )?;
     TimeScheduler::register(context);
     Ok(token)
 }
@@ -82,6 +89,7 @@ pub(crate) fn start_streaming_owned(
         method,
         options,
         channel.options().grpc_options,
+        channel.options().http2_options,
         context.clone(),
         initial_payload,
     )?;

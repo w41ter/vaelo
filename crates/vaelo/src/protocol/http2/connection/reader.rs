@@ -23,12 +23,16 @@ struct RecvStreamState {
 }
 
 impl RecvStreamState {
-    fn new(shared: Resource<H2StreamShared>, receiver: Option<UnaryReceiver>) -> Self {
+    fn new(
+        shared: Resource<H2StreamShared>,
+        receiver: Option<UnaryReceiver>,
+        stream_window_size: u32,
+    ) -> Self {
         Self {
             shared,
             receiver,
             request: None,
-            recv_window: LOCAL_STREAM_RECV_WINDOW as i64,
+            recv_window: stream_window_size as i64,
             received_body_bytes: 0,
             body_size_limit: None,
             headers_received: false,
@@ -62,6 +66,8 @@ pub(crate) struct H2Reader {
     deadlines: BTreeSet<(Instant, StreamId)>,
     closed: bool,
     error: Option<RecvStreamError>,
+    local_max_frame_size: u32,
+    stream_window_size: u32,
 }
 
 impl H2Reader {
@@ -71,7 +77,10 @@ impl H2Reader {
         input: IoBuf,
         config: HpackConfig,
         limits: Option<H2ServerLimits>,
+        http2: Http2Options,
     ) -> Self {
+        let stream_window_size = http2.stream_window_size_value();
+        let connection_window_size = http2.connection_window_size_value();
         Self {
             role,
             timeline: Timeline::new(role == ConnectionRole::Server),
@@ -86,7 +95,7 @@ impl H2Reader {
             peer_goaway: None,
             last_peer_stream_id: 0,
             last_local_stream_id: 0,
-            connection_recv_window: LOCAL_CONNECTION_RECV_WINDOW as i64,
+            connection_recv_window: connection_window_size as i64,
             max_body_size: limits.map(|l| l.max_body_size),
             max_peer_streams: limits.and_then(|l| l.max_concurrent_streams),
             connection,
@@ -94,6 +103,8 @@ impl H2Reader {
             deadlines: BTreeSet::new(),
             closed: false,
             error: None,
+            local_max_frame_size: http2.max_frame_size_value(),
+            stream_window_size,
         }
     }
 
@@ -313,7 +324,10 @@ impl H2Reader {
             match command {
                 ReaderCommand::Register(shared, receiver) => {
                     let id = shared.id;
-                    self.streams.insert(id, RecvStreamState::new(shared, receiver));
+                    self.streams.insert(
+                        id,
+                        RecvStreamState::new(shared, receiver, self.stream_window_size),
+                    );
                     if self.peer_goaway.is_some_and(|(last, _)| id.as_u32() > last.as_u32()) {
                         self.fail(
                             id,
@@ -494,7 +508,7 @@ impl H2Reader {
     fn decode_frames(&mut self, frames: &mut usize) -> Result<(), RecvStreamError> {
         loop {
             let decode_time = self.timeline.scope(Step::ReadFrameDecode);
-            let decoded = frame::decode(&mut self.input, Settings::default().max_frame_size)
+            let decoded = frame::decode(&mut self.input, self.local_max_frame_size)
                 .map_err(|_| RecvStreamError::ProtocolError)?;
             drop(decode_time);
             let Some(frame) = decoded else {
@@ -605,8 +619,8 @@ impl H2Reader {
                 // Streaming buffers can outlive delivery and return their own credit.
                 let unary = recv.unary_server || recv.receiver.is_some();
                 let replenish_stream = !end_stream
-                    && LOCAL_STREAM_RECV_WINDOW as i64 - recv.recv_window
-                        >= STREAM_WINDOW_UPDATE_THRESHOLD as i64;
+                    && self.stream_window_size as i64 - recv.recv_window
+                        >= (self.stream_window_size / 2).max(1) as i64;
                 let event = ReceivedEvent::Data(ReceivedData {
                     payload: frame.payload,
                     end_stream,
@@ -805,7 +819,8 @@ impl H2Reader {
         };
         shared.state.fetch_or(STREAM_WIRE_OPEN, Ordering::Release);
         self.publish(WriterMeta::PeerOpen(shared.clone()));
-        self.streams.insert(id, RecvStreamState::new(shared, None));
+        self.streams
+            .insert(id, RecvStreamState::new(shared, None, self.stream_window_size));
         Ok(true)
     }
 
@@ -819,7 +834,7 @@ impl H2Reader {
             && let Some(stream) = self.streams.get_mut(&id)
             && !stream.failed
         {
-            let consumed = LOCAL_STREAM_RECV_WINDOW as i64 - stream.recv_window;
+            let consumed = self.stream_window_size as i64 - stream.recv_window;
             stream.recv_window += consumed;
             self.publish(WriterMeta::Outgoing(H2Connection::window_update_frame(
                 id,
@@ -1004,8 +1019,14 @@ mod tests {
         let socket = TcpSocket::resource_pool()
             .acquire_with_init(|| TcpSocket::new(TcpTransport::new(client)))
             .unwrap();
-        let (connection, mut reader) =
-            H2Connection::with_input(ConnectionRole::Client, socket, IoBuf::new(), None).unwrap();
+        let (connection, mut reader) = H2Connection::with_input(
+            ConnectionRole::Client,
+            socket,
+            IoBuf::new(),
+            None,
+            Http2Options::default(),
+        )
+        .unwrap();
         let stream = H2Connection::new_stream_shared(
             StreamId::new(1).unwrap(),
             connection.resource_id(),

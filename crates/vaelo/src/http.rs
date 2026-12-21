@@ -234,6 +234,7 @@ impl ClientBuilder {
                         connect_timeout: self.connect_timeout,
                         observation: self.observation,
                         grpc_options: crate::GrpcOptions::default(),
+                        http2_options: crate::Http2Options::default(),
                     },
                 )
                 .map_err(map_runtime_error)?,

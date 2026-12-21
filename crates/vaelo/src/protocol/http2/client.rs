@@ -29,7 +29,10 @@ use crate::runtime::TimeScheduler;
 use crate::transport::connection::ConnectionKey;
 use crate::transport::inflight::{CallContext, CallToken};
 use crate::transport::tcp::TcpSocket;
-use crate::{Error, IoBuf, Resource, ResourceId, StaticResource, Status, StatusCode, TcpTransport};
+use crate::{
+    Error, Http2Options, IoBuf, Resource, ResourceId, StaticResource, Status, StatusCode,
+    TcpTransport,
+};
 
 const NULL_ID: u64 = u64::MAX;
 const UNCONNECTED_ID: u64 = u64::MAX - 1;
@@ -51,6 +54,7 @@ pub(crate) struct Http2ClientSession {
     state: AtomicU8,
     submit_head: AtomicU64,
     h2_id: AtomicU64,
+    http2_options: Http2Options,
 }
 
 pub(crate) enum RequestBody {
@@ -95,7 +99,11 @@ struct SubmitCursor {
 }
 
 impl Http2ClientSession {
-    pub(crate) fn get_or_create(key: ConnectionKey, short: bool) -> crate::Result<Resource<Self>> {
+    pub(crate) fn get_or_create(
+        key: ConnectionKey,
+        short: bool,
+        http2_options: Http2Options,
+    ) -> crate::Result<Resource<Self>> {
         let create = || {
             Self::resource_pool()
                 .acquire_with_init(|| Self {
@@ -104,6 +112,7 @@ impl Http2ClientSession {
                     state: AtomicU8::new(DISCONNECTED),
                     submit_head: AtomicU64::new(NULL_ID),
                     h2_id: AtomicU64::new(NULL_ID),
+                    http2_options,
                 })
                 .map_err(|_| Error::ResourceExhausted)
         };
@@ -232,9 +241,16 @@ impl Http2ClientSession {
             let socket = TcpSocket::resource_pool()
                 .acquire_with_init(|| TcpSocket::new(TcpTransport::new(stream)))
                 .map_err(|_| Error::ResourceExhausted)?;
-            H2Connection::try_new(ConnectionRole::Client, socket).map_err(|error| {
+            H2Connection::try_new_with_options(
+                ConnectionRole::Client,
+                socket,
+                session.http2_options,
+            )
+            .map_err(
+                |error| {
                 Error::Channel(format!("HTTP/2 initialization failed: {error:?}").into())
-            })
+                },
+            )
         }
         .await;
         match result {

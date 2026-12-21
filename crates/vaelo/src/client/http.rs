@@ -57,7 +57,11 @@ impl HttpClient {
                     }
                     crate::Protocol::Http2 => {
                         let key = self.channel.connection_key_with_tag(endpoint, connection_tag);
-                        match Http2ClientSession::get_or_create(key, false) {
+                        match Http2ClientSession::get_or_create(
+                            key,
+                            false,
+                            self.channel.options().http2_options,
+                        ) {
                             Ok(session) => {
                                 let (parts, body) = request.into_parts();
                                 match session.issue(
@@ -81,7 +85,11 @@ impl HttpClient {
                 }
                 crate::Protocol::Http2 => {
                     let key = self.channel.connection_key_with_tag(endpoint, connection_tag);
-                    match Http2ClientSession::get_or_create(key, true) {
+                    match Http2ClientSession::get_or_create(
+                        key,
+                        true,
+                        self.channel.options().http2_options,
+                    ) {
                         Ok(session) => {
                             let (parts, body) = request.into_parts();
                             match session.issue(RequestBody::Buffered(Some(body)), parts, deadline)
@@ -117,7 +125,11 @@ impl HttpClient {
                     },
                     crate::Protocol::Http2 => {
                         let key = self.channel.connection_key_with_tag(endpoint, connection_tag);
-                        match Http2ClientSession::get_or_create(key, false) {
+                        match Http2ClientSession::get_or_create(
+                            key,
+                            false,
+                            self.channel.options().http2_options,
+                        ) {
                             Ok(session) => {
                                 match session.issue(RequestBody::Streaming(body), parts, deadline) {
                                     Ok(call) => HttpCall::http2(call),
@@ -143,7 +155,11 @@ impl HttpClient {
                 }
                 crate::Protocol::Http2 => {
                     let key = self.channel.connection_key_with_tag(endpoint, connection_tag);
-                    match Http2ClientSession::get_or_create(key, true) {
+                    match Http2ClientSession::get_or_create(
+                        key,
+                        true,
+                        self.channel.options().http2_options,
+                    ) {
                         Ok(session) => {
                             match session.issue(RequestBody::Streaming(body), parts, deadline) {
                                 Ok(call) => HttpCall::http2(call),

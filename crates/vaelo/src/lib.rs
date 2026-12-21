@@ -52,6 +52,7 @@ pub(crate) use foundation::resource_pool::{
 };
 pub use metadata::{InvalidMetadataKey, MetadataEntry, MetadataKey, MetadataMap, MetadataValue};
 pub use protocol::grpc::GrpcOptions;
+pub use protocol::http2::connection::Http2Options;
 pub(crate) use protocol::{Decode, Encode};
 pub use server::{
     BoundServer, BuiltinExposure, BuiltinServices, BuiltinServicesBuilder, HealthCheck,

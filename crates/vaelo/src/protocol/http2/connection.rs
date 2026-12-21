@@ -63,7 +63,7 @@ const ACCEPTED_STREAMS: usize = 1024;
 // quotas.
 const WRITE_BYTES: usize = 256 * 1024;
 // Bound the extra copy for compact direct sends, including all frame headers.
-const MAX_PACKED_BYTES: usize = 256;
+const MAX_PACKED_BYTES: usize = 8 * 1024;
 // Both platforms accept up to 1024 iovecs in one writev.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const WRITEV_SLICES: usize = 1024;
@@ -72,10 +72,64 @@ const WRITEV_SLICES: usize = 64;
 const READV_SLICES: usize = 16;
 const INITIAL_WINDOW_SIZE: i64 = 65_535;
 const MAX_WINDOW_SIZE: i64 = 0x7fff_ffff;
-const LOCAL_STREAM_RECV_WINDOW: usize = 1024 * 1024;
-const LOCAL_CONNECTION_RECV_WINDOW: usize = 16 * 1024 * 1024;
-const STREAM_WINDOW_UPDATE_THRESHOLD: usize = LOCAL_STREAM_RECV_WINDOW / 2;
-const CONNECTION_WINDOW_UPDATE_THRESHOLD: usize = 1024 * 1024;
+const DEFAULT_LOCAL_MAX_FRAME_SIZE: u32 = 64 * 1024;
+const DEFAULT_LOCAL_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
+const DEFAULT_LOCAL_CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
+#[cfg(test)]
+const LOCAL_CONNECTION_RECV_WINDOW: usize = DEFAULT_LOCAL_CONNECTION_WINDOW as usize;
+#[cfg(test)]
+const CONNECTION_WINDOW_UPDATE_THRESHOLD: usize = LOCAL_CONNECTION_RECV_WINDOW / 2;
+#[cfg(test)]
+const STREAM_WINDOW_UPDATE_THRESHOLD: usize = DEFAULT_LOCAL_STREAM_WINDOW as usize / 2;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Http2Options {
+    max_frame_size: u32,
+    stream_window_size: u32,
+    connection_window_size: u32,
+}
+
+impl Default for Http2Options {
+    fn default() -> Self {
+        Self {
+            max_frame_size: DEFAULT_LOCAL_MAX_FRAME_SIZE,
+            stream_window_size: DEFAULT_LOCAL_STREAM_WINDOW,
+            connection_window_size: DEFAULT_LOCAL_CONNECTION_WINDOW,
+        }
+    }
+}
+
+impl Http2Options {
+    pub fn max_frame_size(mut self, size: u32) -> Self {
+        assert!((frame::DEFAULT_MAX_FRAME_SIZE..=frame::MAX_FRAME_SIZE).contains(&size));
+        self.max_frame_size = size;
+        self
+    }
+
+    pub fn stream_window_size(mut self, size: u32) -> Self {
+        assert!(size <= MAX_WINDOW_SIZE as u32);
+        self.stream_window_size = size;
+        self
+    }
+
+    pub fn connection_window_size(mut self, size: u32) -> Self {
+        assert!(size <= MAX_WINDOW_SIZE as u32);
+        self.connection_window_size = size;
+        self
+    }
+
+    pub(crate) fn max_frame_size_value(self) -> u32 {
+        self.max_frame_size
+    }
+
+    pub(crate) fn stream_window_size_value(self) -> u32 {
+        self.stream_window_size
+    }
+
+    pub(crate) fn connection_window_size_value(self) -> u32 {
+        self.connection_window_size
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ConnectionRole {
@@ -88,6 +142,7 @@ pub(crate) struct H2ServerLimits {
     pub max_header_size: usize,
     pub max_body_size: usize,
     pub max_concurrent_streams: Option<u32>,
+    pub http2: Http2Options,
 }
 
 /// A physical HTTP/2 connection bound to exactly one TCP socket generation.
@@ -111,6 +166,8 @@ pub(crate) struct H2Connection {
     accepted_streams: ArrayQueue<AcceptedStream>,
     ready_credits: SegQueue<Resource<H2StreamShared>>,
     recv_consumed: AtomicUsize,
+    stream_window_update_threshold: usize,
+    connection_window_update_threshold: usize,
     credit_notified: AtomicBool,
     socket: Resource<TcpSocket>,
     writer: UnsafeCell<H2WriterCore>,
@@ -492,6 +549,7 @@ struct H2StreamShared {
     cancellation: Mutex<Option<CancellationToken>>,
     recv_waker: Mutex<Option<Waker>>,
     recv_consumed: AtomicUsize,
+    recv_window_update_threshold: usize,
     credit_ready: AtomicBool,
     send: UnsafeCell<StreamSendState>,
 }
@@ -653,14 +711,26 @@ enum DriveOutcome {
 impl H2Connection {
     #[cfg(test)]
     pub(crate) fn new(role: ConnectionRole, socket: Resource<TcpSocket>) -> Resource<Self> {
-        Self::try_new(role, socket).expect("test HTTP/2 connection allocation must succeed")
+        Self::try_new_with_options(role, socket, Http2Options::default())
+            .expect("test HTTP/2 connection allocation must succeed")
     }
 
-    pub(crate) fn try_new(
+    #[cfg(test)]
+    pub(crate) fn new_with_options(
         role: ConnectionRole,
         socket: Resource<TcpSocket>,
+        http2: Http2Options,
+    ) -> Resource<Self> {
+        Self::try_new_with_options(role, socket, http2)
+            .expect("test HTTP/2 connection allocation must succeed")
+    }
+
+    pub(crate) fn try_new_with_options(
+        role: ConnectionRole,
+        socket: Resource<TcpSocket>,
+        http2: Http2Options,
     ) -> Result<Resource<Self>, RecvStreamError> {
-        let (connection, reader) = Self::with_input(role, socket, IoBuf::new(), None)?;
+        let (connection, reader) = Self::with_input(role, socket, IoBuf::new(), None, http2)?;
         Self::start_reader(reader);
         Ok(connection)
     }
@@ -683,7 +753,8 @@ impl H2Connection {
         input: IoBuf,
         limits: H2ServerLimits,
     ) -> Result<(Resource<Self>, H2Reader), RecvStreamError> {
-        Self::with_input(ConnectionRole::Server, socket, input, Some(limits))
+        let http2 = limits.http2;
+        Self::with_input(ConnectionRole::Server, socket, input, Some(limits), http2)
     }
 
     fn with_input(
@@ -691,6 +762,7 @@ impl H2Connection {
         socket: Resource<TcpSocket>,
         mut input: IoBuf,
         server_limits: Option<H2ServerLimits>,
+        http2: Http2Options,
     ) -> Result<(Resource<Self>, H2Reader), RecvStreamError> {
         let next_local_stream_id = match role {
             ConnectionRole::Client => 1,
@@ -726,7 +798,8 @@ impl H2Connection {
             });
         }
         let mut local_settings = Settings {
-            initial_window_size: LOCAL_STREAM_RECV_WINDOW as u32,
+            initial_window_size: http2.stream_window_size_value(),
+            max_frame_size: http2.max_frame_size_value(),
             ..Settings::default()
         };
         let mut hpack_config = HpackConfig::default();
@@ -743,7 +816,9 @@ impl H2Connection {
         control_frames.push_back(local_settings.frame(role == ConnectionRole::Client));
         control_frames.push_back(Self::window_update_frame(
             StreamId::CONNECTION,
-            (LOCAL_CONNECTION_RECV_WINDOW - INITIAL_WINDOW_SIZE as usize) as u32,
+            http2
+                .connection_window_size_value()
+                .saturating_sub(INITIAL_WINDOW_SIZE as u32),
         ));
         let connection = Self::resource_pool()
             .acquire_with_init(|| Self {
@@ -761,6 +836,10 @@ impl H2Connection {
                 accepted_streams: ArrayQueue::new(ACCEPTED_STREAMS),
                 ready_credits: SegQueue::new(),
                 recv_consumed: AtomicUsize::new(0),
+                stream_window_update_threshold: (http2.stream_window_size_value() as usize / 2)
+                    .max(1),
+                connection_window_update_threshold: (http2.connection_window_size_value() as usize / 2)
+                    .max(1),
                 credit_notified: AtomicBool::new(false),
                 socket,
                 writer: UnsafeCell::new(H2WriterCore {
@@ -794,7 +873,8 @@ impl H2Connection {
             connection.socket.id().as_u64()
         );
         Self::try_drive(connection.clone());
-        let reader = H2Reader::new(connection.clone(), role, input, hpack_config, server_limits);
+        let reader =
+            H2Reader::new(connection.clone(), role, input, hpack_config, server_limits, http2);
 
         Ok((connection, reader))
     }
@@ -1439,6 +1519,10 @@ impl H2Connection {
             cancellation: Mutex::new(None),
             recv_waker: Mutex::new(None),
             recv_consumed: AtomicUsize::new(0),
+            recv_window_update_threshold: H2Connection::resource_pool()
+                .get(connection)
+                .map(|connection| connection.stream_window_update_threshold)
+                .unwrap_or_else(|| (initial_send_window as usize / 2).max(1)),
             credit_ready: AtomicBool::new(false),
             send: UnsafeCell::new(StreamSendState {
                 send_window: i64::from(initial_send_window),
@@ -2010,7 +2094,7 @@ impl H2Connection {
     /// True when the caller must drain credits or wake the reader.
     fn consume_connection_bytes(&self, bytes: usize) -> bool {
         let consumed = self.recv_consumed.fetch_add(bytes, Ordering::AcqRel) + bytes;
-        consumed >= CONNECTION_WINDOW_UPDATE_THRESHOLD
+        consumed >= self.connection_window_update_threshold
             && !self.credit_notified.swap(true, Ordering::AcqRel)
     }
 }
@@ -2029,7 +2113,7 @@ impl Drop for FlowCredit {
         if let Some(stream) = H2StreamShared::resource_pool().get(self.stream) {
             let stream_consumed =
                 stream.recv_consumed.fetch_add(self.bytes, Ordering::AcqRel) + self.bytes;
-            if stream_consumed >= STREAM_WINDOW_UPDATE_THRESHOLD
+            if stream_consumed >= stream.recv_window_update_threshold
                 && !stream.credit_ready.swap(true, Ordering::AcqRel)
             {
                 connection.ready_credits.push(stream);

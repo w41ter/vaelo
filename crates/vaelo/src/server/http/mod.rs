@@ -17,6 +17,7 @@ use http::{HeaderMap, Method, StatusCode as HttpStatusCode};
 use super::ServiceRegistry;
 use crate::IoBuf;
 use crate::http::Incoming;
+use crate::Http2Options;
 
 pub type HttpHandlerFuture = Pin<Box<dyn Future<Output = HttpResponse> + Send + 'static>>;
 
@@ -225,6 +226,7 @@ pub struct HttpServerOptions {
     pub(crate) max_body_size: usize,
     pub(crate) max_pipeline_depth: usize,
     pub(crate) max_concurrent_streams: Option<u32>,
+    pub(crate) http2_options: Http2Options,
     pub(crate) rpc_mapping: Option<HttpRpcMapping>,
 }
 
@@ -235,6 +237,7 @@ impl Default for HttpServerOptions {
             max_body_size: 64 * 1024 * 1024,
             max_pipeline_depth: 128,
             max_concurrent_streams: None,
+            http2_options: Http2Options::default(),
             rpc_mapping: None,
         }
     }
@@ -263,6 +266,11 @@ impl HttpServerOptions {
     /// By default, no limit is advertised. Pass `None` to restore the default.
     pub fn max_concurrent_streams(mut self, limit: impl Into<Option<u32>>) -> Self {
         self.max_concurrent_streams = limit.into();
+        self
+    }
+
+    pub fn http2_options(mut self, options: Http2Options) -> Self {
+        self.http2_options = options;
         self
     }
 

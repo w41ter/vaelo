@@ -34,8 +34,8 @@ use crate::transport::connection::ConnectionKey;
 use crate::transport::inflight::CallContext;
 use crate::transport::tcp::TcpSocket;
 use crate::{
-    Encode, IoBuf, IoBufBuilder, MethodDescriptor, Resource, ResourceId, StaticResource, Status,
-    StatusCode, TcpTransport,
+    Encode, Http2Options, IoBuf, IoBufBuilder, MethodDescriptor, Resource, ResourceId,
+    StaticResource, Status, StatusCode, TcpTransport,
 };
 
 const NULL_ID: u64 = u64::MAX;
@@ -54,6 +54,7 @@ struct GrpcConnection {
     submit_head: AtomicU64,
     h2_id: AtomicU64,
     activity: Option<Resource<ClientConnectionState>>,
+    http2_options: Http2Options,
 }
 
 /// Pooled application state for one unary exchange. Stream-open initialization
@@ -144,10 +145,11 @@ pub(crate) fn submit_unary(
     short_connection: bool,
     send: H2UnaryRequest,
     config: GrpcOptions,
+    http2_options: Http2Options,
     context: Resource<CallContext>,
 ) -> Result<(), Status> {
     let lookup_time = TIMELINE.scope(Step::WriteConnectionLookup);
-    let (connection, activity) = connection_for(key, short_connection)?;
+    let (connection, activity) = connection_for(key, short_connection, http2_options)?;
     drop(lookup_time);
     if let Some(activity) = activity {
         context.set_connection_activity(activity);
@@ -185,11 +187,12 @@ pub(crate) fn submit_streaming(
     method: &'static MethodDescriptor,
     options: RequestOptions,
     config: GrpcOptions,
+    http2_options: Http2Options,
     context: Resource<CallContext>,
     initial_payload: Option<IoBuf>,
 ) -> Result<(Option<GrpcClientSendStream>, GrpcClientRecvStream), Status> {
     let headers = grpc_request_headers(key.remote, method, &options)?;
-    let (connection, activity) = connection_for(key, short_connection)?;
+    let (connection, activity) = connection_for(key, short_connection, http2_options)?;
     if let Some(activity) = activity {
         context.set_connection_activity(activity);
     }
@@ -253,6 +256,7 @@ pub(crate) fn submit_streaming(
 fn connection_for(
     key: ConnectionKey,
     short_connection: bool,
+    http2_options: Http2Options,
 ) -> Result<(Resource<GrpcConnection>, Option<ClientActivityGuard>), Status> {
     let create = || {
         let activity = if short_connection {
@@ -268,6 +272,7 @@ fn connection_for(
                 submit_head: AtomicU64::new(NULL_ID),
                 h2_id: AtomicU64::new(NULL_ID),
                 activity,
+                http2_options,
             })
             .map_err(|_| {
                 Status::new(StatusCode::ResourceExhausted, "gRPC connection resources exhausted")
@@ -414,7 +419,12 @@ impl GrpcConnection {
                             format!("gRPC socket resource unavailable: {error:?}"),
                         )
                     })?;
-                H2Connection::try_new(ConnectionRole::Client, socket).map_err(recv_status)
+                H2Connection::try_new_with_options(
+                    ConnectionRole::Client,
+                    socket,
+                    connection.http2_options,
+                )
+                    .map_err(recv_status)
             });
         match result {
             Ok(h2) => {
@@ -1651,13 +1661,15 @@ mod tests {
             slot: 0,
             connect_timeout: None,
         };
-        let (connection, activity) = connection_for(key, false).unwrap();
+        let (connection, activity) =
+            connection_for(key, false, Http2Options::default()).unwrap();
         let original_id = connection.id();
 
         for bucket in 0..DEFAULT_BUCKETS {
             recycle_idle_bucket(bucket, u64::MAX);
         }
-        let (same_connection, second_activity) = connection_for(key, false).unwrap();
+        let (same_connection, second_activity) =
+            connection_for(key, false, Http2Options::default()).unwrap();
         assert_eq!(same_connection.id(), original_id);
 
         drop(second_activity);
@@ -1665,7 +1677,8 @@ mod tests {
         for bucket in 0..DEFAULT_BUCKETS {
             recycle_idle_bucket(bucket, u64::MAX);
         }
-        let (replacement, replacement_activity) = connection_for(key, false).unwrap();
+        let (replacement, replacement_activity) =
+            connection_for(key, false, Http2Options::default()).unwrap();
         assert_ne!(replacement.id(), original_id);
 
         drop(replacement_activity);
@@ -1681,7 +1694,8 @@ mod tests {
             slot: 0,
             connect_timeout: None,
         };
-        let (connection, activity) = connection_for(key, true).unwrap();
+        let (connection, activity) =
+            connection_for(key, true, Http2Options::default()).unwrap();
         assert!(activity.is_none());
         assert!(connection.activity.is_none());
     }
