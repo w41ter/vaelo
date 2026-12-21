@@ -2,13 +2,13 @@
 
 use super::{Channel, ConnectionMode, ConnectionTag, Request as RequestEnvelope};
 use crate::protocol::grpc::client::{
-    GrpcClientRecvStream, GrpcClientSendStream, submit_streaming, submit_unary,
+    GrpcClientRecvStream, GrpcClientSendStream, prepare_unary, submit_streaming, submit_unary,
 };
 use crate::runtime::TimeScheduler;
 use crate::runtime::profile::h2::{Step, Timeline};
 use crate::runtime::profile::{self, ProfileStage};
 use crate::transport::inflight::{CallContext, CallToken};
-use crate::{Encode, IoBuf, IoBufBuilder, MethodDescriptor, StaticResource, Status, StatusCode};
+use crate::{Encode, IoBuf, MethodDescriptor, StaticResource, Status, StatusCode};
 
 const TIMELINE: Timeline = Timeline::client();
 
@@ -33,17 +33,10 @@ where
             "bRPC request options cannot be used on a gRPC channel",
         ));
     }
-    let payload = {
-        let _time = TIMELINE.scope(Step::WriteProtobufEncode);
-        encode_request(
-            &message,
-            channel.options().grpc_options.encoding_message_size_limit(),
-            sample,
-        )?
-    };
     options.sample = sample;
     let config = channel.options().grpc_options;
     let key = channel.connection_key_with_tag(endpoint, connection_tag);
+    let send = prepare_unary(key.remote, method, &options, &message, config)?;
     let short_connection = channel.options().connection_mode == ConnectionMode::Short;
     let alloc_time = TIMELINE.scope(Step::WriteContextAlloc);
     let alloc_start = sample.start();
@@ -53,8 +46,8 @@ where
     sample.record_elapsed(ProfileStage::ClientCallContextAlloc, alloc_start);
     drop(alloc_time);
     let token = CallToken::new(context.clone());
-    submit_unary(key, short_connection, method, options, payload, config, context.clone())?;
-    TimeScheduler::register(context.clone());
+    submit_unary(key, short_connection, send, config, context.clone())?;
+    TimeScheduler::register(context);
     Ok(token)
 }
 
@@ -94,23 +87,4 @@ pub(crate) fn start_streaming_owned(
     )?;
     TimeScheduler::register(context);
     Ok(streams)
-}
-
-fn encode_request<RequestMessage: Encode>(
-    request: &RequestMessage,
-    max_size: usize,
-    sample: profile::Sample,
-) -> Result<IoBuf, Status> {
-    let stage_start = sample.start();
-    let mut builder = IoBufBuilder::new();
-    crate::protocol::grpc::framing::encode_prefix(
-        &mut builder,
-        request.encoded_len(),
-        max_size,
-        crate::protocol::grpc::framing::MessageDirection::Request,
-    )?;
-    request.encode_to(&mut builder)?;
-    let payload = builder.finish();
-    sample.record_elapsed(ProfileStage::ClientPayloadEncode, stage_start);
-    Ok(payload)
 }

@@ -761,6 +761,41 @@ impl<'a> Iterator for IoBufChunks<'a> {
     }
 }
 
+/// A finished append range that has never been exposed as a shared buffer.
+pub(crate) struct UnpublishedIoBuf(IoBuf);
+
+impl UnpublishedIoBuf {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn is_contiguous(&self) -> bool {
+        matches!(self.0.refs, BlockRefs::One(_))
+    }
+
+    pub(crate) fn patch(&mut self, offset: usize, bytes: &[u8]) {
+        let BlockRefs::One(range) = &self.0.refs else {
+            panic!("patch requires a contiguous buffer");
+        };
+        assert!(offset <= range.len() && bytes.len() <= range.len() - offset);
+        // SAFETY: this range has never been shared. Other ranges of the same
+        // block, including the producer's active tail, do not overlap it.
+        unsafe {
+            range
+                .block
+                .as_ref()
+                .data()
+                .add(range.offset() + offset)
+                .cast::<u8>()
+                .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        }
+    }
+
+    pub(crate) fn into_iobuf(self) -> IoBuf {
+        self.0
+    }
+}
+
 /// Single-writer adapter used directly by prost. Builders borrow a thread-local
 /// append block and commit byte ranges into immutable `IoBuf` references.
 pub struct IoBufBuilder {
@@ -792,6 +827,14 @@ impl IoBufBuilder {
                 ActiveBlock { pointer: IO_BLOCK_POOL.acquire_empty().as_ptr() as usize, offset: 0 };
         }
         Self { current: Some(active), used: 0, output: IoBuf::new() }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.output.len() + self.used
+    }
+
+    pub(crate) fn finish_unpublished(self) -> UnpublishedIoBuf {
+        UnpublishedIoBuf(self.finish())
     }
 
     pub fn finish(mut self) -> IoBuf {
@@ -907,6 +950,20 @@ mod tests {
 
         assert_eq!(buffer.len(), 4);
         assert_eq!(collect(&buffer), b"cdef");
+    }
+
+    #[test]
+    fn unpublished_range_can_be_patched_after_its_append_block_is_reused() {
+        let mut first = IoBufBuilder::with_contiguous_prefix(16);
+        first.put_slice(b"----body");
+        let mut first = first.finish_unpublished();
+        let mut next = IoBufBuilder::new();
+        next.put_slice(b"next");
+        let next = next.finish();
+        assert_eq!(first.0.refs.front().unwrap().block, next.refs.front().unwrap().block);
+        first.patch(0, b"head");
+        assert_eq!(collect(&first.into_iobuf()), b"headbody");
+        assert_eq!(collect(&next), b"next");
     }
 
     #[test]

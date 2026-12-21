@@ -101,6 +101,13 @@ pub(crate) fn encode_headers(
         .map_err(|error| Status::internal(error.to_string()))
 }
 
+fn copy_header_bytes(bytes: &[u8]) -> crate::IoBuf {
+    use bytes::BufMut;
+    let mut builder = crate::IoBufBuilder::new();
+    builder.put_slice(bytes);
+    builder.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

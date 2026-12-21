@@ -48,6 +48,7 @@ pub(crate) struct H2Reader {
     read_at: Option<std::time::Instant>,
     streams: HashMap<StreamId, RecvStreamState>,
     hpack_decoder: HpackDecoder,
+    grpc_ok_trailers: Option<HeaderBlock>,
     continuation: Option<HeaderContinuation>,
     peer_settings_received: bool,
     peer_goaway: Option<(StreamId, u32)>,
@@ -79,6 +80,7 @@ impl H2Reader {
             input,
             streams: HashMap::new(),
             hpack_decoder: HpackDecoder::new(config),
+            grpc_ok_trailers: None,
             continuation: None,
             peer_settings_received: false,
             peer_goaway: None,
@@ -220,13 +222,18 @@ impl H2Reader {
                     stream.request = Some(Box::new(request));
                 }
             }
-        } else if let Err(rejected) = self.connection.accepted_streams.push(accepted) {
-            self.fail(id, RecvStreamError::ResourceExhausted);
-            self.publish(WriterMeta::Reset(id, ErrorCode::RefusedStream));
-            // Dropping endpoints earlier could publish a competing CANCEL.
-            drop(rejected);
         } else {
-            self.connection.accepted_notify.notify_one();
+            #[cfg(test)]
+            if let Err(rejected) = self.connection.accepted_streams.push(accepted) {
+                self.fail(id, RecvStreamError::ResourceExhausted);
+                self.publish(WriterMeta::Reset(id, ErrorCode::RefusedStream));
+                // Dropping endpoints earlier could publish a competing CANCEL.
+                drop(rejected);
+            } else {
+                self.connection.accepted_notify.notify_one();
+            }
+            #[cfg(not(test))]
+            unreachable!("only a server session can accept peer streams");
         }
     }
 
@@ -342,7 +349,22 @@ impl H2Reader {
     ) -> Result<(), RecvStreamError> {
         let headers = {
             let _time = self.timeline.scope(Step::ReadHpack);
-            self.hpack_decoder.decode(block).map_err(|_| RecvStreamError::ProtocolError)?
+            // This exact block contains only the public success status and
+            // neither reads nor changes any entries in the dynamic table.
+            let fixed = self.role == ConnectionRole::Client
+                && end_stream
+                && block.chunk().len() == block.len()
+                && block.chunk() == crate::protocol::grpc::server::ok_trailers_bytes();
+            if fixed && let Some(trailers) = &self.grpc_ok_trailers {
+                trailers.clone()
+            } else {
+                let headers =
+                    self.hpack_decoder.decode(block).map_err(|_| RecvStreamError::ProtocolError)?;
+                if fixed {
+                    self.grpc_ok_trailers = Some(headers.clone());
+                }
+                headers
+            }
         };
         let Some(recv) = self.streams.get_mut(&id) else {
             return Err(RecvStreamError::ProtocolError);

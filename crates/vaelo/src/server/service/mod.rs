@@ -10,6 +10,7 @@ use std::task::{Context, Poll};
 use super::ServerResponse;
 use super::http::{HttpRpcRequest, RpcBodyEncoding};
 use crate::protocol::InboundRequest;
+use crate::protocol::http2::connection::PackedUnary;
 use crate::runtime::rpc_variables::{self, RpcCallGuard, RpcMethodVariables};
 use crate::{MethodDescriptor, Status, StatusCode};
 
@@ -23,7 +24,12 @@ pub use methods::{
     UnaryProstMethod,
 };
 
-type BoxServerFuture = Pin<Box<dyn Future<Output = ServerResponse> + Send + 'static>>;
+pub(crate) enum ServerReply {
+    Response(ServerResponse),
+    PackedGrpc(PackedUnary),
+}
+
+type BoxServerFuture = Pin<Box<dyn Future<Output = ServerReply> + Send + 'static>>;
 
 trait RawService: Send + Sync + 'static {
     fn start(&self, request: InboundRequest) -> ServerCall;
@@ -47,17 +53,30 @@ pub struct ServerCall {
 
 impl ServerCall {
     pub fn new(future: impl Future<Output = ServerResponse> + Send + 'static) -> Self {
+        Self::new_reply(async move { ServerReply::Response(future.await) })
+    }
+
+    fn new_reply(future: impl Future<Output = ServerReply> + Send + 'static) -> Self {
         Self { future: Box::pin(future), guard: None }
     }
 
     pub async fn finish(mut self) -> ServerResponse {
-        std::future::poll_fn(|context| self.poll(context)).await
+        match std::future::poll_fn(|context| self.poll_reply(context)).await {
+            ServerReply::Response(response) => response,
+            ServerReply::PackedGrpc(packed) => ServerResponse::success_body(
+                super::ServerResponseBody::GrpcUnary(packed.into_payload()),
+            ),
+        }
     }
 
-    pub(crate) fn poll(&mut self, context: &mut Context<'_>) -> Poll<ServerResponse> {
+    pub(crate) fn poll_reply(&mut self, context: &mut Context<'_>) -> Poll<ServerReply> {
         let response = std::task::ready!(self.future.as_mut().poll(context));
         if let Some(guard) = self.guard.take() {
-            guard.finish(response.status.as_ref().map(Status::code));
+            let status = match &response {
+                ServerReply::Response(response) => response.status.as_ref().map(Status::code),
+                ServerReply::PackedGrpc(_) => None,
+            };
+            guard.finish(status);
         }
         Poll::Ready(response)
     }

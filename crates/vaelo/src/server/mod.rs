@@ -23,7 +23,7 @@ pub use service::{
     RegisteredMethod, ServerCall, ServerController, ServerStreamingProstMethod, ServiceRegistry,
     ServiceRegistryBuilder, UnaryProstMethod,
 };
-pub(crate) use service::{MethodId, ServerRequestContext};
+pub(crate) use service::{MethodId, ServerReply, ServerRequestContext};
 
 #[derive(Clone)]
 pub(crate) struct ServerSessionContext {

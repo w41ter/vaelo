@@ -20,7 +20,7 @@ use tokio::net::TcpStream;
 
 use super::connection::{
     ConnectionRole, H2Connection, H2RecvStream, H2SendStream, H2Stream, H2StreamCancel,
-    H2StreamHandoff, OpenStreamError, ReceivedEvent, RecvStreamError,
+    H2StreamHandoff, OpenStreamError, PendingOpen, ReceivedEvent, RecvStreamError,
 };
 use super::hpack::{HeaderBlock, HeaderField, HeaderIndexing};
 use crate::foundation::cow_hash_map::CowHashMap;
@@ -336,16 +336,8 @@ impl Http2ClientSession {
             let current_id = cursor.open.id().as_u64();
             let next = cursor.open.take_next();
             let unavailable = if cursor.open.active.load(Ordering::Acquire) {
-                let handoff = Http2Open::handoff(cursor.open);
-                let result = match h2.publish_handoff(handoff) {
-                    Err((OpenStreamError::Busy, handoff)) => {
-                        h2.drive_published();
-                        published = 0;
-                        h2.publish_handoff(handoff)
-                    }
-                    result => result,
-                };
-                match result {
+                let open = PendingOpen::Handoff(Http2Open::handoff(cursor.open));
+                match h2.publish_open(open) {
                     Ok(()) => {
                         published += 1;
                         if published == H2_SUBMIT_BATCH {
@@ -354,13 +346,10 @@ impl Http2ClientSession {
                         }
                         false
                     }
-                    Err((error, handoff)) => {
-                        handoff.reject(error);
-                        matches!(
-                            error,
-                            OpenStreamError::ConnectionClosed | OpenStreamError::ConnectionDraining
-                        )
-                    }
+                    Err(error) => matches!(
+                        error,
+                        OpenStreamError::ConnectionClosed | OpenStreamError::ConnectionDraining
+                    ),
                 }
             } else {
                 false

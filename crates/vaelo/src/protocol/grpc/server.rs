@@ -3,9 +3,10 @@
 //! gRPC server adapter over the HTTP/2 connection engine.
 
 use std::collections::VecDeque;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::LazyLock;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -19,16 +20,16 @@ use super::metadata::{
 };
 use super::{GrpcOptions, GrpcServerOptions, status_from_h2_reset};
 use crate::protocol::http2::connection::{
-    AcceptedStream, FlowCredit, H2RecvStream, H2SendStream, ReceivedEvent, RecvStreamError,
-    SendHeadersError,
+    AcceptedStream, FlowCredit, H2DirectSend, H2RecvStream, H2SendStream, PackedUnary,
+    ReceivedEvent, RecvStreamError, SendHeadersError,
 };
-use crate::protocol::http2::hpack::{HeaderBlock, HeaderField, HeaderIndexing};
+use crate::protocol::http2::hpack::{HeaderBlock, HeaderField, HeaderIndexing, HpackEncoder};
 use crate::runtime::TimeScheduler;
 use crate::runtime::profile::h2::{Step, Timeline};
-use crate::server::{MethodId, ServerCall, ServerRequestContext, ServerResponseBody};
+use crate::server::{MethodId, ServerCall, ServerReply, ServerRequestContext, ServerResponseBody};
 use crate::{
-    IoBuf, MetadataMap, MethodKind, RequestProtocol, Resource, ServerResponse, ServiceRegistry,
-    StaticResource, Status, StatusCode,
+    IoBuf, MetadataMap, MethodKind, RequestProtocol, ServerResponse, ServiceRegistry, Status,
+    StatusCode,
 };
 
 const TIMELINE: Timeline = Timeline::server();
@@ -260,33 +261,22 @@ impl ReadyRequest {
     }
 }
 
-fn poll_unary_request(
-    recv: &mut GrpcServerRecvStream,
-    message: &mut Option<IoBuf>,
-    cx: &mut Context<'_>,
-) -> Poll<Result<IoBuf, Status>> {
-    loop {
-        match recv.poll_message(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(status)) => return Poll::Ready(Err(status)),
-            Poll::Ready(Ok(Some(next))) => {
-                if message.replace(next).is_some() {
-                    return Poll::Ready(Err(Status::new(
-                        StatusCode::InvalidArgument,
-                        "gRPC method expects exactly one request message",
-                    )));
-                }
-            }
-            Poll::Ready(Ok(None)) => {
-                return Poll::Ready(message.take().ok_or_else(|| {
-                    Status::new(
-                        StatusCode::InvalidArgument,
-                        "gRPC method expects one request message, received none",
-                    )
-                }));
-            }
+async fn read_single_request(mut recv: GrpcServerRecvStream) -> Result<IoBuf, Status> {
+    let mut message = None;
+    while let Some(next) = poll_fn(|cx| recv.poll_message(cx)).await? {
+        if message.replace(next).is_some() {
+            return Err(Status::new(
+                StatusCode::InvalidArgument,
+                "gRPC method expects exactly one request message",
+            ));
         }
     }
+    message.ok_or_else(|| {
+        Status::new(
+            StatusCode::InvalidArgument,
+            "gRPC method expects one request message, received none",
+        )
+    })
 }
 
 pub(crate) async fn handle_grpc_request(
@@ -318,18 +308,24 @@ pub(crate) async fn handle_grpc_request(
     let deadline = context.deadline;
     let cancellation = context.cancellation.clone();
     recv.set_cancellation(cancellation.clone());
-    let call_execution = move || {
-        GrpcCallExecution::new(
-            services,
-            method,
-            kind,
-            context,
-            recv,
-            end_stream,
-            config.limits.max_decoding_message_size,
-        )
+    let prepare_call = async move {
+        let request =
+            GrpcServerRecvStream::new(recv, end_stream, config.limits.max_decoding_message_size);
+        let call = match kind {
+            MethodKind::Unary | MethodKind::ServerStreaming => {
+                let message = read_single_request(request).await?;
+                services.start_resolved(method, context, message)
+            }
+            MethodKind::ClientStreaming | MethodKind::BidirectionalStreaming => services
+                .start_stream_resolved(
+                    method,
+                    context,
+                    crate::client::RawStreaming::server(request),
+                ),
+        };
+        Ok(call)
     };
-    handle_call(send, call_execution, kind, deadline, cancellation, config).await
+    handle_call(send, prepare_call, kind, deadline, cancellation, config).await
 }
 
 pub(crate) async fn handle_unary_request(
@@ -350,49 +346,65 @@ pub(crate) async fn handle_unary_request(
     drop(headers);
     let deadline = context.deadline;
     let cancellation = context.cancellation.clone();
-    if let Err(status) = message {
-        if cancellation.is_cancelled() {
-            return Ok(());
+    let message = match message {
+        Ok(message) => message,
+        Err(status) => {
+            if cancellation.is_cancelled() {
+                return Ok(());
+            }
+            if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                return send_deadline_exceeded(&mut send);
+            }
+            send_response(&mut send, ServerResponse::failed(status), config.limits)
+                .finish()
+                .await?;
+            // Let the writer take the error headers before endpoint cleanup can
+            // reset an unfinished request body.
+            return poll_fn(|cx| send.poll_flush(cx))
+                .await
+                .map_err(|_| Status::unavailable("failed to send gRPC error response"));
         }
-        if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
-            return send_deadline_exceeded(&mut send);
-        }
-        send_response(&mut send, ServerResponse::failed(status), config.limits).finish().await?;
-        // Let the writer take the error headers before endpoint cleanup can
-        // reset an unfinished request body.
-        return std::future::poll_fn(|cx| send.poll_flush(cx))
-            .await
-            .map_err(|_| Status::unavailable("failed to send gRPC error response"));
-    }
-    let call_execution = move || GrpcCallExecution {
-        services,
-        method,
-        state: GrpcCallExecutionState::UnaryReady { context, message },
     };
-    handle_call(send, call_execution, MethodKind::Unary, deadline, cancellation, config).await
+    let prepare_call = async move { Ok(services.start_resolved(method, context, message)) };
+    handle_call(send, prepare_call, MethodKind::Unary, deadline, cancellation, config).await
 }
 
 async fn handle_call(
     mut send: H2SendStream,
-    call_execution: impl FnOnce() -> GrpcCallExecution + Send,
+    prepare_call: impl Future<Output = Result<ServerCall, Status>> + Send,
     kind: MethodKind,
     deadline: Option<Instant>,
     cancellation: CancellationToken,
     config: GrpcServerOptions,
 ) -> Result<(), Status> {
     let trace_id = send.trace_id();
-    let mut execution = None;
+    let mut started = None;
     let work = async {
         let execute_time = TIMELINE.scope(Step::ServiceExecute);
-        let resource = GrpcCallExecution::resource_pool()
-            .acquire_with_init(call_execution)
-            .map_err(|_| Status::resource_exhausted("gRPC call resources exhausted"))?;
-        let state = GrpcCallExecution::unique_mut(execution.insert(resource));
-        let response =
-            std::future::poll_fn(|cx| state.poll(cx)).await.unwrap_or_else(ServerResponse::failed);
-        drop(execution.take());
+        let response = match prepare_call.await {
+            Ok(call) => {
+                let call = started.insert(call);
+                let response = poll_fn(|cx| call.poll_reply(cx)).await;
+                drop(started.take());
+                response
+            }
+            Err(status) => ServerReply::Response(ServerResponse::failed(status)),
+        };
         drop(execute_time);
         TIMELINE.point(trace_id, "response_ready");
+        let response = match response {
+            ServerReply::Response(response) => response,
+            ServerReply::PackedGrpc(packed) => {
+                if let Err(status) = check_response_size(packed.data_len, config.limits) {
+                    ServerResponse::failed(status)
+                } else {
+                    let _time = TIMELINE.scope(Step::WriteGrpcResponse);
+                    return send
+                        .send_direct(H2DirectSend::packed(packed))
+                        .map_err(|_| Status::unavailable("failed to send gRPC response"));
+                }
+            }
+        };
         send_response(&mut send, response, config.limits).finish().await
     };
     let wait_for_deadline = async {
@@ -415,135 +427,16 @@ async fn handle_call(
         result = work => return result,
     };
 
-    let started_unary = if kind == MethodKind::Unary && config.continue_unary_on_cancel {
-        execution
-            .as_mut()
-            .and_then(|execution| GrpcCallExecution::unique_mut(execution).take_call())
-    } else {
-        None
-    };
-    drop(execution);
+    let started_unary =
+        started.filter(|_| kind == MethodKind::Unary && config.continue_unary_on_cancel);
     let result = if expired { send_deadline_exceeded(&mut send) } else { Ok(()) };
     drop(send);
-    if let Some(call) = started_unary {
+    if let Some(mut call) = started_unary {
         // The RPC has ended. Reuse its task to finish the handler after releasing
         // transport state.
-        drop(call.finish().await);
+        drop(poll_fn(|cx| call.poll_reply(cx)).await);
     }
     result
-}
-
-#[derive(vaelo_derive::StaticResource)]
-struct GrpcCallExecution {
-    services: ServiceRegistry,
-    method: MethodId,
-    state: GrpcCallExecutionState,
-}
-
-// The execution resource is created and polled through one unique Resource
-// handle owned by the server task. It is never published to another producer;
-// Sync is required only so ResourcePool can recycle slots across workers.
-unsafe impl Sync for GrpcCallExecution {}
-
-enum GrpcCallExecutionState {
-    UnaryPending {
-        context: ServerRequestContext,
-        recv: GrpcServerRecvStream,
-        message: Option<IoBuf>,
-    },
-    UnaryReady {
-        context: ServerRequestContext,
-        message: Result<IoBuf, Status>,
-    },
-    Running(ServerCall),
-    Complete,
-}
-
-impl GrpcCallExecution {
-    fn unique_mut(resource: &mut Resource<Self>) -> &mut Self {
-        // SAFETY: the server task keeps the only handle and never publishes its ID.
-        unsafe { resource.get_mut_unchecked() }.expect("gRPC call execution unexpectedly shared")
-    }
-
-    fn take_call(&mut self) -> Option<ServerCall> {
-        match std::mem::replace(&mut self.state, GrpcCallExecutionState::Complete) {
-            GrpcCallExecutionState::Running(call) => Some(call),
-            _ => None,
-        }
-    }
-
-    fn new(
-        services: ServiceRegistry,
-        method: MethodId,
-        kind: MethodKind,
-        context: ServerRequestContext,
-        recv: H2RecvStream,
-        end_stream: bool,
-        max_decoding_message_size: usize,
-    ) -> Self {
-        let request_stream = GrpcServerRecvStream::new(recv, end_stream, max_decoding_message_size);
-        let state = match kind {
-            MethodKind::Unary | MethodKind::ServerStreaming => {
-                GrpcCallExecutionState::UnaryPending {
-                    context,
-                    recv: request_stream,
-                    message: None,
-                }
-            }
-            MethodKind::ClientStreaming | MethodKind::BidirectionalStreaming => {
-                GrpcCallExecutionState::Running(services.start_stream_resolved(
-                    method,
-                    context,
-                    crate::client::RawStreaming::server(request_stream),
-                ))
-            }
-        };
-        Self { services, method, state }
-    }
-
-    fn poll(&mut self, context: &mut Context<'_>) -> Poll<Result<ServerResponse, Status>> {
-        loop {
-            match &mut self.state {
-                GrpcCallExecutionState::UnaryPending { recv, message, .. } => {
-                    let message = match poll_unary_request(recv, message, context) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(message) => message,
-                    };
-                    let previous =
-                        std::mem::replace(&mut self.state, GrpcCallExecutionState::Complete);
-                    let GrpcCallExecutionState::UnaryPending { context, .. } = previous else {
-                        unreachable!();
-                    };
-                    self.state = GrpcCallExecutionState::UnaryReady { context, message };
-                }
-                GrpcCallExecutionState::UnaryReady { .. } => {
-                    let previous =
-                        std::mem::replace(&mut self.state, GrpcCallExecutionState::Complete);
-                    let GrpcCallExecutionState::UnaryReady { context, message } = previous else {
-                        unreachable!();
-                    };
-                    match message {
-                        Ok(message) => {
-                            self.state = GrpcCallExecutionState::Running(
-                                self.services.start_resolved(self.method, context, message),
-                            );
-                        }
-                        Err(status) => return Poll::Ready(Err(status)),
-                    }
-                }
-                GrpcCallExecutionState::Running(call) => match call.poll(context) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(response) => {
-                        self.state = GrpcCallExecutionState::Complete;
-                        return Poll::Ready(Ok(response));
-                    }
-                },
-                GrpcCallExecutionState::Complete => {
-                    panic!("completed gRPC call execution polled again")
-                }
-            }
-        }
-    }
 }
 
 fn resolve_method(services: &ServiceRegistry, headers: &HeaderBlock) -> Result<MethodId, Status> {
@@ -614,6 +507,50 @@ impl SendResponse<'_> {
     }
 }
 
+static OK_HEADERS: LazyLock<Bytes> = LazyLock::new(|| {
+    HpackEncoder::encode_prefix(&response_headers()).expect("gRPC response headers").bytes
+});
+
+static OK_TRAILERS: LazyLock<Bytes> = LazyLock::new(|| {
+    HpackEncoder::encode_prefix(&response_trailers(None, &MetadataMap::new()))
+        .expect("gRPC success trailers")
+        .bytes
+});
+
+pub(crate) fn ok_trailers_bytes() -> &'static [u8] {
+    &OK_TRAILERS
+}
+
+pub(crate) fn pack_response(
+    message: &impl prost::Message,
+    size: usize,
+) -> Option<Result<PackedUnary, Status>> {
+    PackedUnary::encode(
+        &OK_HEADERS,
+        size.saturating_add(super::framing::MESSAGE_PREFIX_LEN),
+        Some(&OK_TRAILERS),
+        |body| {
+            super::framing::encode_prefix(body, size, usize::MAX, MessageDirection::Response)?;
+            message
+                .encode(body)
+                .map_err(|error| Status::internal(format!("encode protobuf response: {error}")))
+        },
+    )
+}
+
+fn check_response_size(encoded_len: usize, config: GrpcOptions) -> Result<(), Status> {
+    let size = encoded_len
+        .checked_sub(super::framing::MESSAGE_PREFIX_LEN)
+        .ok_or_else(|| Status::internal("missing gRPC response prefix"))?;
+    if size > config.max_encoding_message_size {
+        return Err(Status::resource_exhausted(format!(
+            "gRPC response message size {size} exceeds encoding limit {}",
+            config.max_encoding_message_size
+        )));
+    }
+    Ok(())
+}
+
 fn send_response<'a>(
     send: &'a mut H2SendStream,
     response: ServerResponse,
@@ -621,139 +558,69 @@ fn send_response<'a>(
 ) -> SendResponse<'a> {
     let _time = TIMELINE.scope(Step::WriteGrpcResponse);
     let ServerResponse { body, status, metadata, trailing_metadata, .. } = response;
-    let mut headers = response_headers();
-    let mut status = status;
-    if let Err(error) = append_metadata(&mut headers, &metadata) {
-        status = Some(error);
-    }
-
-    // When the service fails before producing a response body, preserve that
-    // distinction on the wire. A trailers-only response lets streaming
-    // clients observe the failure while awaiting the call handle instead of
-    // first publishing a stream which can only fail when it is polled.
-    if status.is_some() {
-        append_response_trailers(&mut headers, status.as_ref(), &trailing_metadata);
-        return SendResponse::Ready(send.send_headers(headers, true).map_err(|_| {
-            Status::new(StatusCode::Unavailable, "failed to send gRPC trailers-only response")
-        }));
-    }
-
-    let body = match body {
-        ServerResponseBody::Incremental(mut stream) => {
+    let mut headers = (!metadata.is_empty()).then(response_headers);
+    let status =
+        headers.as_mut().and_then(|headers| append_metadata(headers, &metadata).err()).or(status);
+    let encode = move |payload| {
+        encode_message(payload, config.max_encoding_message_size, MessageDirection::Response)
+    };
+    let encoded = match (status, body) {
+        (Some(status), _) => Err(status),
+        (None, ServerResponseBody::Unary(payload)) => encode(payload).map(Some),
+        (None, ServerResponseBody::GrpcUnary(payload)) => {
+            check_response_size(payload.len(), config).map(|()| Some(payload))
+        }
+        (None, ServerResponseBody::Stream(messages)) => messages
+            .into_iter()
+            .try_fold(IoBuf::new(), |mut body, payload| {
+                body.append_movable(&mut encode(payload)?);
+                Ok(body)
+            })
+            .map(|body| (!body.is_empty()).then_some(body)),
+        (None, ServerResponseBody::Incremental(mut stream)) => {
             return SendResponse::Pending(Box::pin(async move {
-                send_headers_wait(send, headers, false).await?;
+                send_headers_wait(send, headers.unwrap_or_else(response_headers), false).await?;
                 let mut terminal_status = None;
-                while terminal_status.is_none() {
-                    let Some(item) =
-                        std::future::poll_fn(|context| stream.as_mut().poll_next(context)).await
-                    else {
-                        break;
-                    };
-                    match item {
-                        Ok(payload) => {
-                            let payload = encode_message(
-                                payload,
-                                config.max_encoding_message_size,
-                                MessageDirection::Response,
-                            );
-                            match payload {
-                                Ok(payload) => send_data_wait(send, payload, false).await?,
-                                Err(status) => terminal_status = Some(status),
-                            }
+                while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                    match item.and_then(encode) {
+                        Ok(payload) => send_data_wait(send, payload, false).await?,
+                        Err(status) => {
+                            terminal_status = Some(status);
+                            break;
                         }
-                        Err(status) => terminal_status = Some(status),
                     }
                 }
                 let trailers = response_trailers(terminal_status.as_ref(), &trailing_metadata);
                 send_headers_wait(send, trailers, true).await
             }));
         }
-        body => body,
     };
 
-    let body = match body {
-        ServerResponseBody::Unary(payload) => match encode_message(
-            payload,
-            config.max_encoding_message_size,
-            MessageDirection::Response,
-        ) {
-            Ok(payload) => ServerResponseBody::GrpcUnary(payload),
-            Err(error) => {
-                append_response_trailers(&mut headers, Some(&error), &trailing_metadata);
-                return SendResponse::Ready(send.send_headers(headers, true).map_err(|_| {
-                    Status::unavailable("failed to send gRPC trailers-only response")
-                }));
-            }
-        },
-        body => body,
-    };
-    let encoded = match body {
-        ServerResponseBody::GrpcUnary(payload) => {
-            let size = payload.len() - super::framing::MESSAGE_PREFIX_LEN;
-            let payload = if size <= config.max_encoding_message_size {
-                Ok(payload)
-            } else {
-                Err(Status::resource_exhausted(format!(
-                    "gRPC response message size {size} exceeds encoding limit {}",
-                    config.max_encoding_message_size
-                )))
-            };
-            match payload {
-                Ok(payload) => {
-                    let trailers = response_trailers(None, &trailing_metadata);
-                    return SendResponse::Ready(super::encode_headers(&headers, true).and_then(
-                        |headers| {
-                            let trailers = super::encode_headers(&trailers, true)?;
-                            send.send_complete_encoded(headers, Some(payload), Some(trailers))
-                                .map_err(|_| {
-                                    Status::new(
-                                        StatusCode::Unavailable,
-                                        "failed to send gRPC response",
-                                    )
-                                })
-                        },
-                    ));
-                }
-                Err(error) => Err(error),
-            }
-        }
-        ServerResponseBody::Stream(messages) => messages
-            .into_iter()
-            .map(|payload| {
-                encode_message(
-                    payload,
-                    config.max_encoding_message_size,
-                    MessageDirection::Response,
-                )
-            })
-            .collect::<Result<Vec<_>, _>>(),
-        ServerResponseBody::Unary(_) | ServerResponseBody::Incremental(_) => unreachable!(),
-    };
-    let data = match encoded {
-        Ok(data) => data,
-        Err(error) => {
-            append_response_trailers(&mut headers, Some(&error), &trailing_metadata);
-            return SendResponse::Ready(send.send_headers(headers, true).map_err(|_| {
-                Status::new(StatusCode::Unavailable, "failed to send gRPC trailers-only response")
-            }));
+    let payload = match encoded {
+        Ok(payload) => payload,
+        Err(status) => {
+            // Report failures before any body as a trailers-only response.
+            let mut headers = headers.unwrap_or_else(response_headers);
+            append_response_trailers(&mut headers, Some(&status), &trailing_metadata);
+            return SendResponse::Ready(
+                send.send_headers(headers, true)
+                    .map_err(|_| Status::unavailable("failed to send gRPC trailers-only response")),
+            );
         }
     };
-
-    let trailers = response_trailers(status.as_ref(), &trailing_metadata);
-    if send.can_send_complete(data.len(), true) {
-        return SendResponse::Ready(
-            send.send_complete(headers, data, Some(trailers))
-                .map_err(|_| Status::new(StatusCode::Unavailable, "failed to send gRPC response")),
-        );
-    }
-
-    SendResponse::Pending(Box::pin(async move {
-        send_headers_wait(send, headers, false).await?;
-        for payload in data {
-            send_data_wait(send, payload, false).await?;
-        }
-        send_headers_wait(send, trailers, true).await
-    }))
+    SendResponse::Ready((|| {
+        let headers = match headers {
+            Some(headers) => super::encode_headers(&headers, true)?,
+            None => super::copy_header_bytes(&OK_HEADERS),
+        };
+        let trailers = if trailing_metadata.is_empty() {
+            super::copy_header_bytes(&OK_TRAILERS)
+        } else {
+            super::encode_headers(&response_trailers(None, &trailing_metadata), true)?
+        };
+        send.send_complete_encoded(headers, payload, Some(trailers))
+            .map_err(|_| Status::unavailable("failed to send gRPC response"))
+    })())
 }
 
 fn send_deadline_exceeded(send: &mut H2SendStream) -> Result<(), Status> {
@@ -902,12 +769,12 @@ mod tests {
     use crate::descriptor::Idempotency;
     use crate::protocol::http2::connection::{ConnectionRole, H2Connection};
     use crate::server::{
-        RegisterService, Server, ServerStreamingProstMethod, ServiceRegistryBuilder,
-        UnaryProstMethod,
+        RegisterService, RegisteredMethod, Server, ServerController, ServerStreamingProstMethod,
+        ServiceRegistryBuilder, UnaryProstMethod,
     };
     use crate::transport::TcpTransport;
     use crate::transport::tcp::TcpSocket;
-    use crate::{MethodDescriptor, Request, Response, RpcProtocol};
+    use crate::{IoBufBuilder, MethodDescriptor, Request, Response, RpcProtocol, StaticResource};
 
     static UNARY: MethodDescriptor = MethodDescriptor::new(
         "test.Cancellation",
@@ -925,6 +792,79 @@ mod tests {
 
     #[derive(Clone, PartialEq, prost::Message)]
     struct Empty {}
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct BufferedReply {
+        #[prost(uint32, tag = "1")]
+        sequence: u32,
+    }
+
+    struct BufferedReplies;
+
+    impl RegisterService for BufferedReplies {
+        fn register(self, registry: &mut ServiceRegistryBuilder) {
+            registry.register(&STREAM, self);
+        }
+    }
+
+    impl RegisteredMethod for BufferedReplies {
+        fn start(&self, _controller: ServerController, request: IoBuf) -> ServerCall {
+            let last = if request.is_empty() { 40 } else { 128 };
+            let messages = (1..40)
+                .chain([last])
+                .map(|sequence| {
+                    let mut payload = IoBufBuilder::new();
+                    prost::Message::encode(&BufferedReply { sequence }, &mut payload).unwrap();
+                    payload.finish()
+                })
+                .collect();
+            let mut response = ServerResponse::streaming(messages);
+            response.trailing_metadata.insert("test-trailer", "done".to_owned()).unwrap();
+            ServerCall::new(std::future::ready(response))
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_responses_preserve_message_order_limits_and_trailers() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let server = Server::builder()
+                .rpc_protocols([RpcProtocol::Grpc])
+                .grpc_options(GrpcOptions::default().max_encoding_message_size(2))
+                .add_service(BufferedReplies)
+                .bind("127.0.0.1:0")
+                .await
+                .unwrap();
+            let channel = crate::RpcChannel::grpc(server.local_addr()).build().unwrap();
+            let handle = server.handle();
+            let serving = tokio::spawn(server.serve());
+            let mut stream = channel
+                .server_streaming::<_, BufferedReply>(&STREAM, Request::new(Empty {}))
+                .await
+                .unwrap()
+                .into_inner();
+
+            for sequence in 1..=40 {
+                assert_eq!(stream.message().await.unwrap(), Some(BufferedReply { sequence }));
+            }
+            assert!(stream.message().await.unwrap().is_none());
+            assert_eq!(stream.trailers().unwrap().get("test-trailer"), Some(b"done".as_slice()));
+
+            let error = channel
+                .server_streaming::<_, BufferedReply>(
+                    &STREAM,
+                    Request::new(BufferedReply { sequence: 1 }),
+                )
+                .await
+                .err()
+                .expect("an oversized final message must fail before streaming begins");
+            assert_eq!(error.remote_status().unwrap().code(), StatusCode::ResourceExhausted);
+
+            handle.shutdown();
+            serving.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
 
     struct StartedUnary {
         cancelled: oneshot::Receiver<()>,
@@ -990,11 +930,6 @@ mod tests {
                 ),
             );
         }
-    }
-
-    #[test]
-    fn pooled_call_execution_stays_compact() {
-        assert!(std::mem::size_of::<GrpcCallExecution>() <= 512);
     }
 
     #[tokio::test]

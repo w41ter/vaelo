@@ -165,16 +165,28 @@ impl HpackDecoder {
     }
 
     pub fn decode(&mut self, mut block: IoBuf) -> Result<HeaderBlock, H2Error> {
-        // Only reuse a block which made no table changes. Invalidate on
-        // insert/resize, including before a later field can fail decoding.
-        let mut reusable = block.len() <= 256 && block.chunk().len() == block.len();
-        if reusable
-            && let Some((wire, decoded)) = &self.last
-            && wire.as_ref() == block.chunk()
+        let wire = block.chunk();
+        if wire.len() != block.len() {
+            return self.decode_fields(&mut block).map(|(headers, _)| headers);
+        }
+        let small = wire.len() <= 256;
+        if small
+            && let Some((previous, decoded)) = &self.last
+            && previous.as_ref() == wire
         {
             return Ok(decoded.clone());
         }
-        let original = reusable.then(|| block.clone());
+        let mut cursor = wire;
+        let (headers, reusable) = self.decode_fields(&mut cursor)?;
+        if small && reusable {
+            self.last = Some((Bytes::copy_from_slice(wire), headers.clone()));
+        }
+        Ok(headers)
+    }
+
+    fn decode_fields(&mut self, block: &mut impl Buf) -> Result<(HeaderBlock, bool), H2Error> {
+        // Cache only blocks that did not change the table or use NeverIndexed.
+        let mut reusable = true;
         let mut headers = HeaderBlock::new();
         let mut fields = 0;
         let mut list_size = 0;
@@ -185,12 +197,12 @@ impl HpackDecoder {
             let first = block.chunk()[0];
             let (name, value, indexing) = if first & 0x80 != 0 {
                 can_resize = false;
-                let index = decode_integer(&mut block, 7)?;
+                let index = decode_integer(block, 7)?;
                 let field = self.dynamic_table.get(index)?;
                 (field.name, field.value, HeaderIndexing::Indexed)
             } else if first & 0x40 != 0 {
                 can_resize = false;
-                let field = self.decode_literal(&mut block, 6, HeaderIndexing::Indexed)?;
+                let field = self.decode_literal(block, 6, HeaderIndexing::Indexed)?;
                 self.last = None;
                 reusable = false;
                 self.dynamic_table.insert(field.clone());
@@ -201,7 +213,7 @@ impl HpackDecoder {
                         "HPACK table-size update appears after a header field",
                     ));
                 }
-                let size = decode_integer(&mut block, 5)?;
+                let size = decode_integer(block, 5)?;
                 if size > self.config.max_dynamic_table_size {
                     return Err(compression_error("HPACK dynamic table size exceeds local limit"));
                 }
@@ -217,7 +229,7 @@ impl HpackDecoder {
                 } else {
                     HeaderIndexing::WithoutIndexing
                 };
-                let field = self.decode_literal(&mut block, 4, indexing)?;
+                let field = self.decode_literal(block, 4, indexing)?;
                 (field.name, field.value, field.indexing)
             };
 
@@ -230,15 +242,12 @@ impl HpackDecoder {
             }
             insert_decoded_header(&mut headers, name, value, indexing, &mut regular_seen)?;
         }
-        if reusable && let Some(original) = original {
-            self.last = Some((Bytes::copy_from_slice(original.chunk()), headers.clone()));
-        }
-        Ok(headers)
+        Ok((headers, reusable))
     }
 
     fn decode_literal(
         &self,
-        block: &mut IoBuf,
+        block: &mut impl Buf,
         prefix_bits: u8,
         indexing: HeaderIndexing,
     ) -> Result<HeaderField, H2Error> {
@@ -257,6 +266,14 @@ pub(crate) struct HpackEncoder {
     config: HpackConfig,
     dynamic_table: DynamicTable,
     pending_table_size_update: Option<usize>,
+}
+
+/// An encoded prefix containing only static indices and non-indexing literals.
+#[derive(Clone)]
+pub(crate) struct HeaderPrefix {
+    pub(crate) bytes: Bytes,
+    fields: usize,
+    list_size: usize,
 }
 
 impl HpackEncoder {
@@ -287,14 +304,47 @@ impl HpackEncoder {
         if let Some(size) = self.pending_table_size_update.take() {
             encode_integer(&mut builder, size, 5, 0x20);
         }
-        let mut fields = 0;
-        let mut list_size = 0;
+        self.encode_fields(&mut builder, headers, 0, 0)?;
+        self.finish_block(builder)
+    }
 
+    pub(crate) fn encode_prefix(headers: &HeaderBlock) -> Result<HeaderPrefix, H2Error> {
+        debug_assert!(headers.fields().all(|f| f.indexing != HeaderIndexing::Indexed));
+        let mut encoder = Self::new(HpackConfig::default());
+        let mut builder = IoBufBuilder::new();
+        let (fields, list_size) = encoder.encode_fields(&mut builder, headers, 0, 0)?;
+        let mut block = encoder.finish_block(builder)?;
+        let bytes = block.copy_to_bytes(block.len());
+        Ok(HeaderPrefix { bytes, fields, list_size })
+    }
+
+    pub(crate) fn encode_suffix(
+        prefix: &HeaderPrefix,
+        fields: &HeaderBlock,
+    ) -> Result<IoBuf, H2Error> {
+        let mut encoder = Self::new(HpackConfig::default());
+        let mut builder = IoBufBuilder::new();
+        builder.put_slice(&prefix.bytes);
+        encoder.encode_fields(&mut builder, fields, prefix.fields, prefix.list_size)?;
+        encoder.finish_block(builder)
+    }
+
+    pub(crate) fn has_pending_update(&self) -> bool {
+        self.pending_table_size_update.is_some()
+    }
+
+    fn encode_fields(
+        &mut self,
+        builder: &mut IoBufBuilder,
+        headers: &HeaderBlock,
+        mut fields: usize,
+        mut list_size: usize,
+    ) -> Result<(usize, usize), H2Error> {
         macro_rules! pseudo {
             ($name:literal, $value:expr, $exact:expr, $name_index:expr) => {
                 if let Some(value) = $value {
                     self.encode_field(
-                        &mut builder,
+                        builder,
                         $name.as_bytes(),
                         value,
                         HeaderIndexing::WithoutIndexing,
@@ -312,17 +362,23 @@ impl HpackEncoder {
         pseudo!(":authority", headers.pseudo.authority.as_deref(), no_exact_index, Some(1));
         pseudo!(":path", headers.pseudo.path.as_deref(), path_index, Some(4));
         if let Some(status) = headers.pseudo.status {
-            let status = status.to_string();
-            self.encode_field(
-                &mut builder,
-                b":status",
-                status.as_bytes(),
-                HeaderIndexing::WithoutIndexing,
-                status_index,
-                Some(8),
-            );
+            let length = if let Some(index) = status_index(status) {
+                encode_integer(builder, index, 7, 0x80);
+                3
+            } else {
+                let status = status.to_string();
+                self.encode_field(
+                    builder,
+                    b":status",
+                    status.as_bytes(),
+                    HeaderIndexing::WithoutIndexing,
+                    no_exact_index,
+                    Some(8),
+                );
+                status.len()
+            };
             fields += 1;
-            list_size += 7 + status.len() + 32;
+            list_size += 7 + length + 32;
         }
         pseudo!(":protocol", headers.pseudo.protocol.as_deref(), no_exact_index, None);
 
@@ -331,7 +387,7 @@ impl HpackEncoder {
                 return Err(compression_error("HTTP/2 header name is empty or contains uppercase"));
             }
             self.encode_field(
-                &mut builder,
+                builder,
                 &field.name,
                 &field.value,
                 field.indexing,
@@ -345,6 +401,10 @@ impl HpackEncoder {
         if fields > self.config.max_header_fields || list_size > self.config.max_header_list_size {
             return Err(compression_error("outbound header list exceeds configured limit"));
         }
+        Ok((fields, list_size))
+    }
+
+    fn finish_block(&self, builder: IoBufBuilder) -> Result<IoBuf, H2Error> {
         let output = builder.finish();
         if output.len() > self.config.max_header_block_size {
             return Err(compression_error("outbound HPACK block exceeds configured limit"));
@@ -438,7 +498,7 @@ impl DynamicTable {
     }
 }
 
-fn decode_integer(block: &mut IoBuf, prefix_bits: u8) -> Result<usize, H2Error> {
+fn decode_integer(block: &mut impl Buf, prefix_bits: u8) -> Result<usize, H2Error> {
     if !block.has_remaining() {
         return Err(compression_error("truncated HPACK integer"));
     }
@@ -467,7 +527,7 @@ fn decode_integer(block: &mut IoBuf, prefix_bits: u8) -> Result<usize, H2Error> 
     }
 }
 
-fn decode_string(block: &mut IoBuf) -> Result<Bytes, H2Error> {
+fn decode_string(block: &mut impl Buf) -> Result<Bytes, H2Error> {
     if !block.has_remaining() {
         return Err(compression_error("truncated HPACK string"));
     }
@@ -476,15 +536,19 @@ fn decode_string(block: &mut IoBuf) -> Result<Bytes, H2Error> {
     if length > block.remaining() {
         return Err(compression_error("HPACK string exceeds header block"));
     }
-    let mut encoded = vec![0_u8; length];
-    block.copy_to_slice(&mut encoded);
-    if huffman {
-        let decoded = huffman::decode(&encoded)
-            .ok_or_else(|| compression_error("invalid HPACK Huffman string"))?;
-        Ok(Bytes::from(decoded))
-    } else {
-        Ok(Bytes::from(encoded))
+    let decode_huffman = |input: &[u8]| {
+        huffman::decode(input)
+            .map(Bytes::from)
+            .ok_or_else(|| compression_error("invalid HPACK Huffman string"))
+    };
+    if let Some(input) = block.chunk().get(..length) {
+        let value = if huffman { decode_huffman(input)? } else { Bytes::copy_from_slice(input) };
+        block.advance(length);
+        return Ok(value);
     }
+    let mut encoded = vec![0; length];
+    block.copy_to_slice(&mut encoded);
+    if huffman { decode_huffman(&encoded) } else { Ok(Bytes::from(encoded)) }
 }
 
 fn insert_decoded_header(
@@ -628,9 +692,8 @@ fn encode_integer(builder: &mut IoBufBuilder, mut value: usize, prefix_bits: u8,
 fn encode_string(builder: &mut IoBufBuilder, value: &[u8]) {
     let encoded_len = huffman::encoded_len(value);
     if encoded_len < value.len() {
-        let encoded = huffman::encode(value);
-        encode_integer(builder, encoded.len(), 7, 0x80);
-        builder.put_slice(&encoded);
+        encode_integer(builder, encoded_len, 7, 0x80);
+        huffman::encode_into(value, builder);
     } else {
         encode_integer(builder, value.len(), 7, 0);
         builder.put_slice(value);
@@ -665,15 +728,15 @@ fn path_index(value: &[u8]) -> Option<usize> {
     }
 }
 
-fn status_index(value: &[u8]) -> Option<usize> {
+fn status_index(value: u16) -> Option<usize> {
     match value {
-        b"200" => Some(8),
-        b"204" => Some(9),
-        b"206" => Some(10),
-        b"304" => Some(11),
-        b"400" => Some(12),
-        b"404" => Some(13),
-        b"500" => Some(14),
+        200 => Some(8),
+        204 => Some(9),
+        206 => Some(10),
+        304 => Some(11),
+        400 => Some(12),
+        404 => Some(13),
+        500 => Some(14),
         _ => None,
     }
 }

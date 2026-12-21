@@ -4,6 +4,8 @@
 
 use std::sync::OnceLock;
 
+use bytes::BufMut;
+
 const NONE: u16 = u16::MAX;
 
 #[derive(Clone, Copy)]
@@ -16,70 +18,66 @@ impl Node {
     const EMPTY: Self = Self { next: [NONE; 2], symbol: None };
 }
 
-pub(super) fn decode(input: &[u8]) -> Option<Vec<u8>> {
-    let tree = decode_tree();
-    let mut output = Vec::with_capacity(input.len().saturating_mul(8).div_ceil(5));
-    let mut node = 0_usize;
-    let mut tail = 0_u8;
-    let mut tail_len = 0_u8;
-
-    for byte in input {
-        for shift in (0..8).rev() {
-            let bit = usize::from((byte >> shift) & 1);
-            let next = tree[node].next[bit];
-            if next == NONE {
-                return None;
-            }
-            node = usize::from(next);
-            tail = (tail << 1) | bit as u8;
-            tail_len += 1;
-            if let Some(symbol) = tree[node].symbol {
-                if symbol == 256 {
-                    return None;
-                }
-                output.push(symbol as u8);
-                node = 0;
-                tail = 0;
-                tail_len = 0;
-            }
-        }
-    }
-
-    if tail_len == 0 || (tail_len <= 7 && tail == (1_u8 << tail_len) - 1) {
-        Some(output)
-    } else {
-        None
-    }
+#[derive(Clone, Copy)]
+struct Transition {
+    node: u16,
+    symbol: u16,
 }
 
-pub(super) fn encode(input: &[u8]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(encoded_len(input));
+struct DecodeTable {
+    transitions: Vec<[Transition; 16]>,
+    accepts_padding: Vec<bool>,
+}
+
+pub(super) fn decode(input: &[u8]) -> Option<Vec<u8>> {
+    let table = decode_table();
+    let mut output = Vec::with_capacity(input.len().saturating_mul(8).div_ceil(5));
+    let mut node = 0;
+
+    for &byte in input {
+        for nibble in [byte >> 4, byte & 0x0f] {
+            let step = table.transitions[node][usize::from(nibble)];
+            if step.node == NONE {
+                return None;
+            }
+            if step.symbol != NONE {
+                output.push(step.symbol as u8);
+            }
+            node = usize::from(step.node);
+        }
+    }
+    table.accepts_padding[node].then_some(output)
+}
+
+pub(super) fn encode_into(input: &[u8], output: &mut impl BufMut) {
     let mut accumulator = 0_u64;
     let mut bits = 0_u8;
     for byte in input {
         let (length, code) = CODES[*byte as usize];
         accumulator = (accumulator << length) | u64::from(code);
         bits += length;
-        while bits >= 8 {
-            bits -= 8;
-            output.push((accumulator >> bits) as u8);
-            accumulator &= if bits == 0 { 0 } else { (1_u64 << bits) - 1 };
+        // At most 31 bits are pending before adding a code of at most 30 bits.
+        if bits >= 32 {
+            bits -= 32;
+            output.put_u32((accumulator >> bits) as u32);
+            accumulator &= (1_u64 << bits) - 1;
         }
     }
     if bits != 0 {
-        let padding = 8 - bits;
-        output.push(((accumulator << padding) | ((1_u64 << padding) - 1)) as u8);
+        let bytes = bits.div_ceil(8);
+        let padding = bytes * 8 - bits;
+        let tail = ((accumulator << padding) | ((1_u64 << padding) - 1)).to_be_bytes();
+        output.put_slice(&tail[tail.len() - usize::from(bytes)..]);
     }
-    output
 }
 
 pub(super) fn encoded_len(input: &[u8]) -> usize {
     input.iter().map(|byte| usize::from(CODES[*byte as usize].0)).sum::<usize>().div_ceil(8)
 }
 
-fn decode_tree() -> &'static [Node] {
-    static TREE: OnceLock<Vec<Node>> = OnceLock::new();
-    TREE.get_or_init(|| {
+fn decode_table() -> &'static DecodeTable {
+    static TABLE: OnceLock<DecodeTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
         let mut nodes = vec![Node::EMPTY];
         for (symbol, &(length, code)) in CODES.iter().enumerate() {
             let mut node = 0_usize;
@@ -98,8 +96,39 @@ fn decode_tree() -> &'static [Node] {
             debug_assert!(nodes[node].symbol.is_none());
             nodes[node].symbol = Some(symbol as u16);
         }
-        nodes
+        let transitions = (0..nodes.len())
+            .map(|start| std::array::from_fn(|nibble| transition(&nodes, start, nibble)))
+            .collect();
+        let mut accepts_padding = vec![false; nodes.len()];
+        let mut node = 0;
+        // A valid tail is empty or up to seven leading bits of EOS (all ones).
+        for _ in 0..=7 {
+            accepts_padding[node] = true;
+            node = usize::from(nodes[node].next[1]);
+        }
+        DecodeTable { transitions, accepts_padding }
     })
+}
+
+fn transition(tree: &[Node], start: usize, nibble: usize) -> Transition {
+    let mut node = start as u16;
+    let mut symbol = NONE;
+    for shift in (0..4).rev() {
+        node = tree[usize::from(node)].next[(nibble >> shift) & 1];
+        if node == NONE {
+            break;
+        }
+        if let Some(decoded) = tree[usize::from(node)].symbol {
+            if decoded == 256 {
+                node = NONE;
+                break;
+            }
+            // The shortest code is five bits, so a nibble can emit at most one symbol.
+            symbol = decoded;
+            node = 0;
+        }
+    }
+    Transition { node, symbol }
 }
 
 // (bit length, code), indexed by octet; entry 256 is EOS.
@@ -376,7 +405,10 @@ mod tests {
     #[test]
     fn all_octets_round_trip() {
         let input = (0..=u8::MAX).collect::<Vec<_>>();
-        assert_eq!(decode(&encode(&input)).unwrap(), input);
+        let mut encoded = Vec::new();
+        encode_into(&input, &mut encoded);
+        assert_eq!(encoded.len(), encoded_len(&input));
+        assert_eq!(decode(&encoded).unwrap(), input);
     }
 
     #[test]

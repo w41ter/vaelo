@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::cell::UnsafeCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -21,10 +21,12 @@ use crate::client::recycler::{ClientActivityGuard, ClientConnectionState};
 use crate::foundation::cow_hash_map::CowHashMap;
 use crate::protocol::http2::connection::{
     ConnectionRole, FlowCredit, H2Connection, H2RecvStream, H2SendStream, H2Stream, H2StreamCancel,
-    H2StreamDisposition, H2StreamHandoff, H2UnaryOpen, OpenStreamError, ReceivedEvent,
-    RecvStreamError, SendStreamError,
+    H2StreamDisposition, H2StreamHandoff, H2UnaryOpen, H2UnaryRequest, OpenStreamError,
+    PackedUnary, PendingOpen, ReceivedEvent, RecvStreamError, SendStreamError,
 };
-use crate::protocol::http2::hpack::{HeaderBlock, HeaderField, HeaderIndexing};
+use crate::protocol::http2::hpack::{
+    HeaderBlock, HeaderField, HeaderIndexing, HeaderPrefix, HpackEncoder,
+};
 use crate::request_options::RequestOptions;
 use crate::runtime::profile::ProfileStage;
 use crate::runtime::profile::h2::{Step, Timeline};
@@ -32,7 +34,8 @@ use crate::transport::connection::ConnectionKey;
 use crate::transport::inflight::CallContext;
 use crate::transport::tcp::TcpSocket;
 use crate::{
-    IoBuf, MethodDescriptor, Resource, ResourceId, StaticResource, Status, StatusCode, TcpTransport,
+    Encode, IoBuf, IoBufBuilder, MethodDescriptor, Resource, ResourceId, StaticResource, Status,
+    StatusCode, TcpTransport,
 };
 
 const NULL_ID: u64 = u64::MAX;
@@ -74,7 +77,7 @@ enum GrpcExchangeState {
 struct GrpcUnaryState {
     published_at: Option<Instant>,
     // Only populated while waiting for a connection.
-    pending_send: Option<(IoBuf, IoBuf)>,
+    pending_send: Option<H2UnaryRequest>,
     decoder: MessageStreamDecoder,
     response_headers_seen: bool,
     response: Option<IoBuf>,
@@ -139,16 +142,10 @@ pub(crate) fn close_cached(key: &ConnectionKey) {
 pub(crate) fn submit_unary(
     key: ConnectionKey,
     short_connection: bool,
-    method: &'static MethodDescriptor,
-    options: RequestOptions,
-    payload: IoBuf,
+    send: H2UnaryRequest,
     config: GrpcOptions,
     context: Resource<CallContext>,
 ) -> Result<(), Status> {
-    let prepare_time = TIMELINE.scope(Step::WriteGrpcPrepare);
-    let headers =
-        super::encode_headers(&grpc_request_headers(key.remote, method, &options)?, false)?;
-    drop(prepare_time);
     let lookup_time = TIMELINE.scope(Step::WriteConnectionLookup);
     let (connection, activity) = connection_for(key, short_connection)?;
     drop(lookup_time);
@@ -178,7 +175,7 @@ pub(crate) fn submit_unary(
         })
         .map_err(|_| Status::new(StatusCode::ResourceExhausted, "gRPC call resources exhausted"))?;
     drop(alloc_time);
-    GrpcConnection::submit(connection, exchange, Some((headers, payload)));
+    GrpcConnection::submit(connection, exchange, Some(send));
     Ok(())
 }
 
@@ -315,7 +312,7 @@ impl GrpcConnection {
     fn submit(
         connection: Resource<Self>,
         exchange: Resource<GrpcUnaryExchange>,
-        send: Option<(IoBuf, IoBuf)>,
+        send: Option<H2UnaryRequest>,
     ) {
         let _time = TIMELINE.scope(Step::WriteSubmitQueue);
         if connection.state.load(Ordering::Acquire) == CONNECTION_CONNECTED
@@ -323,10 +320,9 @@ impl GrpcConnection {
             && h2.is_accepting_streams()
         {
             if exchange.context.is_active() {
-                match GrpcUnaryExchange::into_publication(exchange, send).publish(&h2) {
+                match h2.publish_open(GrpcUnaryExchange::into_pending_open(exchange, send)) {
                     Ok(()) => h2.drive_published(),
-                    Err((error, publication)) => {
-                        publication.reject(error);
+                    Err(error) => {
                         if matches!(
                             error,
                             OpenStreamError::ConnectionClosed | OpenStreamError::ConnectionDraining
@@ -501,27 +497,16 @@ impl GrpcConnection {
             let current_id = cursor.exchange.id().as_u64();
             let next = cursor.exchange.take_next();
             let unavailable = if cursor.exchange.context.is_active() {
-                let publication = GrpcUnaryExchange::into_publication(cursor.exchange, None);
-                let result = match publication.publish(&h2) {
-                    Err((OpenStreamError::Busy, publication)) => {
-                        h2.drive_published();
-                        published = false;
-                        publication.publish(&h2)
-                    }
-                    result => result,
-                };
-                match result {
+                let open = GrpcUnaryExchange::into_pending_open(cursor.exchange, None);
+                match h2.publish_open(open) {
                     Ok(()) => {
                         published = true;
                         false
                     }
-                    Err((error, publication)) => {
-                        publication.reject(error);
-                        matches!(
-                            error,
-                            OpenStreamError::ConnectionClosed | OpenStreamError::ConnectionDraining
-                        )
-                    }
+                    Err(error) => matches!(
+                        error,
+                        OpenStreamError::ConnectionClosed | OpenStreamError::ConnectionDraining
+                    ),
                 }
             } else {
                 false
@@ -621,31 +606,6 @@ struct SubmitCursor {
     tail_id: u64,
 }
 
-enum GrpcOpenPublication {
-    Unary(H2UnaryOpen),
-    Handoff(H2StreamHandoff),
-}
-
-impl GrpcOpenPublication {
-    fn publish(self, h2: &H2Connection) -> Result<(), (OpenStreamError, GrpcOpenPublication)> {
-        match self {
-            Self::Unary(open) => {
-                h2.publish_unary(open).map_err(|(error, open)| (error, Self::Unary(open)))
-            }
-            Self::Handoff(handoff) => h2
-                .publish_handoff(handoff)
-                .map_err(|(error, handoff)| (error, Self::Handoff(handoff))),
-        }
-    }
-
-    fn reject(self, error: OpenStreamError) {
-        match self {
-            Self::Unary(open) => open.receiver.reject(error),
-            Self::Handoff(handoff) => handoff.reject(error),
-        }
-    }
-}
-
 impl SubmitCursor {
     fn new(exchange: Resource<GrpcUnaryExchange>) -> Self {
         let tail_id = exchange.id().as_u64();
@@ -654,22 +614,15 @@ impl SubmitCursor {
 }
 
 impl GrpcUnaryExchange {
-    fn into_publication(
-        exchange: Resource<Self>,
-        send: Option<(IoBuf, IoBuf)>,
-    ) -> GrpcOpenPublication {
+    fn into_pending_open(exchange: Resource<Self>, send: Option<H2UnaryRequest>) -> PendingOpen {
         // SAFETY: the submitter owns the exchange until publication.
         if let GrpcExchangeState::Unary(state) = unsafe { &mut *exchange.state.get() } {
             state.published_at = TIMELINE.now();
-            let (headers, body) =
+            let send =
                 send.or_else(|| state.pending_send.take()).expect("unary request published once");
-            GrpcOpenPublication::Unary(H2UnaryOpen {
-                headers,
-                body,
-                receiver: UnaryReceiver(exchange),
-            })
+            PendingOpen::Unary(H2UnaryOpen { request: send, receiver: UnaryReceiver(exchange) })
         } else {
-            GrpcOpenPublication::Handoff(Self::into_handoff(exchange))
+            PendingOpen::Handoff(Self::into_handoff(exchange))
         }
     }
 
@@ -1441,11 +1394,87 @@ fn reverse_published_stack_until(raw_head: u64, stop_id: u64) -> Resource<GrpcUn
     }
 }
 
+struct RequestHeaderPrefix {
+    remote: SocketAddr,
+    method: &'static MethodDescriptor,
+    encoded: HeaderPrefix,
+}
+
+thread_local! {
+    static LAST_REQUEST_PREFIX: RefCell<Option<RequestHeaderPrefix>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn prepare_unary(
+    remote: SocketAddr,
+    method: &'static MethodDescriptor,
+    options: &RequestOptions,
+    request: &impl Encode,
+    config: GrpcOptions,
+) -> Result<H2UnaryRequest, Status> {
+    let prepare_time = TIMELINE.scope(Step::WriteGrpcPrepare);
+    let prefix = LAST_REQUEST_PREFIX.with(|cached| -> Result<HeaderPrefix, Status> {
+        let mut cached = cached.borrow_mut();
+        if let Some(prefix) = cached.as_ref()
+            && prefix.remote == remote
+            && std::ptr::eq(prefix.method, method)
+        {
+            return Ok(prefix.encoded.clone());
+        }
+        let _time = TIMELINE.scope(Step::WriteHpack);
+        let encoded = HpackEncoder::encode_prefix(&grpc_request_base(remote, method))
+            .map_err(|error| Status::internal(error.to_string()))?;
+        *cached = Some(RequestHeaderPrefix { remote, method, encoded: encoded.clone() });
+        Ok(encoded)
+    })?;
+
+    let size = request.encoded_len();
+    let encode = |builder: &mut IoBufBuilder| {
+        let _time = TIMELINE.scope(Step::WriteProtobufEncode);
+        let stage_start = options.sample.start();
+        super::framing::encode_prefix(
+            builder,
+            size,
+            config.max_encoding_message_size,
+            MessageDirection::Request,
+        )?;
+        request.encode_to(builder)?;
+        options.sample.record_elapsed(ProfileStage::ClientPayloadEncode, stage_start);
+        Ok::<_, Status>(())
+    };
+
+    drop(prepare_time);
+    let fixed = options.deadline.is_none() && options.metadata.is_empty();
+    let data_len = size.saturating_add(super::framing::MESSAGE_PREFIX_LEN);
+    if fixed && let Some(packed) = PackedUnary::encode(&prefix.bytes, data_len, None, encode) {
+        return packed.map(H2UnaryRequest::Packed);
+    }
+
+    let mut payload = IoBufBuilder::new();
+    encode(&mut payload)?;
+    let _prepare_time = TIMELINE.scope(Step::WriteGrpcPrepare);
+    let headers = if fixed {
+        super::copy_header_bytes(&prefix.bytes)
+    } else {
+        let _time = TIMELINE.scope(Step::WriteHpack);
+        let mut suffix = HeaderBlock::new();
+        append_request_fields(&mut suffix, options)?;
+        HpackEncoder::encode_suffix(&prefix, &suffix)
+            .map_err(|error| Status::internal(error.to_string()))?
+    };
+    Ok(H2UnaryRequest::Parts { headers, body: payload.finish() })
+}
+
 fn grpc_request_headers(
     remote: SocketAddr,
     method: &MethodDescriptor,
     options: &RequestOptions,
 ) -> Result<HeaderBlock, Status> {
+    let mut headers = grpc_request_base(remote, method);
+    append_request_fields(&mut headers, options)?;
+    Ok(headers)
+}
+
+fn grpc_request_base(remote: SocketAddr, method: &MethodDescriptor) -> HeaderBlock {
     let mut headers = HeaderBlock::new();
     headers.pseudo.method = Some(Bytes::from_static(b"POST"));
     headers.pseudo.scheme = Some(Bytes::from_static(b"http"));
@@ -1462,6 +1491,13 @@ fn grpc_request_headers(
         value: Bytes::from_static(b"trailers"),
         indexing: HeaderIndexing::WithoutIndexing,
     });
+    headers
+}
+
+fn append_request_fields(
+    headers: &mut HeaderBlock,
+    options: &RequestOptions,
+) -> Result<(), Status> {
     if let Some(deadline) = options.deadline {
         headers.push(HeaderField {
             name: Bytes::from_static(b"grpc-timeout"),
@@ -1469,8 +1505,7 @@ fn grpc_request_headers(
             indexing: HeaderIndexing::NeverIndexed,
         });
     }
-    append_metadata(&mut headers, &options.metadata)?;
-    Ok(headers)
+    append_metadata(headers, &options.metadata)
 }
 
 fn grpc_timeout_value(deadline: Instant) -> Bytes {

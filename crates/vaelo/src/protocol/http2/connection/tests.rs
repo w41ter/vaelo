@@ -251,7 +251,6 @@ fn window_update_core(role: ConnectionRole) -> H2WriterCore {
         control_frames: VecDeque::new(),
         batch: WriteBatch::default(),
         write_limit: WRITE_BYTES,
-        packing: None,
         peer_settings: Settings::default(),
         hpack_encoder: HpackEncoder::new(HpackConfig::default()),
         peer_goaway_last_stream_id: None,
@@ -1054,7 +1053,7 @@ async fn unary_direct_send_keeps_trailers_after_flow_control_resume() {
     // Prevent inline ownership so the producer-side representation can be
     // inspected before the connection consumes it.
     connection.writer_owned.store(true, Ordering::Release);
-    send.send_complete(request_headers(), vec![payload(&body)], Some(HeaderBlock::new()))
+    send.send_complete_direct(request_headers(), Some(payload(&body)), Some(HeaderBlock::new()))
         .unwrap_or_else(|_| panic!("direct send failed"));
     assert!(send.shared.outbound.get().is_none());
     assert_ne!(send.shared.state.load(Ordering::Acquire) & STREAM_DIRECT_SEND_PENDING, 0);
@@ -1809,13 +1808,26 @@ async fn producer_can_open_and_pack_streams_while_socket_is_owned() {
         H2Connection::append_frame(&mut core, window_update_frame(0, 1)).unwrap();
         let first = connection.publish_batch(&mut core.batch, false).unwrap();
         for token in 0..STREAMS {
+            let data = [token as u8; 25];
+            let headers = [0x83, 0x87, 0x84];
+            let request = if token % 2 == 0 {
+                H2UnaryRequest::Packed(
+                    PackedUnary::encode(&headers, data.len(), None, |wire| {
+                        wire.put_slice(&data);
+                        Ok::<_, ()>(())
+                    })
+                    .unwrap()
+                    .unwrap(),
+                )
+            } else {
+                H2UnaryRequest::Parts { headers: payload(&headers), body: payload(&data) }
+            };
             assert!(
                 connection
-                    .publish_unary(H2UnaryOpen {
-                        headers: payload(&[0x83, 0x87, 0x84]),
-                        body: payload(&[token as u8; 25]),
+                    .publish_open(PendingOpen::Unary(H2UnaryOpen {
+                        request,
                         receiver: UnaryReceiver::for_test(),
-                    })
+                    }))
                     .is_ok()
             );
         }
@@ -1850,32 +1862,54 @@ async fn producer_can_open_and_pack_streams_while_socket_is_owned() {
 }
 
 #[tokio::test]
-async fn small_direct_send_does_not_pack_across_a_window_stall() {
+async fn prepared_unary_preserves_table_updates_and_flow_control() {
     tokio::time::timeout(Duration::from_secs(2), async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-        let (mut peer, _) = listener.accept().await.unwrap();
-        let socket = TcpSocket::resource_pool()
-            .acquire_with_init(|| TcpSocket::new(TcpTransport::new(client)))
-            .unwrap();
-        let connection = H2Connection::new(ConnectionRole::Client, socket);
-        peer.read_exact(&mut [0; CLIENT_HANDSHAKE_SIZE]).await.unwrap();
-        let settings = Settings { initial_window_size: 4, ..Settings::default() };
-        peer.write_all(&flatten(&frame::encode(settings.frame(false)).unwrap())).await.unwrap();
-        assert_eq!(read_wire_frame(&mut peer).await.header.kind, FrameKind::Settings);
+        for window in [4, 6] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let socket = TcpSocket::resource_pool()
+                .acquire_with_init(|| TcpSocket::new(TcpTransport::new(client)))
+                .unwrap();
+            let connection = H2Connection::new(ConnectionRole::Client, socket);
+            peer.read_exact(&mut [0; CLIENT_HANDSHAKE_SIZE]).await.unwrap();
+            let settings = Settings {
+                initial_window_size: window,
+                header_table_size: 64,
+                ..Settings::default()
+            };
+            peer.write_all(&flatten(&frame::encode(settings.frame(false)).unwrap())).await.unwrap();
+            assert_eq!(read_wire_frame(&mut peer).await.header.kind, FrameKind::Settings);
 
-        let (mut send, _recv) = connection.open_stream().await.unwrap().split();
-        send.send_complete_encoded(payload(&[0x83, 0x87, 0x84]), Some(payload(b"abcdef")), None)
-            .unwrap_or_else(|_| panic!("direct send failed"));
-        assert_eq!(read_wire_frame(&mut peer).await.header.kind, FrameKind::Headers);
-        let first = read_wire_frame(&mut peer).await;
-        assert_eq!(flatten(&first.payload), b"abcd");
-        assert!(!first.header.flags.contains(FrameFlags::END_STREAM));
-        peer.write_all(&flatten(&frame::encode(window_update_frame(1, 2)).unwrap())).await.unwrap();
-        let last = read_wire_frame(&mut peer).await;
-        assert_eq!(flatten(&last.payload), b"ef");
-        assert!(last.header.flags.contains(FrameFlags::END_STREAM));
-        connection.close();
+            let (mut send, _recv) = connection.open_stream().await.unwrap().split();
+            let trailers = &[0, 1, b'x', 1, b'y'];
+            let packed = PackedUnary::encode(&[0x83, 0x87, 0x84], 6, Some(trailers), |wire| {
+                wire.put_slice(b"abcdef");
+                Ok::<_, ()>(())
+            })
+            .unwrap()
+            .unwrap();
+            send.send_direct(H2DirectSend::packed(packed)).unwrap();
+            let headers = read_wire_frame(&mut peer).await;
+            assert_eq!(headers.header.kind, FrameKind::Headers);
+            assert_eq!(flatten(&headers.payload), [0x3f, 0x21, 0x83, 0x87, 0x84]);
+            let first = read_wire_frame(&mut peer).await;
+            assert_eq!(flatten(&first.payload), &b"abcdef"[..window as usize]);
+            assert!(!first.header.flags.contains(FrameFlags::END_STREAM));
+            if window == 4 {
+                peer.write_all(&flatten(&frame::encode(window_update_frame(1, 2)).unwrap()))
+                    .await
+                    .unwrap();
+                let last = read_wire_frame(&mut peer).await;
+                assert_eq!(flatten(&last.payload), b"ef");
+                assert!(!last.header.flags.contains(FrameFlags::END_STREAM));
+            }
+            let end = read_wire_frame(&mut peer).await;
+            assert_eq!(end.header.kind, FrameKind::Headers);
+            assert_eq!(flatten(&end.payload), trailers);
+            assert!(end.header.flags.contains(FrameFlags::END_STREAM));
+            connection.close();
+        }
     })
     .await
     .unwrap();
