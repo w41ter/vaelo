@@ -338,11 +338,11 @@ impl H2Reader {
                 ReaderCommand::LocalOpened(id) => {
                     self.last_local_stream_id = self.last_local_stream_id.max(id)
                 }
-                ReaderCommand::Retire(id) => {
-                    if let Some(stream) = self.streams.remove(&id)
-                        && let Some(deadline) = stream.request.and_then(|req| req.deadline())
-                    {
-                        self.deadlines.remove(&(deadline, id));
+                ReaderCommand::Retire(id) => self.retire_stream(id),
+                #[cfg(feature = "h2-deferred-retire")]
+                ReaderCommand::RetireBatch(ids) => {
+                    for id in ids {
+                        self.retire_stream(id);
                     }
                 }
                 ReaderCommand::Fail(id, error) => self.fail(id, error),
@@ -353,6 +353,14 @@ impl H2Reader {
             }
         }
         closed
+    }
+
+    fn retire_stream(&mut self, id: StreamId) {
+        if let Some(stream) = self.streams.remove(&id)
+            && let Some(deadline) = stream.request.and_then(|req| req.deadline())
+        {
+            self.deadlines.remove(&(deadline, id));
+        }
     }
 
     fn deliver_headers(

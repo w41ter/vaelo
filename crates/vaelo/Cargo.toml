@@ -34,6 +34,8 @@ patched-tokio = []
 # Compile sampled stage, event, and HTTP/2 timeline probes. Off by default so
 # production builds contain no profiling checks or retained probe state.
 profile = []
+# Experiment with deferring server packed-unary stream retirement to reader I/O.
+h2-deferred-retire = []
 
 [dev-dependencies]
 criterion = "0.5"

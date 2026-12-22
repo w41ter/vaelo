@@ -23,6 +23,118 @@ fn hot_stream_state_stays_compact() {
     assert!(std::mem::size_of::<H2StreamShared>() <= 768);
 }
 
+#[cfg(feature = "h2-deferred-retire")]
+#[tokio::test]
+async fn deferred_retire_waits_for_io_or_queue_limit() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let socket = TcpSocket::resource_pool()
+            .acquire_with_init(|| TcpSocket::new(TcpTransport::new(server)))
+            .unwrap();
+        let (connection, reader) = H2Connection::new_server(
+            socket,
+            payload(CLIENT_PREFACE),
+            H2ServerLimits {
+                max_header_size: 32 * 1024,
+                max_body_size: 1024 * 1024,
+                max_concurrent_streams: Some(1),
+                http2: Http2Options::default(),
+            },
+        )
+        .unwrap();
+
+        // Use a private writer core with the reader paused to exercise the watermark.
+        let mut core = window_update_core(ConnectionRole::Server);
+        let mut next_id = (1..).step_by(2);
+        for (batches, streams, packed, failed) in [
+            (RETIRE_BATCH_QUEUE_LIMIT, 1, true, false),
+            (1, RETIRE_BATCH_STREAM_LIMIT, true, false),
+            (1, 1, false, false),
+            (1, 1, true, true),
+        ] {
+            for batch in 1..=batches {
+                for raw in next_id.by_ref().take(streams) {
+                    let id = StreamId::new(raw).unwrap();
+                    let stream = H2Connection::new_stream_shared(
+                        id,
+                        connection.resource_id(),
+                        INITIAL_WINDOW_SIZE as u32,
+                    )
+                    .unwrap();
+                    stream.state.store(STREAM_LOCAL_CLOSED, Ordering::Release);
+                    let send = unsafe { &mut *stream.send.get() };
+                    send.remote_closed = true;
+                    send.packed_send_completed = packed;
+                    send.failed = failed;
+                    core.streams.insert(id, stream);
+                    core.terminal_streams.push_back(id);
+                }
+                connection.reap_terminal_streams(&mut core);
+                assert!(core.streams.is_empty());
+                let notified = std::pin::pin!(connection.reader_notify.notified());
+                let mut context = Context::from_waker(Waker::noop());
+                assert_eq!(notified.poll(&mut context).is_ready(), batch == batches);
+            }
+            assert_eq!(connection.reader_commands.len(), batches);
+            while connection.reader_commands.pop().is_some() {}
+        }
+
+        let reader = tokio::spawn(reader.run());
+        peer.write_all(&flatten(&frame::encode(Settings::default().frame(false)).unwrap()))
+            .await
+            .unwrap();
+        let mut encoder = HpackEncoder::new(HpackConfig::default());
+        let mut previous = None;
+        for id in [1, 3, 5] {
+            let mut headers = request_headers_frame(&mut encoder, id, None);
+            headers.header.flags =
+                FrameFlags::new(FrameFlags::END_HEADERS | FrameFlags::END_STREAM);
+            peer.write_all(&flatten(&frame::encode(headers).unwrap())).await.unwrap();
+            let accepted = H2Connection::read_server_stream(&connection).await.unwrap();
+            assert_eq!(accepted.stream.id().as_u32(), id);
+            if let Some(resource) = previous {
+                assert!(H2StreamShared::resource_pool().get(resource).is_none());
+            }
+            let resource = accepted.stream.shared.id();
+            let cancellation = CancellationToken::new();
+            let (mut send, mut recv) = accepted.stream.split();
+            recv.set_cancellation(cancellation.clone());
+            drop(recv);
+            if id == 3 {
+                peer.write_all(&flatten(&frame::encode(reset_frame(id)).unwrap())).await.unwrap();
+                cancellation.cancelled().await;
+            }
+            let packed = PackedUnary::encode(&[0x88], 1, None, |wire| {
+                wire.put_u8(1);
+                Ok::<_, ()>(())
+            })
+            .unwrap()
+            .unwrap();
+            send.send_direct(H2DirectSend::packed(packed)).unwrap();
+            drop(send);
+            loop {
+                let frame = read_wire_frame(&mut peer).await;
+                if frame.header.stream_id.as_u32() == id
+                    && frame.header.flags.contains(FrameFlags::END_STREAM)
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(connection.reader_commands.len(), 1);
+            assert!(H2StreamShared::resource_pool().get(resource).is_some());
+            previous = Some(resource);
+        }
+        drop(peer);
+        reader.await.unwrap();
+        assert!(H2StreamShared::resource_pool().get(previous.unwrap()).is_none());
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn releasing_next_wire_stream_does_not_publish_duplicates() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
