@@ -1172,7 +1172,7 @@ async fn unary_direct_send_keeps_trailers_after_flow_control_resume() {
     connection.writer_owned.store(true, Ordering::Release);
     send.send_complete_direct(request_headers(), Some(payload(&body)), Some(HeaderBlock::new()))
         .unwrap_or_else(|_| panic!("direct send failed"));
-    assert!(send.shared.outbound.get().is_none());
+    assert!(send.shared.outbound_if_present().is_none());
     assert_ne!(send.shared.state.load(Ordering::Acquire) & STREAM_DIRECT_SEND_PENDING, 0);
     connection.writer_owned.store(false, Ordering::Release);
     H2Connection::try_drive(connection.clone());

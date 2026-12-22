@@ -52,6 +52,8 @@ const STREAM_REMOTE_CLOSED: u8 = 1 << 2;
 const STREAM_FAILED: u8 = 1 << 3;
 const STREAM_WIRE_OPEN: u8 = 1 << 4;
 const STREAM_DIRECT_SEND_PENDING: u8 = 1 << 5;
+const STREAM_CAN_DETACH: u8 = 1 << 6;
+const STREAM_DETACHED: u8 = 1 << 7;
 const SEND_ENDPOINT_DROPPED: u8 = 1 << 0;
 const RECV_ENDPOINT_DROPPED: u8 = 1 << 1;
 
@@ -160,6 +162,8 @@ pub(crate) struct H2Connection {
     state: AtomicU8,
     writer_owned: AtomicBool,
     multiplexed: AtomicBool,
+    detached_unary: AtomicUsize,
+    wait_open_credit: AtomicBool,
     socket_queue: Mutex<SocketQueue>,
     runtime: tokio::runtime::Handle,
     notified: AtomicBool,
@@ -208,7 +212,7 @@ struct H2WriterCore {
 
 enum StreamClose {
     EndpointsDropped(StreamId),
-    Cancel(StreamId),
+    Cancel(StreamId, Option<ResourceId<H2StreamShared>>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -269,6 +273,7 @@ enum WriterMeta {
     Incoming(Frame),
     Outgoing(Frame),
     Reset(StreamId, ErrorCode),
+    ResetDetached(Resource<H2StreamShared>),
     Error(RecvStreamError),
 }
 
@@ -544,18 +549,22 @@ struct H2StreamShared {
     // queue membership separate so owner-side wakeups cannot publish the
     // same stream repeatedly before its first queue entry is consumed.
     ready_queued: AtomicBool,
+    io: OnceLock<Box<StreamIo>>,
+    recv_failure: Mutex<Option<RecvStreamError>>,
+    cancellation: Mutex<Option<CancellationToken>>,
+    recv_consumed: AtomicUsize,
+    recv_window_update_threshold: usize,
+    credit_ready: AtomicBool,
+    send: UnsafeCell<StreamSendState>,
+}
+
+struct StreamIo {
     send_waiting: AtomicBool,
     send_waker: Mutex<Option<Waker>>,
     outbound: OnceLock<Box<ArrayQueue<OutboundItem>>>,
     inbound_slots: Mutex<InboundSlots>,
     inbound_headers: OnceLock<Box<ArrayQueue<ReceivedHeader>>>,
-    recv_failure: Mutex<Option<RecvStreamError>>,
-    cancellation: Mutex<Option<CancellationToken>>,
     recv_waker: Mutex<Option<Waker>>,
-    recv_consumed: AtomicUsize,
-    recv_window_update_threshold: usize,
-    credit_ready: AtomicBool,
-    send: UnsafeCell<StreamSendState>,
 }
 
 // `send` is accessed only while the parent writer ownership flag is held.
@@ -590,6 +599,7 @@ pub(crate) struct H2SendStream {
 pub(crate) struct H2StreamCancel {
     connection: ResourceId<H2Connection>,
     stream_id: StreamId,
+    resource: Option<ResourceId<H2StreamShared>>,
 }
 
 pub(crate) struct H2RecvStream {
@@ -832,6 +842,8 @@ impl H2Connection {
                 state: AtomicU8::new(CONNECTION_OPEN),
                 writer_owned: AtomicBool::new(false),
                 multiplexed: AtomicBool::new(false),
+                detached_unary: AtomicUsize::new(0),
+                wait_open_credit: AtomicBool::new(false),
                 socket_queue: Mutex::new(SocketQueue::new(WRITE_BYTES)),
                 runtime: tokio::runtime::Handle::current(),
                 notified: AtomicBool::new(false),
@@ -1011,7 +1023,7 @@ impl H2Connection {
                     connection.publish_batch(&mut core.batch, matches!(outcome, DriveOutcome::More))
                 }
             };
-            connection.multiplexed.store(core.streams.len() > 1, Ordering::Relaxed);
+            connection.multiplexed.store(connection.active_streams(core) > 1, Ordering::Relaxed);
             (outcome, send)
         };
 
@@ -1071,7 +1083,13 @@ impl H2Connection {
                     if core.streams.contains_key(&stream.id)
                         && stream.state.load(Ordering::Acquire) & STREAM_FAILED == 0
                     {
-                        unsafe { &mut *stream.send.get() }.initial_send = Some(direct);
+                        let send = unsafe { &mut *stream.send.get() };
+                        if core.role == ConnectionRole::Server
+                            && stream.state.load(Ordering::Acquire) & STREAM_REMOTE_CLOSED != 0
+                        {
+                            send.remote_closed = true;
+                        }
+                        send.initial_send = Some(direct);
                         stream.write_ready.store(true, Ordering::Release);
                         Self::queue_ready(core, stream);
                     } else {
@@ -1193,6 +1211,12 @@ impl H2Connection {
                     self.notify_reader(ReaderCommand::Retire(id));
                 }
             }
+            WriterMeta::ResetDetached(stream) => {
+                if stream.state.load(Ordering::Acquire) & STREAM_DETACHED != 0 {
+                    core.control_frames.push_back(Self::reset_frame(stream.id, ErrorCode::Cancel));
+                    self.notify_reader(ReaderCommand::Retire(stream.id));
+                }
+            }
             WriterMeta::Incoming(frame) => match frame.header.kind {
                 FrameKind::Settings => {
                     let previous_window = i64::from(core.peer_settings.initial_window_size);
@@ -1311,7 +1335,10 @@ impl H2Connection {
         // application when a peer sends RST_STREAM solely to stop the opposite
         // request direction.  The completed receive direction wins: clearing
         // its queue here would turn a valid early response into a cancellation.
-        if unsafe { &*stream.send.get() }.remote_closed {
+        if unsafe { &*stream.send.get() }.remote_closed
+            || core.role == ConnectionRole::Server
+                && stream.state.load(Ordering::Acquire) & STREAM_REMOTE_CLOSED != 0
+        {
             return Ok(());
         }
         log::debug!("HTTP/2 stream reset by peer: stream={:?}, error_code={error_code}", stream.id);
@@ -1413,7 +1440,7 @@ impl H2Connection {
             return Ok(drained);
         }
         let limit = core.peer_settings.max_concurrent_streams.unwrap_or(u32::MAX) as usize;
-        while core.streams.len() < limit {
+        while self.active_streams(core) < limit {
             let Some(open) = core.pending_opens.pop_front() else { break };
             if !open.is_active() {
                 continue;
@@ -1447,11 +1474,19 @@ impl H2Connection {
             );
             core.streams.insert(id, stream.clone());
             if let PendingOpen::Unary(H2UnaryOpen { request, mut receiver }) = open {
-                let cancel = H2StreamCancel { connection: stream.connection, stream_id: id };
+                let cancel = H2StreamCancel {
+                    connection: stream.connection,
+                    stream_id: id,
+                    resource: Some(stream.id()),
+                };
                 Timeline::client().point(id.as_u32(), "opened");
                 if receiver.bind(cancel) {
+                    stream.state.fetch_or(STREAM_CAN_DETACH, Ordering::Release);
                     unsafe { &mut *stream.send.get() }.initial_send = Some(request.into_send());
-                    self.notify_reader(ReaderCommand::Register(stream.clone(), Some(receiver)));
+                    // Publish before the request can reach the peer. The reader
+                    // drains registrations before dispatching inbound frames.
+                    self.reader_commands
+                        .push(ReaderCommand::Register(stream.clone(), Some(receiver)));
                     stream.write_ready.store(true, Ordering::Release);
                     // Do not bypass an older ready stream or a missing first
                     // HEADERS. Large/blocked DATA re-enters the normal scheduler.
@@ -1479,7 +1514,36 @@ impl H2Connection {
                 }
             }
         }
+        if !core.pending_opens.is_empty() && core.role == ConnectionRole::Client {
+            // A detached stream can return the last slot before the writer parks.
+            self.wait_open_credit.store(true, Ordering::SeqCst);
+            if self.active_streams(core) < limit {
+                self.wait_open_credit.store(false, Ordering::SeqCst);
+                self.mark_work();
+            }
+        }
         Ok(drained)
+    }
+
+    fn active_streams(&self, core: &H2WriterCore) -> usize {
+        core.streams.len() + self.detached_unary.load(Ordering::SeqCst)
+    }
+
+    // The reader owns completion and the detached stream's concurrency slot.
+    fn release_detached(&self, stream: &H2StreamShared) -> bool {
+        if stream.state.load(Ordering::Acquire) & STREAM_DETACHED == 0 {
+            return false;
+        }
+        stream.state.fetch_and(!STREAM_DETACHED, Ordering::AcqRel);
+        self.detached_unary.fetch_sub(1, Ordering::SeqCst);
+        if self.wait_open_credit.load(Ordering::SeqCst)
+            && self.wait_open_credit.swap(false, Ordering::SeqCst)
+            && self.state.load(Ordering::Acquire) == CONNECTION_OPEN
+        {
+            self.mark_work();
+            self.defer_writer();
+        }
+        true
     }
 
     fn new_stream_shared(
@@ -1514,14 +1578,9 @@ impl H2Connection {
             headers_sent: AtomicBool::new(false),
             write_ready: AtomicBool::new(false),
             ready_queued: AtomicBool::new(false),
-            send_waiting: AtomicBool::new(false),
-            send_waker: Mutex::new(None),
-            outbound: OnceLock::new(),
-            inbound_slots: Mutex::new(InboundSlots::default()),
-            inbound_headers: OnceLock::new(),
+            io: OnceLock::new(),
             recv_failure: Mutex::new(None),
             cancellation: Mutex::new(None),
-            recv_waker: Mutex::new(None),
             recv_consumed: AtomicUsize::new(0),
             recv_window_update_threshold: H2Connection::resource_pool()
                 .get(connection)
@@ -1542,11 +1601,25 @@ impl H2Connection {
     }
 
     fn close_stream(&self, core: &mut H2WriterCore, close: StreamClose) {
-        let (id, endpoints) = match close {
-            StreamClose::EndpointsDropped(id) => (id, true),
-            StreamClose::Cancel(id) => (id, false),
+        let (id, endpoints, detached) = match close {
+            StreamClose::EndpointsDropped(id) => (id, true, None),
+            StreamClose::Cancel(id, detached) => (id, false, detached),
         };
         let Entry::Occupied(entry) = core.streams.entry(id) else {
+            if let Some(stream) = detached.and_then(|id| H2StreamShared::resource_pool().get(id))
+                // Claim the reset against a concurrent receive-side cancellation.
+                && stream
+                    .state
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                        (state & (STREAM_DETACHED | STREAM_FAILED | STREAM_REMOTE_CLOSED)
+                            == STREAM_DETACHED)
+                            .then_some(state | STREAM_FAILED)
+                    })
+                    .is_ok()
+            {
+                core.control_frames.push_back(Self::reset_frame(id, ErrorCode::Cancel));
+                self.fail_stream(&stream, RecvStreamError::Reset(ErrorCode::Cancel as u32));
+            }
             return;
         };
         if endpoints {
@@ -1783,6 +1856,22 @@ impl H2Connection {
         self.mark_direct_headers(core, stream);
         self.mark_local_end(core, stream);
         stream.write_ready.store(false, Ordering::Release);
+        if stream.state.load(Ordering::Acquire) & STREAM_CAN_DETACH != 0 {
+            // Reserve the slot before publishing reader ownership.
+            self.detached_unary.fetch_add(1, Ordering::SeqCst);
+            let detached = stream
+                .state
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                    (state & (STREAM_FAILED | STREAM_REMOTE_CLOSED) == 0)
+                        .then_some(state | STREAM_DETACHED)
+                })
+                .is_ok();
+            if detached {
+                core.streams.remove(&id);
+            } else {
+                self.detached_unary.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
     }
 
     fn drain_stream(
@@ -1791,7 +1880,7 @@ impl H2Connection {
         stream: Resource<H2StreamShared>,
     ) -> Result<(), ()> {
         if stream.state.load(Ordering::Acquire) & STREAM_FAILED != 0 {
-            if let Some(outbound) = stream.outbound.get() {
+            if let Some(outbound) = stream.outbound_if_present() {
                 while outbound.pop().is_some() {}
             }
             unsafe { &mut *stream.send.get() }.initial_send = None;
@@ -1886,7 +1975,9 @@ impl H2Connection {
             self.mark_local_end(core, &stream);
         }
         while core.batch.bytes < core.write_limit {
-            let Some(item) = stream.outbound.get().and_then(|queue| queue.pop()) else { break };
+            let Some(item) = stream.outbound_if_present().and_then(|queue| queue.pop()) else {
+                break;
+            };
             stream.wake_sender();
             match item {
                 OutboundItem::Headers { headers, end_stream } => {
@@ -1916,7 +2007,7 @@ impl H2Connection {
         // SAFETY: stream draining runs under the connection owner.
         unsafe { &mut *stream.send.get() }.flow_blocked = false;
         stream.write_ready.store(false, Ordering::Release);
-        let Some(outbound) = stream.outbound.get() else { return Ok(()) };
+        let Some(outbound) = stream.outbound_if_present() else { return Ok(()) };
         if outbound.is_empty() || stream.write_ready.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
@@ -2092,6 +2183,7 @@ impl H2Connection {
 }
 
 impl H2Stream {
+    #[cfg(test)]
     pub(crate) fn id(&self) -> StreamId {
         self.shared.id
     }
@@ -2151,12 +2243,30 @@ impl Drop for FlowCredit {
 }
 
 impl H2StreamShared {
+    fn io(&self) -> &StreamIo {
+        self.io.get_or_init(|| {
+            Box::new(StreamIo {
+                send_waiting: AtomicBool::new(false),
+                send_waker: Mutex::new(None),
+                outbound: OnceLock::new(),
+                inbound_slots: Mutex::new(InboundSlots::default()),
+                inbound_headers: OnceLock::new(),
+                recv_waker: Mutex::new(None),
+            })
+        })
+    }
+
     fn outbound(&self) -> &ArrayQueue<OutboundItem> {
-        self.outbound.get_or_init(|| Box::new(ArrayQueue::new(OUTBOUND_ITEMS)))
+        self.io().outbound.get_or_init(|| Box::new(ArrayQueue::new(OUTBOUND_ITEMS)))
+    }
+
+    fn outbound_if_present(&self) -> Option<&ArrayQueue<OutboundItem>> {
+        self.io.get()?.outbound.get().map(Box::as_ref)
     }
 
     fn push_inbound(&self, event: ReceivedEvent) -> Result<(), ReceivedEvent> {
-        let mut slots = self.inbound_slots.lock().unwrap();
+        let io = self.io();
+        let mut slots = io.inbound_slots.lock().unwrap();
         match event {
             ReceivedEvent::Headers { headers, end_stream, trailers: true } => {
                 if slots.trailers.is_some() {
@@ -2166,7 +2276,7 @@ impl H2StreamShared {
                 Ok(())
             }
             ReceivedEvent::Headers { headers, end_stream, trailers: false } => {
-                if let Some(queue) = self.inbound_headers.get() {
+                if let Some(queue) = io.inbound_headers.get() {
                     return queue.push(ReceivedHeader { headers, end_stream }).map_err(|header| {
                         ReceivedEvent::Headers {
                             headers: header.headers,
@@ -2179,7 +2289,7 @@ impl H2StreamShared {
                     slots.header = Some(ReceivedHeader { headers, end_stream });
                     return Ok(());
                 }
-                let queue = self
+                let queue = io
                     .inbound_headers
                     .get_or_init(|| Box::new(ArrayQueue::new(INBOUND_HEADER_ITEMS)));
                 queue.push(ReceivedHeader { headers, end_stream }).map_err(|header| {
@@ -2214,7 +2324,8 @@ impl H2StreamShared {
     }
 
     fn pop_inbound(&self) -> Option<ReceivedEvent> {
-        let mut slots = self.inbound_slots.lock().unwrap();
+        let io = self.io.get()?;
+        let mut slots = io.inbound_slots.lock().unwrap();
         if let Some(header) = slots.header.take() {
             return Some(ReceivedEvent::Headers {
                 headers: header.headers,
@@ -2222,7 +2333,7 @@ impl H2StreamShared {
                 trailers: false,
             });
         }
-        if let Some(queue) = self.inbound_headers.get()
+        if let Some(queue) = io.inbound_headers.get()
             && let Some(header) = queue.pop()
         {
             return Some(ReceivedEvent::Headers {
@@ -2248,15 +2359,17 @@ impl H2StreamShared {
     }
 
     fn wake_receiver(&self) {
-        let waker = self.recv_waker.lock().unwrap().take();
+        let Some(io) = self.io.get() else { return };
+        let waker = io.recv_waker.lock().unwrap().take();
         if let Some(waker) = waker {
             waker.wake();
         }
     }
 
     fn wake_sender(&self) {
-        if self.send_waiting.swap(false, Ordering::AcqRel)
-            && let Some(waker) = self.send_waker.lock().unwrap().take()
+        if let Some(io) = self.io.get()
+            && io.send_waiting.swap(false, Ordering::AcqRel)
+            && let Some(waker) = io.send_waker.lock().unwrap().take()
         {
             waker.wake();
         }
@@ -2273,15 +2386,16 @@ impl H2StreamShared {
             *failure = Some(error);
         }
         drop(failure);
-        if let Some(outbound) = self.outbound.get() {
+        let Some(io) = self.io.get() else { return };
+        if let Some(outbound) = io.outbound.get() {
             while outbound.pop().is_some() {}
         }
         self.wake_sender();
-        let mut slots = self.inbound_slots.lock().unwrap();
+        let mut slots = io.inbound_slots.lock().unwrap();
         slots.header = None;
         slots.data = None;
         slots.trailers = None;
-        if let Some(headers) = self.inbound_headers.get() {
+        if let Some(headers) = io.inbound_headers.get() {
             while headers.pop().is_some() {}
         }
         drop(slots);
@@ -2323,7 +2437,11 @@ impl H2SendStream {
     }
 
     pub(crate) fn cancel_handle(&self) -> H2StreamCancel {
-        H2StreamCancel { connection: self.shared.connection, stream_id: self.shared.id }
+        H2StreamCancel {
+            connection: self.shared.connection,
+            stream_id: self.shared.id,
+            resource: None,
+        }
     }
 
     /// Allocation-free fast path for the common request shape: one HEADERS
@@ -2512,13 +2630,13 @@ impl H2SendStream {
             {
                 return Poll::Ready(Ok(()));
             }
-            *self.shared.send_waker.lock().unwrap() = Some(context.waker().clone());
-            self.shared.send_waiting.store(true, Ordering::Release);
+            *self.shared.io().send_waker.lock().unwrap() = Some(context.waker().clone());
+            self.shared.io().send_waiting.store(true, Ordering::Release);
             if self.shared.outbound().is_empty()
                 && self.shared.state.load(Ordering::Acquire) & STREAM_DIRECT_SEND_PENDING == 0
             {
-                self.shared.send_waiting.store(false, Ordering::Release);
-                self.shared.send_waker.lock().unwrap().take();
+                self.shared.io().send_waiting.store(false, Ordering::Release);
+                self.shared.io().send_waker.lock().unwrap().take();
                 continue;
             }
             return Poll::Pending;
@@ -2539,14 +2657,14 @@ impl H2SendStream {
                 Err(error) => return Poll::Ready(Err(error)),
             }
 
-            *self.shared.send_waker.lock().unwrap() = Some(context.waker().clone());
-            self.shared.send_waiting.store(true, Ordering::Release);
+            *self.shared.io().send_waker.lock().unwrap() = Some(context.waker().clone());
+            self.shared.io().send_waiting.store(true, Ordering::Release);
 
             // The consumer may have freed capacity immediately before waiter
             // publication. Recheck after publishing to avoid a lost wakeup.
             if !self.shared.outbound().is_full() {
-                self.shared.send_waiting.store(false, Ordering::Release);
-                self.shared.send_waker.lock().unwrap().take();
+                self.shared.io().send_waiting.store(false, Ordering::Release);
+                self.shared.io().send_waker.lock().unwrap().take();
                 continue;
             }
             return Poll::Pending;
@@ -2567,11 +2685,11 @@ impl H2SendStream {
                 Err(error) => return Poll::Ready(Err(error)),
             }
 
-            *self.shared.send_waker.lock().unwrap() = Some(context.waker().clone());
-            self.shared.send_waiting.store(true, Ordering::Release);
+            *self.shared.io().send_waker.lock().unwrap() = Some(context.waker().clone());
+            self.shared.io().send_waiting.store(true, Ordering::Release);
             if !self.shared.outbound().is_full() {
-                self.shared.send_waiting.store(false, Ordering::Release);
-                self.shared.send_waker.lock().unwrap().take();
+                self.shared.io().send_waiting.store(false, Ordering::Release);
+                self.shared.io().send_waker.lock().unwrap().take();
                 continue;
             }
             return Poll::Pending;
@@ -2588,7 +2706,10 @@ impl H2StreamCancel {
         let Some(connection) = H2Connection::resource_pool().get(self.connection) else {
             return;
         };
-        H2Connection::request_stream_close(connection, StreamClose::Cancel(self.stream_id));
+        H2Connection::request_stream_close(
+            connection,
+            StreamClose::Cancel(self.stream_id, self.resource),
+        );
     }
 }
 
@@ -2645,21 +2766,21 @@ impl Future for RecvEventFuture<'_> {
             return Poll::Ready(Ok(None));
         }
 
-        *shared.recv_waker.lock().unwrap() = Some(context.waker().clone());
+        *shared.io().recv_waker.lock().unwrap() = Some(context.waker().clone());
         if let Some(event) = shared.pop_inbound() {
-            shared.recv_waker.lock().unwrap().take();
+            shared.io().recv_waker.lock().unwrap().take();
             return Poll::Ready(Ok(Some(event)));
         }
         let state = shared.state.load(Ordering::Acquire);
         if state & STREAM_FAILED != 0 {
-            shared.recv_waker.lock().unwrap().take();
+            shared.io().recv_waker.lock().unwrap().take();
             Poll::Ready(Err(shared
                 .recv_failure
                 .lock()
                 .unwrap()
                 .unwrap_or(RecvStreamError::ConnectionClosed)))
         } else if state & STREAM_REMOTE_CLOSED != 0 {
-            shared.recv_waker.lock().unwrap().take();
+            shared.io().recv_waker.lock().unwrap().take();
             match shared.pop_inbound() {
                 Some(event) => Poll::Ready(Ok(Some(event))),
                 None => Poll::Ready(Ok(None)),
