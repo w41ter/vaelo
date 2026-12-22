@@ -339,7 +339,6 @@ impl H2Reader {
                     self.last_local_stream_id = self.last_local_stream_id.max(id)
                 }
                 ReaderCommand::Retire(id) => self.retire_stream(id),
-                #[cfg(feature = "h2-deferred-retire")]
                 ReaderCommand::RetireBatch(ids) => {
                     for id in ids {
                         self.retire_stream(id);

@@ -23,7 +23,6 @@ fn hot_stream_state_stays_compact() {
     assert!(std::mem::size_of::<H2StreamShared>() <= 768);
 }
 
-#[cfg(feature = "h2-deferred-retire")]
 #[tokio::test]
 async fn deferred_retire_waits_for_io_or_queue_limit() {
     tokio::time::timeout(Duration::from_secs(3), async {

@@ -62,9 +62,7 @@ const ACCEPTED_STREAMS: usize = 1024;
 // Bound buffered wire bytes so a connection yields without command/stream
 // quotas.
 const WRITE_BYTES: usize = 256 * 1024;
-#[cfg(feature = "h2-deferred-retire")]
 const RETIRE_BATCH_QUEUE_LIMIT: usize = 8;
-#[cfg(feature = "h2-deferred-retire")]
 const RETIRE_BATCH_STREAM_LIMIT: usize = 128;
 // Bound the extra copy for compact direct sends, including all frame headers.
 const MAX_PACKED_BYTES: usize = 8 * 1024;
@@ -243,7 +241,6 @@ struct StreamSendState {
     flow_blocked: bool,
     remote_closed: bool,
     failed: bool,
-    #[cfg(feature = "h2-deferred-retire")]
     packed_send_completed: bool,
 }
 
@@ -279,7 +276,6 @@ enum ReaderCommand {
     Register(Resource<H2StreamShared>, Option<UnaryReceiver>),
     LocalOpened(u32),
     Retire(StreamId),
-    #[cfg(feature = "h2-deferred-retire")]
     RetireBatch(Vec<StreamId>),
     Fail(StreamId, RecvStreamError),
     Close(RecvStreamError),
@@ -1540,7 +1536,6 @@ impl H2Connection {
                 flow_blocked: false,
                 remote_closed: false,
                 failed: false,
-                #[cfg(feature = "h2-deferred-retire")]
                 packed_send_completed: false,
             }),
         }
@@ -1600,9 +1595,7 @@ impl H2Connection {
     }
 
     fn reap_terminal_streams(&self, core: &mut H2WriterCore) {
-        #[cfg(feature = "h2-deferred-retire")]
         let mut retire_batch = Vec::new();
-        #[cfg(feature = "h2-deferred-retire")]
         let mut notify_batch = false;
         while let Some(id) = core.terminal_streams.pop_front() {
             let Some(stream) = core.streams.get(&id) else { continue };
@@ -1612,10 +1605,8 @@ impl H2Connection {
             if !closed {
                 continue;
             }
-            #[cfg(feature = "h2-deferred-retire")]
             let needs_notify = send.failed || !send.packed_send_completed;
             core.streams.remove(&id);
-            #[cfg(feature = "h2-deferred-retire")]
             if core.role == ConnectionRole::Server {
                 notify_batch |= needs_notify;
                 retire_batch.push(id);
@@ -1623,7 +1614,6 @@ impl H2Connection {
             }
             self.notify_reader(ReaderCommand::Retire(id));
         }
-        #[cfg(feature = "h2-deferred-retire")]
         if !retire_batch.is_empty() {
             // The reader drains commands before processing socket input.
             // Notify for other paths or when the retirement backlog grows.
@@ -1756,10 +1746,7 @@ impl H2Connection {
         core.connection_send_window -= packed.data_len as i64;
         owner.send_window -= packed.data_len as i64;
         owner.flow_blocked = false;
-        #[cfg(feature = "h2-deferred-retire")]
-        {
-            owner.packed_send_completed = core.role == ConnectionRole::Server;
-        }
+        owner.packed_send_completed = core.role == ConnectionRole::Server;
         let id = stream.id;
         let time = core.timeline.scope(Step::WriteFrameEncode);
         let terminal_stream = core.timeline.sampled(id.as_u32()).then_some(id.as_u32());
