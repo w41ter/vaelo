@@ -19,11 +19,14 @@ use super::metadata::{
     metadata_from_headers, validate_metadata,
 };
 use super::{GrpcOptions, GrpcServerOptions, status_from_h2_reset};
+use crate::protocol::http2::H2Error;
 use crate::protocol::http2::connection::{
-    AcceptedStream, FlowCredit, H2DirectSend, H2RecvStream, H2SendStream, PackedUnary,
+    AcceptedStream, FlowCredit, H2DirectSend, H2RecvStream, H2SendStream, H2Stream, PackedUnary,
     ReceivedEvent, RecvStreamError, SendHeadersError,
 };
-use crate::protocol::http2::hpack::{HeaderBlock, HeaderField, HeaderIndexing, HpackEncoder};
+use crate::protocol::http2::hpack::{
+    DeferredHeaders, HeaderBlock, HeaderField, HeaderIndexing, HpackEncoder,
+};
 use crate::runtime::TimeScheduler;
 use crate::runtime::profile::h2::{Step, Timeline};
 use crate::server::{MethodId, ServerCall, ServerReply, ServerRequestContext, ServerResponseBody};
@@ -140,8 +143,25 @@ fn server_recv_status(error: RecvStreamError) -> Status {
     }
 }
 
+pub(crate) enum UnaryHeaders {
+    Decoded(HeaderBlock),
+    Deferred(DeferredHeaders),
+}
+
+impl UnaryHeaders {
+    fn decode(self) -> Result<HeaderBlock, H2Error> {
+        match self {
+            Self::Decoded(headers) => Ok(headers),
+            Self::Deferred(headers) => {
+                let _time = TIMELINE.scope(Step::ReadHpackDeferred);
+                headers.decode()
+            }
+        }
+    }
+}
+
 pub(crate) struct PendingRequest {
-    headers: HeaderBlock,
+    headers: UnaryHeaders,
     method: MethodId,
     context: ServerRequestContext,
     send: H2SendStream,
@@ -151,7 +171,7 @@ pub(crate) struct PendingRequest {
 }
 
 pub(crate) struct ReadyRequest {
-    headers: HeaderBlock,
+    headers: UnaryHeaders,
     method: MethodId,
     context: ServerRequestContext,
     send: H2SendStream,
@@ -165,20 +185,44 @@ impl PendingRequest {
         accepted: AcceptedStream,
         config: GrpcServerOptions,
     ) -> Result<Self, AcceptedStream> {
-        let Ok(method) = resolve_method(services, &accepted.headers) else { return Err(accepted) };
-        if !services
-            .descriptor(method)
-            .is_some_and(|descriptor| descriptor.kind == MethodKind::Unary)
-        {
-            return Err(accepted);
-        }
-        let Ok(context) = request_context(remote_addr, &accepted.headers) else {
+        let Some((method, context)) = Self::resolve(remote_addr, services, &accepted.headers)
+        else {
             return Err(accepted);
         };
         let AcceptedStream { stream, headers, end_stream } = accepted;
+        Ok(Self::from_stream(
+            stream,
+            UnaryHeaders::Decoded(headers),
+            method,
+            context,
+            end_stream,
+            config,
+        ))
+    }
+
+    pub(crate) fn resolve(
+        remote_addr: SocketAddr,
+        services: &ServiceRegistry,
+        headers: &HeaderBlock,
+    ) -> Option<(MethodId, ServerRequestContext)> {
+        let method = resolve_method(services, headers).ok()?;
+        if services.descriptor(method)?.kind != MethodKind::Unary {
+            return None;
+        }
+        Some((method, request_context(remote_addr, headers).ok()?))
+    }
+
+    pub(crate) fn from_stream(
+        stream: H2Stream,
+        headers: UnaryHeaders,
+        method: MethodId,
+        context: ServerRequestContext,
+        end_stream: bool,
+        config: GrpcServerOptions,
+    ) -> Self {
         let (send, mut recv) = stream.split();
         recv.set_cancellation(context.cancellation.clone());
-        Ok(Self {
+        Self {
             headers,
             method,
             context,
@@ -189,7 +233,11 @@ impl PendingRequest {
             ),
             terminal: end_stream,
             message: None,
-        })
+        }
+    }
+
+    pub(crate) fn validate_headers(self) -> Result<(), H2Error> {
+        self.headers.decode().map(drop)
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {
@@ -334,6 +382,13 @@ pub(crate) async fn handle_unary_request(
     config: GrpcServerOptions,
 ) -> Result<(), Status> {
     let ReadyRequest { headers, method, mut context, mut send, mut message } = request;
+    let headers = match headers.decode() {
+        Ok(headers) => headers,
+        Err(error) => {
+            send.fail_compression();
+            return Err(Status::internal(error.to_string()));
+        }
+    };
     {
         let _time = TIMELINE.scope(Step::ReadMetadata);
         match metadata_from_headers(&headers) {
@@ -1042,6 +1097,81 @@ mod tests {
                 handle.shutdown();
                 serving.await.unwrap().unwrap();
             }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn deferred_hpack_errors_close_the_connection_on_end_or_reset() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn frame(wire: &mut Vec<u8>, kind: u8, flags: u8, id: u32, payload: &[u8]) {
+            wire.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+            wire.extend_from_slice(&[kind, flags]);
+            wire.extend_from_slice(&id.to_be_bytes());
+            wire.extend_from_slice(payload);
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (polls, mut calls) = mpsc::unbounded_channel();
+            let server = Server::builder()
+                .rpc_protocols([RpcProtocol::Grpc])
+                .add_service(InlineUnaryService {
+                    calls: AtomicUsize::new(0),
+                    polls,
+                    release: Arc::new(Notify::new()),
+                })
+                .bind("127.0.0.1:0")
+                .await
+                .unwrap();
+            let address = server.local_addr();
+            let handle = server.handle();
+            let serving = tokio::spawn(server.serve());
+            for reset in [false, true] {
+                let mut socket = TcpStream::connect(address).await.unwrap();
+                let mut wire = crate::protocol::http2::CLIENT_PREFACE.to_vec();
+                frame(&mut wire, 4, 0, 0, &[]);
+                let mut headers = vec![0x83, 0x86, 0x04, UNARY_PATH.len() as u8];
+                headers.extend_from_slice(UNARY_PATH);
+                headers.extend_from_slice(&[0x0f, 0x10, 16]);
+                headers.extend_from_slice(b"application/grpc");
+                headers.extend_from_slice(b"\0\x02te\x08trailers");
+                // Structurally valid literal. Its value contains Huffman EOS.
+                headers.extend_from_slice(&[0, 1, b'x', 0x84, 0xff, 0xff, 0xff, 0xff]);
+                let split = headers.len() - 2;
+                frame(&mut wire, 1, 0, 1, &headers[..split]);
+                frame(&mut wire, 9, 4, 1, &headers[split..]);
+                frame(&mut wire, 6, 0, 0, b"sentinel");
+                socket.write_all(&wire).await.unwrap();
+
+                loop {
+                    let mut header = [0; 9];
+                    socket.read_exact(&mut header).await.unwrap();
+                    let len = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+                    let mut payload = vec![0; len as usize];
+                    socket.read_exact(&mut payload).await.unwrap();
+                    if header[3] == 6 && header[4] == 1 {
+                        assert_eq!(payload, b"sentinel");
+                        break;
+                    }
+                }
+                wire.clear();
+                if reset {
+                    frame(&mut wire, 3, 0, 1, &[0, 0, 0, 8]);
+                } else {
+                    frame(&mut wire, 0, 1, 1, &[0; 5]);
+                }
+                socket.write_all(&wire).await.unwrap();
+                let mut remaining = Vec::new();
+                match socket.read_to_end(&mut remaining).await {
+                    Ok(_) => {}
+                    Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset),
+                }
+                assert!(calls.try_recv().is_err());
+            }
+            handle.shutdown();
+            serving.await.unwrap().unwrap();
         })
         .await
         .unwrap();

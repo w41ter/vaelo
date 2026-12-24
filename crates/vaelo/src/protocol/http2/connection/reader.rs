@@ -140,7 +140,8 @@ impl H2Reader {
                 self.drain_receive_credits();
             }
             self.expire(None);
-            if self.read_ready
+            if self.error.is_none()
+                && self.read_ready
                 && let Err(error) = self.read_available()
             {
                 self.error = Some(error);
@@ -205,12 +206,23 @@ impl H2Reader {
                 break;
             }
             self.deadlines.pop_first();
-            if let Some(mut request) = self.streams.get_mut(&id).and_then(|s| s.request.take())
-                && failed != Some(deadline)
-                && let Some(Some(message)) = request.take_ready()
-            {
-                self.session.as_ref().unwrap().dispatch_unary(request.finish(message));
+            if let Some(mut request) = self.streams.get_mut(&id).and_then(|s| s.request.take()) {
+                if failed != Some(deadline)
+                    && let Some(Some(message)) = request.take_ready()
+                {
+                    self.session.as_ref().unwrap().dispatch_unary(request.finish(message));
+                } else {
+                    self.validate_discarded_request(*request);
+                }
             }
+        }
+    }
+
+    fn validate_discarded_request(&mut self, request: PendingRequest) {
+        if request.validate_headers().is_err() && self.error.is_none() {
+            let error = RecvStreamError::CompressionError;
+            self.error = Some(error);
+            self.publish(WriterMeta::Error(error));
         }
     }
 
@@ -251,35 +263,19 @@ impl H2Reader {
                 }
                 if let Some(message) = message {
                     self.session.as_ref().unwrap().dispatch_unary(request.finish(message));
+                } else {
+                    self.validate_discarded_request(*request);
                 }
             }
         } else if let Some(receiver) = stream.receiver.as_mut() {
             if end {
                 stream.shared.state.fetch_or(STREAM_REMOTE_CLOSED, Ordering::AcqRel);
             }
-            match receiver.receive(event) {
-                H2StreamDisposition::Continue => {}
-                H2StreamDisposition::Complete => {
-                    Timeline::client().point(id.as_u32(), "completed");
-                    stream.receiver.take();
-                    if self.connection.release_detached(&stream.shared) {
-                        self.streams.remove(&id);
-                    }
-                }
-                H2StreamDisposition::Cancel => {
-                    stream.receiver.take();
-                    stream.failed = true;
-                    let state = stream.shared.state.fetch_or(STREAM_FAILED, Ordering::AcqRel);
-                    if state & STREAM_DETACHED == 0 {
-                        self.publish(WriterMeta::Reset(id, ErrorCode::Cancel));
-                    } else if end {
-                        self.retire_stream(id);
-                    } else if state & STREAM_FAILED == 0 {
-                        self.connection.commands.push(ConnectionCommand::Read(
-                            WriterMeta::ResetDetached(stream.shared.clone()),
-                        ));
-                    }
-                }
+            let disposition = receiver.receive(event);
+            if !matches!(disposition, H2StreamDisposition::Continue)
+                && Self::finish_client_delivery(&self.connection, stream, disposition, end)
+            {
+                self.streams.remove(&id);
             }
         } else {
             match stream.shared.push_inbound(event) {
@@ -294,6 +290,41 @@ impl H2Reader {
                     stream.failed = true;
                     self.publish(WriterMeta::Reset(id, ErrorCode::EnhanceYourCalm));
                 }
+            }
+        }
+    }
+
+    fn finish_client_delivery(
+        connection: &Resource<H2Connection>,
+        stream: &mut RecvStreamState,
+        disposition: H2StreamDisposition,
+        end: bool,
+    ) -> bool {
+        let id = stream.shared.id;
+        match disposition {
+            H2StreamDisposition::Continue => false,
+            H2StreamDisposition::Complete => {
+                Timeline::client().point(id.as_u32(), "completed");
+                stream.receiver.take();
+                connection.release_detached(&stream.shared)
+            }
+            H2StreamDisposition::Cancel => {
+                stream.receiver.take();
+                stream.failed = true;
+                let state = stream.shared.state.fetch_or(STREAM_FAILED, Ordering::AcqRel);
+                if state & STREAM_DETACHED == 0 {
+                    connection
+                        .commands
+                        .push(ConnectionCommand::Read(WriterMeta::Reset(id, ErrorCode::Cancel)));
+                } else if end {
+                    connection.release_detached(&stream.shared);
+                    return true;
+                } else if state & STREAM_FAILED == 0 {
+                    connection.commands.push(ConnectionCommand::Read(WriterMeta::ResetDetached(
+                        stream.shared.clone(),
+                    )));
+                }
+                false
             }
         }
     }
@@ -339,9 +370,141 @@ impl H2Reader {
         if self.role == ConnectionRole::Client {
             self.connection.release_detached(&stream.shared);
         }
-        if let Some(deadline) = stream.request.and_then(|req| req.deadline()) {
-            self.deadlines.remove(&(deadline, id));
+        if let Some(request) = stream.request {
+            if let Some(deadline) = request.deadline() {
+                self.deadlines.remove(&(deadline, id));
+            }
+            self.validate_discarded_request(*request);
         }
+    }
+
+    fn install_unary(
+        session: &Resource<ServerSession>,
+        recv: &mut RecvStreamState,
+        deadlines: &mut BTreeSet<(Instant, StreamId)>,
+        mut request: PendingRequest,
+    ) -> Result<(), RecvStreamError> {
+        recv.unary_server = true;
+        match request.take_ready() {
+            Some(Some(message)) => session.dispatch_unary(request.finish(message)),
+            Some(None) => {
+                request.validate_headers().map_err(|_| RecvStreamError::CompressionError)?
+            }
+            None => {
+                if let Some(deadline) = request.deadline() {
+                    deadlines.insert((deadline, recv.shared.id));
+                }
+                recv.request = Some(Box::new(request));
+            }
+        }
+        Ok(())
+    }
+
+    // Keep wire-order HPACK changes in the synchronous decoder. Only a block
+    // that can use the existing unary handoff moves past this point.
+    fn try_defer_unary_headers(
+        &mut self,
+        id: StreamId,
+        block: IoBuf,
+        end_stream: bool,
+    ) -> Result<Option<IoBuf>, RecvStreamError> {
+        let Some(session) = &self.session else { return Ok(Some(block)) };
+        let Some(recv) = self.streams.get_mut(&id) else {
+            return Err(RecvStreamError::ProtocolError);
+        };
+        if recv.headers_received || recv.accepted {
+            return Ok(Some(block));
+        }
+        let inspected = {
+            let _time = self.timeline.scope(Step::ReadHpackScan);
+            self.hpack_decoder.inspect(&block).map_err(|_| RecvStreamError::CompressionError)?
+        };
+        let Some(inspected) = inspected else { return Ok(Some(block)) };
+        if !Self::valid_request_headers(&inspected.early) {
+            return Ok(Some(block));
+        }
+        let Some(route) = session.resolve_unary(&inspected.early) else {
+            return Ok(Some(block));
+        };
+        let deferred = match self.hpack_decoder.try_defer(block, inspected) {
+            Ok(deferred) => deferred,
+            Err(block) => return Ok(Some(block)),
+        };
+
+        recv.headers_received = true;
+        recv.accepted = true;
+        if end_stream {
+            recv.remote_closed = true;
+            if recv.shared.state.load(Ordering::Acquire) & STREAM_DETACHED == 0 {
+                self.connection.commands.push(ConnectionCommand::Read(WriterMeta::PeerEnd(id)));
+            }
+            recv.shared.state.fetch_or(STREAM_REMOTE_CLOSED, Ordering::AcqRel);
+            self.timeline.point(id.as_u32(), "decoded");
+        }
+        let stream = H2Stream {
+            shared: recv.shared.clone(),
+            connection: self.connection.clone(),
+            split: false,
+        };
+        let request = session.accept_deferred_unary(stream, deferred, route, end_stream);
+        Self::install_unary(session, recv, &mut self.deadlines, request)?;
+        Ok(None)
+    }
+
+    fn try_defer_client_headers(
+        &mut self,
+        id: StreamId,
+        block: IoBuf,
+        end_stream: bool,
+    ) -> Result<Option<IoBuf>, RecvStreamError> {
+        let Some(recv) = self.streams.get_mut(&id) else {
+            return Ok(Some(block));
+        };
+        let Some(receiver) = recv.receiver.as_mut() else {
+            return Ok(Some(block));
+        };
+        let trailers = recv.headers_received;
+        // Keep informational responses, trailers-only responses, and errors
+        // on the complete decoder so their current status handling applies.
+        if trailers != end_stream || !receiver.is_active() {
+            return Ok(Some(block));
+        }
+        let inspected = {
+            let _time = self.timeline.scope(Step::ReadHpackScan);
+            self.hpack_decoder.inspect(&block).map_err(|_| RecvStreamError::CompressionError)?
+        };
+        let Some(inspected) = inspected else { return Ok(Some(block)) };
+        if !UnaryReceiver::can_defer_headers(&inspected.early, trailers) {
+            return Ok(Some(block));
+        }
+        let deferred = match self.hpack_decoder.try_defer(block, inspected) {
+            Ok(deferred) => deferred,
+            Err(block) => return Ok(Some(block)),
+        };
+        recv.headers_received = true;
+        self.timeline.point(id.as_u32(), "deliver");
+        if end_stream {
+            self.timeline.point(id.as_u32(), "decoded");
+            recv.remote_closed = true;
+            if recv.shared.state.fetch_or(STREAM_REMOTE_CLOSED, Ordering::AcqRel) & STREAM_DETACHED
+                == 0
+            {
+                self.connection.commands.push(ConnectionCommand::Read(WriterMeta::PeerEnd(id)));
+            }
+        }
+        let disposition =
+            receiver.receive_deferred(deferred, trailers, self.connection.resource_id());
+        if Self::finish_client_delivery(&self.connection, recv, disposition, end_stream) {
+            self.streams.remove(&id);
+        }
+        Ok(None)
+    }
+
+    fn valid_request_headers(headers: &HeaderBlock) -> bool {
+        headers.pseudo.status.is_none()
+            && headers.pseudo.method.is_some()
+            && headers.pseudo.scheme.is_some()
+            && headers.pseudo.path.is_some()
     }
 
     fn deliver_headers(
@@ -350,24 +513,34 @@ impl H2Reader {
         block: IoBuf,
         end_stream: bool,
     ) -> Result<(), RecvStreamError> {
-        let headers = {
-            let _time = self.timeline.scope(Step::ReadHpack);
-            // This exact block contains only the public success status and
-            // neither reads nor changes any entries in the dynamic table.
-            let fixed = self.role == ConnectionRole::Client
-                && end_stream
-                && block.chunk().len() == block.len()
-                && block.chunk() == crate::protocol::grpc::server::ok_trailers_bytes();
-            if fixed && let Some(trailers) = &self.grpc_ok_trailers {
-                trailers.clone()
-            } else {
-                let headers =
-                    self.hpack_decoder.decode(block).map_err(|_| RecvStreamError::ProtocolError)?;
-                if fixed {
-                    self.grpc_ok_trailers = Some(headers.clone());
+        // The fixed success trailers are independent of the dynamic table
+        // and have their own cache alongside the ordinary exact-block cache.
+        let fixed = self.role == ConnectionRole::Client
+            && end_stream
+            && block.chunk().len() == block.len()
+            && block.chunk() == crate::protocol::grpc::server::ok_trailers_bytes();
+        let cached = {
+            let _time = self.timeline.scope(Step::ReadHpackCache);
+            if fixed { self.grpc_ok_trailers.clone() } else { self.hpack_decoder.cached(&block) }
+        };
+        let headers = if let Some(headers) = cached {
+            headers
+        } else {
+            let block = match self.role {
+                ConnectionRole::Server => self.try_defer_unary_headers(id, block, end_stream)?,
+                ConnectionRole::Client if !fixed => {
+                    self.try_defer_client_headers(id, block, end_stream)?
                 }
-                headers
+                ConnectionRole::Client => Some(block),
+            };
+            let Some(block) = block else { return Ok(()) };
+            let _time = self.timeline.scope(Step::ReadHpack);
+            let headers =
+                self.hpack_decoder.decode(block).map_err(|_| RecvStreamError::CompressionError)?;
+            if fixed {
+                self.grpc_ok_trailers = Some(headers.clone());
             }
+            headers
         };
         let Some(recv) = self.streams.get_mut(&id) else {
             return Err(RecvStreamError::ProtocolError);
@@ -408,11 +581,7 @@ impl H2Reader {
                     }
                 }
                 ConnectionRole::Server => {
-                    if headers.pseudo.status.is_some()
-                        || headers.pseudo.method.is_none()
-                        || headers.pseudo.scheme.is_none()
-                        || headers.pseudo.path.is_none()
-                    {
+                    if !Self::valid_request_headers(&headers) {
                         return Err(RecvStreamError::ProtocolError);
                     }
                     let grpc = headers.fields().any(|field| {
@@ -449,18 +618,8 @@ impl H2Reader {
                 recv.shared.state.fetch_or(STREAM_REMOTE_CLOSED, Ordering::AcqRel);
             }
             if let Some(session) = &self.session {
-                if let Some(mut request) = session.accept(accepted) {
-                    recv.unary_server = true;
-                    if let Some(message) = request.take_ready() {
-                        if let Some(message) = message {
-                            session.dispatch_unary(request.finish(message));
-                        }
-                    } else {
-                        if let Some(deadline) = request.deadline() {
-                            self.deadlines.insert((deadline, id));
-                        }
-                        recv.request = Some(Box::new(request));
-                    }
+                if let Some(request) = session.accept(accepted) {
+                    Self::install_unary(session, recv, &mut self.deadlines, request)?;
                 }
             } else {
                 #[cfg(test)]
@@ -486,6 +645,9 @@ impl H2Reader {
         self.read_ready = false;
         let mut frames = 0;
         self.decode_frames(&mut frames)?;
+        if self.error.is_some() {
+            return Ok(());
+        }
         let result = {
             let reserve_time = self.timeline.scope(Step::ReadReserve);
             let mut reservation = self.input.reserve::<READV_SLICES>();
@@ -552,6 +714,9 @@ impl H2Reader {
             }
             drop(handle_time);
             *frames += 1;
+            if self.error.is_some() {
+                break;
+            }
         }
         Ok(())
     }
@@ -731,12 +896,16 @@ impl H2Reader {
     }
 
     fn fail(&mut self, id: StreamId, error: RecvStreamError) {
+        let mut discarded = None;
         if let Some(stream) = self.streams.get_mut(&id) {
             if !stream.failed {
                 stream.failed = true;
                 stream.shared.fail_receiver(error);
-                if let Some(deadline) = stream.request.take().and_then(|req| req.deadline()) {
-                    self.deadlines.remove(&(deadline, id));
+                if let Some(request) = stream.request.take() {
+                    if let Some(deadline) = request.deadline() {
+                        self.deadlines.remove(&(deadline, id));
+                    }
+                    discarded = Some(request);
                 }
                 if let Some(receiver) = stream.receiver.take() {
                     receiver.fail(error);
@@ -745,6 +914,9 @@ impl H2Reader {
             if self.connection.release_detached(&stream.shared) {
                 self.streams.remove(&id);
             }
+        }
+        if let Some(request) = discarded {
+            self.validate_discarded_request(*request);
         }
     }
 
@@ -987,7 +1159,7 @@ impl H2Reader {
         }
         let block = frame.payload.split_to(frame.payload.remaining() - padding);
         if frame.header.flags.contains(FrameFlags::END_HEADERS) {
-            self.hpack_decoder.decode(block).map_err(|_| RecvStreamError::ProtocolError)?;
+            self.hpack_decoder.decode(block).map_err(|_| RecvStreamError::CompressionError)?;
         } else {
             if block.len() > self.hpack_decoder.max_header_block_size() {
                 return Err(RecvStreamError::ProtocolError);
@@ -1015,7 +1187,7 @@ impl H2Reader {
                 self.hpack_decoder
                     .decode(continuation.block)
                     .map(|_| ())
-                    .map_err(|_| RecvStreamError::ProtocolError)
+                    .map_err(|_| RecvStreamError::CompressionError)
             } else {
                 self.deliver_headers(
                     continuation.stream_id,

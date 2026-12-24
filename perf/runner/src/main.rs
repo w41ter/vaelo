@@ -452,7 +452,12 @@ fn run_server_mode(config: Config) -> Result<(), Box<dyn Error>> {
     println!("server workers: {}", config.server_workers);
     println!("profile sample: {}", config.profile_sample);
     println!("coalesce small frames: {}", config.coalesce_small_frames);
-    run_foreground_server(&config)
+    vaelo::__private::profile::h2::begin(config.profile_sample);
+    let result = run_foreground_server(&config);
+    vaelo::__private::profile::h2::end();
+    result?;
+    print_profile_summary();
+    Ok(())
 }
 
 fn configure_profile(config: &Config) {
@@ -971,7 +976,6 @@ fn run_foreground_server(config: &Config) -> Result<(), Box<dyn Error>> {
                     let _ = tokio::signal::ctrl_c().await;
                 })
                 .await?;
-            print_profile_summary();
             return Ok::<(), Box<dyn Error>>(());
         }
         if config.protocol == ProtocolChoice::Tonic {
@@ -1001,7 +1005,6 @@ fn run_foreground_server(config: &Config) -> Result<(), Box<dyn Error>> {
         println!("server: {}", listener.local_addr());
         tokio::signal::ctrl_c().await?;
         server.shutdown();
-        print_profile_summary();
         Ok::<(), Box<dyn Error>>(())
     })
 }

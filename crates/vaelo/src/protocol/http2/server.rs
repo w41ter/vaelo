@@ -9,14 +9,16 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 
 use super::Http2Protocol;
-use super::connection::{AcceptedStream, H2Connection, H2RecvStream, H2SendStream, H2ServerLimits};
-use super::hpack::{HeaderBlock, HeaderField, HeaderIndexing};
+use super::connection::{
+    AcceptedStream, H2Connection, H2RecvStream, H2SendStream, H2ServerLimits, H2Stream,
+};
+use super::hpack::{DeferredHeaders, HeaderBlock, HeaderField, HeaderIndexing};
 use crate::error::{Error, Result};
 use crate::http::{Frame as HttpFrame, Incoming, SizeHint};
-use crate::protocol::grpc::server::PendingRequest;
+use crate::protocol::grpc::server::{PendingRequest, UnaryHeaders};
 use crate::runtime::profile::h2::{Step, Timeline};
-use crate::server::ServerSessionContext;
 use crate::server::http::{HttpResponse, dispatch};
+use crate::server::{MethodId, ServerRequestContext, ServerSessionContext};
 use crate::transport::tcp::TcpConnection;
 use crate::{IoBuf, Resource, StaticResource};
 
@@ -99,6 +101,34 @@ impl ServerSession {
             remote_addr,
         );
         None
+    }
+
+    pub(super) fn resolve_unary(
+        &self,
+        headers: &HeaderBlock,
+    ) -> Option<(MethodId, ServerRequestContext)> {
+        if !is_grpc(headers) {
+            return None;
+        }
+        let _time = Timeline::server().scope(Step::ReadRoute);
+        PendingRequest::resolve(*self.connection.remote_addr(), &self.context.services, headers)
+    }
+
+    pub(super) fn accept_deferred_unary(
+        &self,
+        stream: H2Stream,
+        headers: DeferredHeaders,
+        route: (MethodId, ServerRequestContext),
+        end_stream: bool,
+    ) -> PendingRequest {
+        PendingRequest::from_stream(
+            stream,
+            UnaryHeaders::Deferred(headers),
+            route.0,
+            route.1,
+            end_stream,
+            self.context.grpc_options,
+        )
     }
 
     pub(super) fn dispatch_unary(

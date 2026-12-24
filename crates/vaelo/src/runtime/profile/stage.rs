@@ -11,7 +11,7 @@ use super::types::{ProfileEvent, ProfileEventSnapshot, ProfileStage, ProfileStag
 use crate::runtime::variables::{self, Counter, Gauge, LatencyRecorder, MaxRecorder};
 
 const STAGE_COUNT: usize = 22;
-const EVENT_COUNT: usize = 36;
+const EVENT_COUNT: usize = 40;
 
 const STAGES: [ProfileStage; STAGE_COUNT] = [
     ProfileStage::ClientPayloadEncode,
@@ -75,6 +75,10 @@ const EVENTS: [ProfileEvent; EVENT_COUNT] = [
     ProfileEvent::H2MixedWrite,
     ProfileEvent::H2FlowBlocked,
     ProfileEvent::H2FlowResumed,
+    ProfileEvent::H2HpackCacheHit,
+    ProfileEvent::H2HpackDeferred,
+    ProfileEvent::H2HpackTableCopy,
+    ProfileEvent::H2HpackBudgetFallback,
 ];
 
 impl ProfileStage {
@@ -145,6 +149,10 @@ impl ProfileEvent {
             Self::H2MixedWrite => "h2.mixed_write",
             Self::H2FlowBlocked => "h2.flow_blocked",
             Self::H2FlowResumed => "h2.flow_resumed",
+            Self::H2HpackCacheHit => "h2.hpack_cache_hit",
+            Self::H2HpackDeferred => "h2.hpack_deferred",
+            Self::H2HpackTableCopy => "h2.hpack_table_copy",
+            Self::H2HpackBudgetFallback => "h2.hpack_budget_fallback",
         }
     }
 }

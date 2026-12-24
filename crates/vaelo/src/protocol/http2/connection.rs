@@ -645,6 +645,7 @@ pub(crate) enum RecvStreamError {
     ConnectionClosed,
     ResourceExhausted,
     ProtocolError,
+    CompressionError,
     Reset(u32),
     UnprocessedByPeer(u32),
 }
@@ -755,6 +756,12 @@ impl H2Connection {
 
     fn resource_id(&self) -> ResourceId<Self> {
         h2_connection_id(self.id.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn fail_compression(&self) {
+        self.commands
+            .push(ConnectionCommand::Read(WriterMeta::Error(RecvStreamError::CompressionError)));
+        self.defer_writer();
     }
 
     fn mark_work(&self) {
@@ -2430,6 +2437,10 @@ impl Drop for H2RecvStream {
 impl H2SendStream {
     pub(crate) fn trace_id(&self) -> u32 {
         self.shared.id.as_u32()
+    }
+
+    pub(crate) fn fail_compression(&self) {
+        self.connection.fail_compression();
     }
 
     pub(crate) fn has_sent_headers(&self) -> bool {

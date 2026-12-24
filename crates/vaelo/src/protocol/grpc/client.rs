@@ -25,7 +25,7 @@ use crate::protocol::http2::connection::{
     PackedUnary, PendingOpen, ReceivedEvent, RecvStreamError, SendStreamError,
 };
 use crate::protocol::http2::hpack::{
-    HeaderBlock, HeaderField, HeaderIndexing, HeaderPrefix, HpackEncoder,
+    DeferredHeaders, HeaderBlock, HeaderField, HeaderIndexing, HeaderPrefix, HpackEncoder,
 };
 use crate::request_options::RequestOptions;
 use crate::runtime::profile::ProfileStage;
@@ -85,12 +85,67 @@ struct GrpcUnaryState {
     grpc_status: Option<Status>,
     metadata: crate::MetadataMap,
     trailers: crate::MetadataMap,
+    deferred: Option<Box<DeferredResponseHeaders>>,
 }
 
 struct GrpcUnaryOutput {
     payload: IoBuf,
     metadata: crate::MetadataMap,
     trailers: crate::MetadataMap,
+    deferred: Option<Box<DeferredResponseHeaders>>,
+}
+
+/// Owns validation even if completion loses the timeout race or the caller
+/// drops a ready response. The connection ID does not pin a closed socket.
+pub(crate) struct DeferredResponseHeaders {
+    connection: ResourceId<H2Connection>,
+    initial: Option<DeferredHeaders>,
+    trailers: Option<DeferredHeaders>,
+}
+
+impl DeferredResponseHeaders {
+    fn decode_block(
+        connection: ResourceId<H2Connection>,
+        block: DeferredHeaders,
+    ) -> Result<HeaderBlock, Status> {
+        let _time = TIMELINE.scope(Step::ReadHpackDeferred);
+        block.decode().map_err(|error| {
+            if let Some(connection) = H2Connection::resource_pool().get(connection) {
+                connection.fail_compression();
+            }
+            Status::internal(error.to_string())
+        })
+    }
+
+    pub(crate) fn decode(
+        &mut self,
+        metadata: &mut crate::MetadataMap,
+        trailers: &mut crate::MetadataMap,
+    ) -> Result<(), Status> {
+        let initial = self.initial.take().map_or(Ok(()), |block| {
+            let headers = Self::decode_block(self.connection, block)?;
+            *metadata = metadata_from_headers(&headers)?;
+            Ok(())
+        });
+        let terminal = self.trailers.take().map_or(Ok(()), |block| {
+            let headers = Self::decode_block(self.connection, block)?;
+            // The reader already checked the exact success code. Decode the
+            // message/details as well to preserve validation of success trailers.
+            let mut status = grpc_status_from_headers(&headers)?
+                .ok_or_else(|| Status::internal("gRPC response missing grpc-status"))?;
+            *trailers = std::mem::take(status.metadata_mut());
+            Ok(())
+        });
+        initial.and(terminal)
+    }
+}
+
+impl Drop for DeferredResponseHeaders {
+    fn drop(&mut self) {
+        for block in [self.initial.take(), self.trailers.take()].into_iter().flatten() {
+            let _ = Self::decode_block(self.connection, block);
+        }
+    }
 }
 
 // Stream-open initialization precedes publication; the H2 reader owns all
@@ -173,6 +228,7 @@ pub(crate) fn submit_unary(
                 grpc_status: None,
                 metadata: crate::MetadataMap::new(),
                 trailers: crate::MetadataMap::new(),
+                deferred: None,
             })),
         })
         .map_err(|_| Status::new(StatusCode::ResourceExhausted, "gRPC call resources exhausted"))?;
@@ -748,32 +804,100 @@ impl UnaryReceiver {
     pub(crate) fn receive(&mut self, event: ReceivedEvent) -> H2StreamDisposition {
         let _time = TIMELINE.scope(Step::ReadGrpcReceive);
         let exchange = &self.0;
-        if !exchange.context.is_active() {
-            return H2StreamDisposition::Cancel;
-        }
-        let end_stream = match &event {
-            ReceivedEvent::Headers { end_stream, .. } => *end_stream,
-            ReceivedEvent::Data(data) => data.end_stream,
-        };
-        // SAFETY: this callback is invoked only by the H2 reader.
+        // SAFETY: the receiver is the sole owner of the published unary state.
         let GrpcExchangeState::Unary(state) = (unsafe { &mut *exchange.state.get() }) else {
             return H2StreamDisposition::Cancel;
         };
-        match state.receive(event) {
-            Ok(Some(payload)) => {
-                exchange.complete(Ok(payload));
+        if !exchange.context.is_active() {
+            drop(state.deferred.take());
+            return H2StreamDisposition::Cancel;
+        }
+        let end = match &event {
+            ReceivedEvent::Headers { end_stream, .. } => *end_stream,
+            ReceivedEvent::Data(data) => data.end_stream,
+        };
+        let result = state.receive(event);
+        Self::finish_event(exchange, state, result, end)
+    }
+
+    pub(crate) fn can_defer_headers(headers: &HeaderBlock, trailers: bool) -> bool {
+        let pseudo = &headers.pseudo;
+        if pseudo.method.is_some()
+            || pseudo.scheme.is_some()
+            || pseudo.authority.is_some()
+            || pseudo.path.is_some()
+            || pseudo.protocol.is_some()
+        {
+            return false;
+        }
+        if trailers {
+            return pseudo.status.is_none() && header_value(headers, b"grpc-status") == Some(b"0");
+        }
+        pseudo.status == Some(200) && validate_grpc_content_type(headers).is_ok()
+    }
+
+    pub(crate) fn receive_deferred(
+        &mut self,
+        block: DeferredHeaders,
+        trailers: bool,
+        connection: ResourceId<H2Connection>,
+    ) -> H2StreamDisposition {
+        let _time = TIMELINE.scope(Step::ReadGrpcReceive);
+        let exchange = &self.0;
+        // SAFETY: only the owning H2 reader can deliver these header blocks.
+        let GrpcExchangeState::Unary(state) = (unsafe { &mut *exchange.state.get() }) else {
+            unreachable!("only unary receivers defer response headers")
+        };
+        let pending = state.deferred.get_or_insert_with(|| {
+            Box::new(DeferredResponseHeaders { connection, initial: None, trailers: None })
+        });
+        if trailers {
+            debug_assert!(pending.trailers.is_none());
+            pending.trailers = Some(block);
+        } else {
+            debug_assert!(pending.initial.is_none());
+            pending.initial = Some(block);
+            state.response_headers_seen = true;
+        }
+        if !exchange.context.is_active() {
+            drop(state.deferred.take());
+            return H2StreamDisposition::Cancel;
+        }
+        if trailers {
+            state.grpc_status = Some(Status::new(StatusCode::Ok, ""));
+            let result = state.finish_response().map(Some);
+            Self::finish_event(exchange, state, result, true)
+        } else {
+            H2StreamDisposition::Continue
+        }
+    }
+
+    fn finish_event(
+        exchange: &GrpcUnaryExchange,
+        state: &mut GrpcUnaryState,
+        result: Result<Option<GrpcUnaryOutput>, Status>,
+        end: bool,
+    ) -> H2StreamDisposition {
+        match result {
+            Ok(Some(output)) => {
+                exchange.complete(Ok(output));
                 H2StreamDisposition::Complete
             }
             Ok(None) => H2StreamDisposition::Continue,
             Err(status) => {
-                exchange.complete(Err(status));
-                if end_stream { H2StreamDisposition::Complete } else { H2StreamDisposition::Cancel }
+                exchange.complete(Err(state.decode_before_error(status)));
+                if end { H2StreamDisposition::Complete } else { H2StreamDisposition::Cancel }
             }
         }
     }
 
     pub(crate) fn fail(self, error: RecvStreamError) {
-        self.0.complete(Err(recv_status(error)));
+        let status = recv_status(error);
+        // SAFETY: consuming the receiver ends this stream's access to its state.
+        let GrpcExchangeState::Unary(state) = (unsafe { &mut *self.0.state.get() }) else {
+            unreachable!("only unary receivers own the exchange")
+        };
+        self.0.complete(Err(state.decode_before_error(status)));
     }
 
     pub(crate) fn reject(self, error: OpenStreamError) {
@@ -822,12 +946,21 @@ impl GrpcUnaryExchange {
         let complete_start = sample.start();
         match result {
             Ok(output) => {
-                let _ = self.context.complete_from_protocol(
-                    output.payload,
-                    None,
-                    output.metadata,
-                    output.trailers,
-                );
+                if let Some(deferred) = output.deferred {
+                    self.context.complete_with_deferred_headers(
+                        output.payload,
+                        output.metadata,
+                        output.trailers,
+                        deferred,
+                    );
+                } else {
+                    self.context.complete_from_protocol(
+                        output.payload,
+                        None,
+                        output.metadata,
+                        output.trailers,
+                    );
+                }
             }
             Err(status) => {
                 let _ = self.context.complete_from_protocol(
@@ -1301,6 +1434,15 @@ impl GrpcUnaryState {
         if !end_stream {
             return Ok(None);
         }
+        self.finish_response().map(Some)
+    }
+
+    fn decode_before_error(&mut self, status: Status) -> Status {
+        let Some(mut deferred) = self.deferred.take() else { return status };
+        deferred.decode(&mut self.metadata, &mut self.trailers).err().unwrap_or(status)
+    }
+
+    fn finish_response(&mut self) -> Result<GrpcUnaryOutput, Status> {
         let status = self
             .grpc_status
             .take()
@@ -1309,11 +1451,12 @@ impl GrpcUnaryState {
             return Err(status);
         }
         self.push_payload(IoBuf::new(), true)?;
-        Ok(Some(GrpcUnaryOutput {
+        Ok(GrpcUnaryOutput {
             payload: self.response.take().unwrap_or_default(),
             metadata: std::mem::take(&mut self.metadata),
             trailers: std::mem::take(&mut self.trailers),
-        }))
+            deferred: self.deferred.take(),
+        })
     }
 
     fn push_payload(&mut self, payload: IoBuf, end_stream: bool) -> Result<(), Status> {
@@ -1577,6 +1720,10 @@ fn header_value<'a>(headers: &'a HeaderBlock, name: &[u8]) -> Option<&'a [u8]> {
 
 fn recv_status(error: RecvStreamError) -> Status {
     match error {
+        RecvStreamError::CompressionError => {
+            Status::new(StatusCode::Internal, "HTTP/2 header compression error")
+        }
+
         RecvStreamError::ConnectionClosed => {
             Status::new(StatusCode::Unavailable, "gRPC connection closed")
         }
@@ -1618,9 +1765,189 @@ mod tests {
                     grpc_status: None,
                     metadata: crate::MetadataMap::new(),
                     trailers: crate::MetadataMap::new(),
+                    deferred: None,
                 })),
             })
             .unwrap()
+    }
+
+    #[test]
+    fn deferred_response_headers_resolve_for_waiting_and_unpolled_calls() {
+        use std::task::Waker;
+
+        use crate::protocol::http2::hpack::{HpackConfig, HpackDecoder};
+        use crate::transport::inflight::CallToken;
+
+        for waiting in [false, true] {
+            let exchange = test_exchange();
+            let token = CallToken::new(exchange.context.clone());
+            let mut receiver = UnaryReceiver(exchange);
+            let mut cx = Context::from_waker(Waker::noop());
+            if waiting {
+                assert!(token.poll(&mut cx).is_pending());
+            }
+            let mut decoder = HpackDecoder::new(HpackConfig::default());
+            let mut early = HeaderBlock::new();
+            early.pseudo.status = Some(200);
+            for (name, value) in [
+                (b"content-type".as_slice(), b"application/grpc".as_slice()),
+                (b"test-md", b"initial"),
+            ] {
+                early.push(HeaderField {
+                    name: Bytes::from_static(name),
+                    value: Bytes::from_static(value),
+                    indexing: HeaderIndexing::WithoutIndexing,
+                });
+            }
+            let mut terminal = HeaderBlock::new();
+            for (name, value) in
+                [(b"grpc-status".as_slice(), b"0".as_slice()), (b"test-md", b"terminal")]
+            {
+                terminal.push(HeaderField {
+                    name: Bytes::from_static(name),
+                    value: Bytes::from_static(value),
+                    indexing: HeaderIndexing::WithoutIndexing,
+                });
+            }
+            let mut encoder = HpackEncoder::new(HpackConfig::default());
+            for (headers, trailers) in [(early, false), (terminal, true)] {
+                let wire = encoder.encode(&headers).unwrap();
+                let inspected = decoder.inspect(&wire).unwrap().unwrap();
+                assert!(UnaryReceiver::can_defer_headers(&inspected.early, trailers));
+                let deferred = decoder.try_defer(wire, inspected).unwrap();
+                receiver.receive_deferred(deferred, trailers, ResourceId::from_parts(0, 0));
+            }
+
+            let Poll::Ready(mut response) = token.poll(&mut cx) else {
+                panic!("response must be ready");
+            };
+            assert_eq!(response.metadata.get("test-md").is_none(), waiting);
+            response.decode_response_headers();
+            assert!(response.status.is_none());
+            assert_eq!(response.metadata.get("test-md"), Some(b"initial".as_slice()));
+            assert_eq!(response.trailers.get("test-md"), Some(b"terminal".as_slice()));
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_deferred_response_headers_close_the_client_connection() {
+        use std::future::poll_fn;
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        #[derive(Clone, Copy)]
+        enum Observe {
+            Await,
+            Detach,
+            DropReady,
+        }
+
+        fn frame(wire: &mut Vec<u8>, kind: u8, flags: u8, id: u32, payload: &[u8]) {
+            wire.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+            wire.extend_from_slice(&[kind, flags]);
+            wire.extend_from_slice(&id.to_be_bytes());
+            wire.extend_from_slice(payload);
+        }
+
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct Empty {}
+
+        static METHOD: MethodDescriptor = MethodDescriptor::new(
+            "test.DeferredHeaders",
+            "Unary",
+            crate::MethodKind::Unary,
+            crate::descriptor::Idempotency::Unknown,
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for observe in [Observe::Await, Observe::Detach, Observe::DropReady] {
+                let (processed, await_processed) = oneshot::channel();
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let peer = tokio::spawn(async move {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let preface = crate::protocol::http2::CLIENT_PREFACE;
+                    let mut incoming = vec![0; preface.len()];
+                    socket.read_exact(&mut incoming).await.unwrap();
+                    assert_eq!(incoming.as_slice(), preface);
+                    let mut wire = Vec::new();
+                    frame(&mut wire, 4, 0, 0, &[]);
+                    socket.write_all(&wire).await.unwrap();
+                    let stream_id = loop {
+                        let mut h = [0; 9];
+                        socket.read_exact(&mut h).await.unwrap();
+                        let length = u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize;
+                        incoming.resize(length, 0);
+                        socket.read_exact(&mut incoming).await.unwrap();
+                        if h[3] == 0 && h[4] & 1 != 0 {
+                            break u32::from_be_bytes(h[5..].try_into().unwrap());
+                        }
+                    };
+                    wire.clear();
+                    let mut headers = vec![0x88, 0x0f, 0x10, 16];
+                    headers.extend_from_slice(b"application/grpc");
+                    // Structurally valid HPACK string containing Huffman EOS.
+                    headers.extend_from_slice(&[0, 1, b'x', 0x84, 0xff, 0xff, 0xff, 0xff]);
+                    frame(&mut wire, 1, 4, stream_id, &headers);
+                    frame(&mut wire, 0, 0, stream_id, &[0; 5]);
+                    frame(
+                        &mut wire,
+                        1,
+                        5,
+                        stream_id,
+                        crate::protocol::grpc::server::ok_trailers_bytes(),
+                    );
+                    if matches!(observe, Observe::DropReady) {
+                        frame(&mut wire, 6, 0, 0, b"sentinel");
+                    }
+                    socket.write_all(&wire).await.unwrap();
+                    if matches!(observe, Observe::DropReady) {
+                        loop {
+                            let mut header = [0; 9];
+                            socket.read_exact(&mut header).await.unwrap();
+                            let length = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+                            incoming.resize(length as usize, 0);
+                            socket.read_exact(&mut incoming).await.unwrap();
+                            if header[3] == 6 && header[4] == 1 {
+                                assert_eq!(incoming, b"sentinel");
+                                break;
+                            }
+                        }
+                        processed.send(()).unwrap();
+                    }
+                    let mut rest = Vec::new();
+                    if let Err(error) = socket.read_to_end(&mut rest).await {
+                        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+                    }
+                });
+                let channel = crate::RpcChannel::grpc(address).build().unwrap();
+                let call = channel.call::<_, Empty>(&METHOD, crate::Request::new(Empty {})).start();
+                match observe {
+                    Observe::Detach => call.detach(),
+                    Observe::Await => {
+                        let error = call.await.err().expect("malformed HPACK must fail the RPC");
+                        assert_eq!(error.remote_status().unwrap().code(), StatusCode::Internal);
+                        assert!(error.to_string().contains("invalid HPACK Huffman string"));
+                    }
+                    Observe::DropReady => {
+                        let mut call = call;
+                        // Register a waiter, but never poll the ready result.
+                        poll_fn(|cx| {
+                            assert!(std::pin::Pin::new(&mut call).poll(cx).is_pending());
+                            Poll::Ready(())
+                        })
+                        .await;
+                        await_processed.await.unwrap();
+                        drop(call);
+                    }
+                }
+                peer.await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

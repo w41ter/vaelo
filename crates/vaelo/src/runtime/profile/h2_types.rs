@@ -46,6 +46,9 @@ pub const STEPS: &[&str] = &[
     "service.protobuf_encode",
     "read.protobuf_decode",
     "read.metadata",
+    "read.hpack_scan",
+    "read.hpack_deferred",
+    "read.hpack_cache",
 ];
 
 #[derive(Clone, Copy)]
@@ -93,6 +96,9 @@ pub enum Step {
     ServiceProtobufEncode,
     ReadProtobufDecode,
     ReadMetadata,
+    ReadHpackScan,
+    ReadHpackDeferred,
+    ReadHpackCache,
 }
 
 #[derive(Clone)]

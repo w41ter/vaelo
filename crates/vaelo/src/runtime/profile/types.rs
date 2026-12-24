@@ -68,6 +68,10 @@ pub enum ProfileEvent {
     H2MixedWrite = 33,
     H2FlowBlocked = 34,
     H2FlowResumed = 35,
+    H2HpackCacheHit = 36,
+    H2HpackDeferred = 37,
+    H2HpackTableCopy = 38,
+    H2HpackBudgetFallback = 39,
 }
 
 #[derive(Clone, Debug)]

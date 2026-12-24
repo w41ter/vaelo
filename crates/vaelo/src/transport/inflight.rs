@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::client::recycler::ClientActivityGuard;
 use crate::foundation::intrusive_forward_list::IntrusiveForwardListLink;
+use crate::protocol::grpc::client::DeferredResponseHeaders;
 use crate::runtime::profile::Sample;
 use crate::runtime::rpc_variables::RpcCallGuard;
 use crate::{IoBuf, MetadataMap, Resource, ResourceId, StaticResource, Status, StatusCode};
@@ -28,6 +29,25 @@ pub(crate) struct CallOutput {
     pub latency: Duration,
     pub sample: Sample,
     pub(crate) h2_trace_id: Option<u32>,
+    deferred_headers: Option<Box<DeferredResponseHeaders>>,
+}
+
+impl CallOutput {
+    #[inline]
+    pub(crate) fn decode_response_headers(&mut self) {
+        if let Some(mut deferred) = self.deferred_headers.take()
+            && let Err(error) = deferred.decode(&mut self.metadata, &mut self.trailers)
+        {
+            self.status = Some(error);
+        }
+    }
+}
+
+#[derive(Default)]
+struct CallHeaders {
+    metadata: MetadataMap,
+    trailers: MetadataMap,
+    deferred: Option<Box<DeferredResponseHeaders>>,
 }
 
 /// One pooled RPC lifecycle and completion target.
@@ -154,7 +174,7 @@ impl CallContext {
         attachment: IoBuf,
         status: Option<Status>,
     ) -> bool {
-        self.finish(payload, attachment, status, MetadataMap::new(), MetadataMap::new(), true)
+        self.finish(payload, attachment, status, CallHeaders::default(), true)
     }
 
     /// Protocol completion disarms the cancellation hook under the same
@@ -166,16 +186,37 @@ impl CallContext {
         metadata: MetadataMap,
         trailers: MetadataMap,
     ) -> bool {
-        self.finish(payload, IoBuf::new(), status, metadata, trailers, false)
+        self.finish(
+            payload,
+            IoBuf::new(),
+            status,
+            CallHeaders { metadata, trailers, deferred: None },
+            false,
+        )
+    }
+
+    pub(crate) fn complete_with_deferred_headers(
+        &self,
+        payload: IoBuf,
+        metadata: MetadataMap,
+        trailers: MetadataMap,
+        deferred: Box<DeferredResponseHeaders>,
+    ) -> bool {
+        self.finish(
+            payload,
+            IoBuf::new(),
+            None,
+            CallHeaders { metadata, trailers, deferred: Some(deferred) },
+            false,
+        )
     }
 
     fn finish(
         &self,
         payload: IoBuf,
         attachment: IoBuf,
-        status: Option<Status>,
-        metadata: MetadataMap,
-        trailers: MetadataMap,
+        mut status: Option<Status>,
+        mut headers: CallHeaders,
         notify_protocol: bool,
     ) -> bool {
         if self
@@ -186,18 +227,29 @@ impl CallContext {
             log::debug!("call completion ignored: call already completed");
             return false;
         }
-        let status_code = status.as_ref().map(Status::code);
-        let (waker, notifier, connection_activity, detached_variables, trace_id) = {
+        let (waker, notifier, connection_activity, detached_variables, trace_id, status_code) = {
             let mut inner = self.inner.lock().expect("call context mutex poisoned");
+            // A detached or never-polled call still needs a complete protocol
+            // result. HPACK never runs under the CallContext mutex.
+            if headers.deferred.is_some()
+                && inner.waiter.is_none()
+                && let Some(mut deferred) = headers.deferred.take()
+            {
+                drop(inner);
+                status = deferred.decode(&mut headers.metadata, &mut headers.trailers).err();
+                inner = self.inner.lock().expect("call context mutex poisoned");
+            }
+            let status_code = status.as_ref().map(Status::code);
             inner.completion = Some(CallOutput {
                 payload,
                 attachment,
-                metadata,
-                trailers,
+                metadata: headers.metadata,
+                trailers: headers.trailers,
                 status,
                 latency: self.started.elapsed(),
                 sample: self.sample,
                 h2_trace_id: inner.h2_trace_id,
+                deferred_headers: headers.deferred,
             });
             self.state.store(COMPLETED, Ordering::Release);
             (
@@ -206,6 +258,7 @@ impl CallContext {
                 inner.connection_activity.take(),
                 inner.detached_variables.take(),
                 inner.h2_trace_id,
+                status_code,
             )
         };
         drop(connection_activity);
@@ -225,18 +278,31 @@ impl CallContext {
     }
 
     fn detach_variables(&self, variables: RpcCallGuard) {
-        let status_code = {
+        let completion = {
             let mut inner = self.inner.lock().expect("call context mutex poisoned");
             if self.state.load(Ordering::Acquire) != COMPLETED {
                 debug_assert!(inner.detached_variables.is_none());
                 inner.detached_variables = Some(variables);
+                inner.waiter.take();
                 return;
             }
-            inner
-                .completion
-                .as_ref()
-                .and_then(|completion| completion.status.as_ref().map(Status::code))
+            let Some(completion) = inner.completion.as_ref() else {
+                drop(inner);
+                variables.finish(None);
+                return;
+            };
+            if completion.deferred_headers.is_none() {
+                let code = completion.status.as_ref().map(Status::code);
+                drop(inner);
+                variables.finish(code);
+                return;
+            }
+            inner.completion.take()
         };
+        let status_code = completion.and_then(|mut completion| {
+            completion.decode_response_headers();
+            completion.status.as_ref().map(Status::code)
+        });
         variables.finish(status_code);
     }
 

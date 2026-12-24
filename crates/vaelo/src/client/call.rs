@@ -278,12 +278,13 @@ impl<ResponseMessage: Decode + Default> Future for CallHandle<ResponseMessage> {
         let this = self.get_mut();
         let result = match &mut this.state {
             RpcCallState::Active(token) => {
-                let completion = std::task::ready!(token.poll(cx));
+                let mut completion = std::task::ready!(token.poll(cx));
                 let trace_id = completion.h2_trace_id;
                 if let Some(id) = trace_id {
                     TIMELINE.point(id, "caller_resumed");
                 }
                 completion.sample.record(ProfileStage::ClientRpcLatency, completion.latency);
+                completion.decode_response_headers();
                 let protobuf_time = TIMELINE.scope(Step::ReadProtobufDecode);
                 let decode_start = completion.sample.start();
                 let result = if let Some(status) = completion.status {
