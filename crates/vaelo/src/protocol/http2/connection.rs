@@ -324,22 +324,38 @@ impl H2UnaryRequest {
     }
 }
 
-/// The complete request side of an owner-driven unary stream. The H2 owner
-/// consumes it directly, so unary calls do not allocate a streaming mailbox.
-enum SendHeaders {
+pub(crate) enum SendHeaders {
     Fields(HeaderBlock),
-    Encoded(IoBuf),
+    /// A block prepared without connection dynamic-table references or updates.
+    Encoded {
+        block: IoBuf,
+        has_pseudo: bool,
+    },
+}
+
+impl From<HeaderBlock> for SendHeaders {
+    fn from(headers: HeaderBlock) -> Self {
+        Self::Fields(headers)
+    }
 }
 
 impl SendHeaders {
+    fn has_pseudo(&self) -> bool {
+        match self {
+            Self::Fields(headers) => headers.pseudo.has_fields(),
+            Self::Encoded { has_pseudo, .. } => *has_pseudo,
+        }
+    }
+
     fn encode(self, encoder: &mut HpackEncoder) -> Result<IoBuf, super::H2Error> {
         match self {
             Self::Fields(headers) => encoder.encode(&headers),
-            Self::Encoded(block) => Ok(encoder.prepend_updates(block)),
+            Self::Encoded { block, .. } => Ok(encoder.prepend_updates(block)),
         }
     }
 }
 
+/// The H2 owner consumes a complete send directly, without a streaming mailbox.
 pub(crate) struct H2DirectSend(DirectSend);
 
 enum DirectSend {
@@ -356,9 +372,9 @@ struct DirectParts {
 impl H2DirectSend {
     pub(crate) fn encoded(headers: IoBuf, payload: Option<IoBuf>, trailers: Option<IoBuf>) -> Self {
         Self(DirectSend::Parts(DirectParts {
-            headers: SendHeaders::Encoded(headers),
+            headers: SendHeaders::Encoded { block: headers, has_pseudo: true },
             payload,
-            trailers: trailers.map(SendHeaders::Encoded),
+            trailers: trailers.map(|block| SendHeaders::Encoded { block, has_pseudo: false }),
         }))
     }
 
@@ -420,12 +436,13 @@ impl PackedUnary {
     fn into_parts(self) -> DirectParts {
         let mut wire = self.wire.into_iobuf();
         wire.consume(frame::FRAME_HEADER_LEN);
-        let headers = SendHeaders::Encoded(wire.split_to(self.headers_len));
+        let headers =
+            SendHeaders::Encoded { block: wire.split_to(self.headers_len), has_pseudo: true };
         wire.consume(frame::FRAME_HEADER_LEN);
         let payload = Some(wire.split_to(self.data_len));
         let trailers = self.trailers.map(|_| {
             wire.consume(frame::FRAME_HEADER_LEN);
-            SendHeaders::Encoded(wire)
+            SendHeaders::Encoded { block: wire, has_pseudo: false }
         });
         DirectParts { headers, payload, trailers }
     }
@@ -464,7 +481,7 @@ fn pack_contiguous(
 ) -> Option<PackedUnary> {
     let trailers = match trailers {
         None => None,
-        Some(SendHeaders::Encoded(block)) if block.chunk().len() == block.len() => {
+        Some(SendHeaders::Encoded { block, .. }) if block.chunk().len() == block.len() => {
             Some(block.chunk())
         }
         Some(_) => return None,
@@ -491,7 +508,7 @@ pub(crate) enum H2StreamDisposition {
 // Keeping headers inline avoids a heap allocation on every stream open.
 #[allow(clippy::large_enum_variant)]
 enum OutboundItem {
-    Headers { headers: HeaderBlock, end_stream: bool },
+    Headers { headers: SendHeaders, end_stream: bool },
     Data { payload: IoBuf, end_stream: bool },
 }
 
@@ -628,9 +645,9 @@ pub(crate) enum SendStreamError {
 #[allow(clippy::large_enum_variant)]
 #[allow(dead_code)]
 pub(crate) enum SendHeadersError {
-    Closed(HeaderBlock),
-    AlreadySent(HeaderBlock),
-    Full(HeaderBlock),
+    Closed(SendHeaders),
+    AlreadySent(SendHeaders),
+    Full(SendHeaders),
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -1990,7 +2007,7 @@ impl H2Connection {
                 OutboundItem::Headers { headers, end_stream } => {
                     let encoded = {
                         let _time = core.timeline.scope(Step::WriteHpack);
-                        core.hpack_encoder.encode(&headers).map_err(|_| ())?
+                        headers.encode(&mut core.hpack_encoder).map_err(|_| ())?
                     };
                     Self::append_header_frames(core, stream.id, encoded, end_stream)?;
                     self.mark_wire_open(core, &stream);
@@ -2498,15 +2515,8 @@ impl H2SendStream {
         if connection.state.load(Ordering::Acquire) == CONNECTION_CLOSED {
             return Err(SendBatchError::Closed);
         }
-        if let DirectSend::Parts(DirectParts {
-            trailers: Some(SendHeaders::Fields(trailers)), ..
-        }) = &direct.0
-            && (trailers.pseudo.method.is_some()
-                || trailers.pseudo.scheme.is_some()
-                || trailers.pseudo.authority.is_some()
-                || trailers.pseudo.path.is_some()
-                || trailers.pseudo.status.is_some()
-                || trailers.pseudo.protocol.is_some())
+        if let DirectSend::Parts(DirectParts { trailers: Some(trailers), .. }) = &direct.0
+            && trailers.has_pseudo()
         {
             return Err(SendBatchError::InvalidTrailers);
         }
@@ -2530,9 +2540,10 @@ impl H2SendStream {
     #[allow(clippy::result_large_err)]
     pub(crate) fn send_headers(
         &mut self,
-        headers: HeaderBlock,
+        headers: impl Into<SendHeaders>,
         end_stream: bool,
     ) -> Result<(), SendHeadersError> {
+        let headers = headers.into();
         if self.shared.state.load(Ordering::Acquire) & (STREAM_SEND_CLOSED | STREAM_FAILED) != 0 {
             return Err(SendHeadersError::Closed(headers));
         }
@@ -2545,16 +2556,8 @@ impl H2SendStream {
             .headers_sent
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok();
-        if !initial {
-            let has_pseudo = headers.pseudo.method.is_some()
-                || headers.pseudo.scheme.is_some()
-                || headers.pseudo.authority.is_some()
-                || headers.pseudo.path.is_some()
-                || headers.pseudo.status.is_some()
-                || headers.pseudo.protocol.is_some();
-            if !end_stream || has_pseudo {
-                return Err(SendHeadersError::AlreadySent(headers));
-            }
+        if !initial && (!end_stream || headers.has_pseudo()) {
+            return Err(SendHeadersError::AlreadySent(headers));
         }
         if let Err(OutboundItem::Headers { headers, .. }) =
             self.shared.outbound().push(OutboundItem::Headers { headers, end_stream })
@@ -2685,7 +2688,7 @@ impl H2SendStream {
     pub(crate) fn poll_send_headers(
         &mut self,
         context: &mut Context<'_>,
-        headers: &mut Option<HeaderBlock>,
+        headers: &mut Option<SendHeaders>,
         end_stream: bool,
     ) -> Poll<Result<(), SendHeadersError>> {
         loop {

@@ -895,7 +895,7 @@ async fn drive_streaming_request(
     headers: HeaderBlock,
     mut body: Pin<Box<dyn ErasedBody + Send>>,
 ) -> crate::Result<()> {
-    let mut headers = Some(headers);
+    let mut headers = Some(headers.into());
     std::future::poll_fn(|cx| send.poll_send_headers(cx, &mut headers, false))
         .await
         .map_err(|_| Error::Channel("failed to send HTTP/2 request headers".into()))?;
@@ -908,7 +908,7 @@ async fn drive_streaming_request(
                     .map_err(|_| Error::Channel("failed to send HTTP/2 request body".into()))?;
             }
             Frame::Trailers(trailers) => {
-                let mut trailers = Some(encode_trailers(trailers)?);
+                let mut trailers = Some(encode_trailers(trailers)?.into());
                 std::future::poll_fn(|cx| send.poll_send_headers(cx, &mut trailers, true))
                     .await
                     .map_err(|_| Error::Channel("failed to send HTTP/2 request trailers".into()))?;

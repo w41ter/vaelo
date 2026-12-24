@@ -22,7 +22,7 @@ use super::{GrpcOptions, GrpcServerOptions, status_from_h2_reset};
 use crate::protocol::http2::H2Error;
 use crate::protocol::http2::connection::{
     AcceptedStream, FlowCredit, H2DirectSend, H2RecvStream, H2SendStream, H2Stream, PackedUnary,
-    ReceivedEvent, RecvStreamError, SendHeadersError,
+    ReceivedEvent, RecvStreamError, SendHeaders, SendHeadersError,
 };
 use crate::protocol::http2::hpack::{
     DeferredHeaders, HeaderBlock, HeaderField, HeaderIndexing, HpackEncoder,
@@ -634,7 +634,9 @@ fn send_response<'a>(
             .map(|body| (!body.is_empty()).then_some(body)),
         (None, ServerResponseBody::Incremental(mut stream)) => {
             return SendResponse::Pending(Box::pin(async move {
-                send_headers_wait(send, headers.unwrap_or_else(response_headers), false).await?;
+                let block = encode_response_headers(headers)?;
+                send_headers_wait(send, SendHeaders::Encoded { block, has_pseudo: true }, false)
+                    .await?;
                 let mut terminal_status = None;
                 while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
                     match item.and_then(encode) {
@@ -645,8 +647,9 @@ fn send_response<'a>(
                         }
                     }
                 }
-                let trailers = response_trailers(terminal_status.as_ref(), &trailing_metadata);
-                send_headers_wait(send, trailers, true).await
+                let block = encode_response_trailers(terminal_status.as_ref(), &trailing_metadata)?;
+                send_headers_wait(send, SendHeaders::Encoded { block, has_pseudo: false }, true)
+                    .await
             }));
         }
     };
@@ -657,32 +660,27 @@ fn send_response<'a>(
             // Report failures before any body as a trailers-only response.
             let mut headers = headers.unwrap_or_else(response_headers);
             append_response_trailers(&mut headers, Some(&status), &trailing_metadata);
-            return SendResponse::Ready(
-                send.send_headers(headers, true)
-                    .map_err(|_| Status::unavailable("failed to send gRPC trailers-only response")),
-            );
+            return SendResponse::Ready(super::encode_headers(&headers, true).and_then(|block| {
+                send.send_headers(SendHeaders::Encoded { block, has_pseudo: true }, true)
+                    .map_err(|_| Status::unavailable("failed to send gRPC trailers-only response"))
+            }));
         }
     };
     SendResponse::Ready((|| {
-        let headers = match headers {
-            Some(headers) => super::encode_headers(&headers, true)?,
-            None => super::copy_header_bytes(&OK_HEADERS),
-        };
-        let trailers = if trailing_metadata.is_empty() {
-            super::copy_header_bytes(&OK_TRAILERS)
-        } else {
-            super::encode_headers(&response_trailers(None, &trailing_metadata), true)?
-        };
+        let headers = encode_response_headers(headers)?;
+        let trailers = encode_response_trailers(None, &trailing_metadata)?;
         send.send_complete_encoded(headers, payload, Some(trailers))
             .map_err(|_| Status::unavailable("failed to send gRPC response"))
     })())
 }
 
 fn send_deadline_exceeded(send: &mut H2SendStream) -> Result<(), Status> {
-    let mut headers = if send.has_sent_headers() { HeaderBlock::new() } else { response_headers() };
+    let has_pseudo = !send.has_sent_headers();
+    let mut headers = if has_pseudo { response_headers() } else { HeaderBlock::new() };
     let status = Status::deadline_exceeded("request deadline exceeded");
     append_response_trailers(&mut headers, Some(&status), &MetadataMap::new());
-    match send.send_headers(headers, true) {
+    let block = super::encode_headers(&headers, true)?;
+    match send.send_headers(SendHeaders::Encoded { block, has_pseudo }, true) {
         Ok(()) | Err(SendHeadersError::Closed(_)) => Ok(()),
         Err(SendHeadersError::Full(_)) => {
             // An expired RPC cannot wait for the peer to consume queued data.
@@ -693,6 +691,23 @@ fn send_deadline_exceeded(send: &mut H2SendStream) -> Result<(), Status> {
             Err(Status::internal("failed to send gRPC deadline status"))
         }
     }
+}
+
+fn encode_response_headers(headers: Option<HeaderBlock>) -> Result<IoBuf, Status> {
+    match headers {
+        Some(headers) => super::encode_headers(&headers, true),
+        None => Ok(super::copy_header_bytes(&OK_HEADERS)),
+    }
+}
+
+fn encode_response_trailers(
+    status: Option<&Status>,
+    metadata: &MetadataMap,
+) -> Result<IoBuf, Status> {
+    if status.is_none() && metadata.is_empty() {
+        return Ok(super::copy_header_bytes(&OK_TRAILERS));
+    }
+    super::encode_headers(&response_trailers(status, metadata), true)
 }
 
 fn response_headers() -> HeaderBlock {
@@ -770,7 +785,7 @@ async fn send_data_wait(
 
 async fn send_headers_wait(
     send: &mut H2SendStream,
-    headers: HeaderBlock,
+    headers: SendHeaders,
     end_stream: bool,
 ) -> Result<(), Status> {
     let mut headers = Some(headers);

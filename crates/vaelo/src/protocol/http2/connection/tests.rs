@@ -2039,6 +2039,55 @@ async fn prepared_unary_preserves_table_updates_and_flow_control() {
 }
 
 #[tokio::test]
+async fn queued_encoded_trailers_follow_data_and_carry_table_update() {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let socket = TcpSocket::resource_pool()
+            .acquire_with_init(|| TcpSocket::new(TcpTransport::new(client)))
+            .unwrap();
+        let connection = H2Connection::new(ConnectionRole::Client, socket);
+        peer.read_exact(&mut [0; CLIENT_HANDSHAKE_SIZE]).await.unwrap();
+
+        let mut settings = Settings { initial_window_size: 4, ..Settings::default() };
+        peer.write_all(&flatten(&frame::encode(settings.frame(false)).unwrap())).await.unwrap();
+        assert_eq!(read_wire_frame(&mut peer).await.header.kind, FrameKind::Settings);
+
+        let (mut send, _recv) = connection.open_stream().await.unwrap().split();
+        let block = payload(&[0x83, 0x87, 0x84]);
+        assert!(send.send_headers(SendHeaders::Encoded { block, has_pseudo: true }, false).is_ok());
+        assert!(send.send_data(payload(b"abcdef"), false).is_ok());
+        let block = payload(&[0, 1, b'x', 1, b'y']);
+        assert!(send.send_headers(SendHeaders::Encoded { block, has_pseudo: false }, true).is_ok());
+
+        let headers = read_wire_frame(&mut peer).await;
+        assert_eq!(headers.header.kind, FrameKind::Headers);
+        assert_eq!(flatten(&headers.payload), [0x83, 0x87, 0x84]);
+        let first = read_wire_frame(&mut peer).await;
+        assert_eq!(first.header.kind, FrameKind::Data);
+        assert_eq!(flatten(&first.payload), b"abcd");
+
+        settings.header_table_size = 64;
+        peer.write_all(&flatten(&frame::encode(settings.frame(false)).unwrap())).await.unwrap();
+        assert_eq!(read_wire_frame(&mut peer).await.header.kind, FrameKind::Settings);
+        peer.write_all(&flatten(&frame::encode(window_update_frame(1, 2)).unwrap())).await.unwrap();
+
+        let last = read_wire_frame(&mut peer).await;
+        assert_eq!(last.header.kind, FrameKind::Data);
+        assert_eq!(flatten(&last.payload), b"ef");
+        assert!(!last.header.flags.contains(FrameFlags::END_STREAM));
+        let trailers = read_wire_frame(&mut peer).await;
+        assert_eq!(trailers.header.kind, FrameKind::Headers);
+        assert!(trailers.header.flags.contains(FrameFlags::END_STREAM));
+        assert_eq!(flatten(&trailers.payload), [0x3f, 0x21, 0, 1, b'x', 1, b'y']);
+        connection.close();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn backpressured_tcp_writer_resumes_without_another_submission() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

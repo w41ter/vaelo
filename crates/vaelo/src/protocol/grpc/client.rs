@@ -22,7 +22,7 @@ use crate::foundation::cow_hash_map::CowHashMap;
 use crate::protocol::http2::connection::{
     ConnectionRole, FlowCredit, H2Connection, H2RecvStream, H2SendStream, H2Stream, H2StreamCancel,
     H2StreamDisposition, H2StreamHandoff, H2UnaryOpen, H2UnaryRequest, OpenStreamError,
-    PackedUnary, PendingOpen, ReceivedEvent, RecvStreamError, SendStreamError,
+    PackedUnary, PendingOpen, ReceivedEvent, RecvStreamError, SendHeaders, SendStreamError,
 };
 use crate::protocol::http2::hpack::{
     DeferredHeaders, HeaderBlock, HeaderField, HeaderIndexing, HeaderPrefix, HpackEncoder,
@@ -157,7 +157,7 @@ pub(crate) struct GrpcStreamingCall {
     context: Resource<CallContext>,
     open: Mutex<GrpcStreamingOpen>,
     cancel: Mutex<Option<H2StreamCancel>>,
-    initial_headers: Mutex<Option<HeaderBlock>>,
+    initial_headers: Mutex<Option<IoBuf>>,
     initial_payload: Mutex<Option<IoBuf>>,
     request_streaming: bool,
 }
@@ -247,7 +247,8 @@ pub(crate) fn submit_streaming(
     context: Resource<CallContext>,
     initial_payload: Option<IoBuf>,
 ) -> Result<(Option<GrpcClientSendStream>, GrpcClientRecvStream), Status> {
-    let headers = grpc_request_headers(key.remote, method, &options)?;
+    let prefix = request_header_prefix(key.remote, method)?;
+    let headers = encode_request_headers(&prefix, &options)?;
     let (connection, activity) = connection_for(key, short_connection, http2_options)?;
     if let Some(activity) = activity {
         context.set_connection_activity(activity);
@@ -987,7 +988,10 @@ impl GrpcStreamingCall {
             drop(recv);
             return;
         };
-        if send.send_headers(headers, false).is_err() {
+        if send
+            .send_headers(SendHeaders::Encoded { block: headers, has_pseudo: true }, false)
+            .is_err()
+        {
             self.fail(Status::new(StatusCode::Unavailable, "failed to send gRPC request headers"));
             return;
         }
@@ -1557,15 +1561,11 @@ thread_local! {
     static LAST_REQUEST_PREFIX: RefCell<Option<RequestHeaderPrefix>> = const { RefCell::new(None) };
 }
 
-pub(crate) fn prepare_unary(
+fn request_header_prefix(
     remote: SocketAddr,
     method: &'static MethodDescriptor,
-    options: &RequestOptions,
-    request: &impl Encode,
-    config: GrpcOptions,
-) -> Result<H2UnaryRequest, Status> {
-    let prepare_time = TIMELINE.scope(Step::WriteGrpcPrepare);
-    let prefix = LAST_REQUEST_PREFIX.with(|cached| -> Result<HeaderPrefix, Status> {
+) -> Result<HeaderPrefix, Status> {
+    LAST_REQUEST_PREFIX.with(|cached| {
         let mut cached = cached.borrow_mut();
         if let Some(prefix) = cached.as_ref()
             && prefix.remote == remote
@@ -1578,7 +1578,18 @@ pub(crate) fn prepare_unary(
             .map_err(|error| Status::internal(error.to_string()))?;
         *cached = Some(RequestHeaderPrefix { remote, method, encoded: encoded.clone() });
         Ok(encoded)
-    })?;
+    })
+}
+
+pub(crate) fn prepare_unary(
+    remote: SocketAddr,
+    method: &'static MethodDescriptor,
+    options: &RequestOptions,
+    request: &impl Encode,
+    config: GrpcOptions,
+) -> Result<H2UnaryRequest, Status> {
+    let prepare_time = TIMELINE.scope(Step::WriteGrpcPrepare);
+    let prefix = request_header_prefix(remote, method)?;
 
     let size = request.encoded_len();
     let encode = |builder: &mut IoBufBuilder| {
@@ -1605,26 +1616,22 @@ pub(crate) fn prepare_unary(
     let mut payload = IoBufBuilder::new();
     encode(&mut payload)?;
     let _prepare_time = TIMELINE.scope(Step::WriteGrpcPrepare);
-    let headers = if fixed {
-        super::copy_header_bytes(&prefix.bytes)
-    } else {
-        let _time = TIMELINE.scope(Step::WriteHpack);
-        let mut suffix = HeaderBlock::new();
-        append_request_fields(&mut suffix, options)?;
-        HpackEncoder::encode_suffix(&prefix, &suffix)
-            .map_err(|error| Status::internal(error.to_string()))?
-    };
+    let headers = encode_request_headers(&prefix, options)?;
     Ok(H2UnaryRequest::Parts { headers, body: payload.finish() })
 }
 
-fn grpc_request_headers(
-    remote: SocketAddr,
-    method: &MethodDescriptor,
+fn encode_request_headers(
+    prefix: &HeaderPrefix,
     options: &RequestOptions,
-) -> Result<HeaderBlock, Status> {
-    let mut headers = grpc_request_base(remote, method);
-    append_request_fields(&mut headers, options)?;
-    Ok(headers)
+) -> Result<IoBuf, Status> {
+    if options.deadline.is_none() && options.metadata.is_empty() {
+        return Ok(super::copy_header_bytes(&prefix.bytes));
+    }
+    let _time = TIMELINE.scope(Step::WriteHpack);
+    let mut suffix = HeaderBlock::new();
+    append_request_fields(&mut suffix, options)?;
+    HpackEncoder::encode_suffix(prefix, &suffix)
+        .map_err(|error| Status::internal(error.to_string()))
 }
 
 fn grpc_request_base(remote: SocketAddr, method: &MethodDescriptor) -> HeaderBlock {

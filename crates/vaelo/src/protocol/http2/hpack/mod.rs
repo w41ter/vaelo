@@ -29,6 +29,17 @@ pub(crate) struct PseudoHeaders {
     pub protocol: Option<Bytes>,
 }
 
+impl PseudoHeaders {
+    pub(crate) fn has_fields(&self) -> bool {
+        self.method.is_some()
+            || self.scheme.is_some()
+            || self.authority.is_some()
+            || self.path.is_some()
+            || self.status.is_some()
+            || self.protocol.is_some()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum HeaderIndexing {
     Indexed,

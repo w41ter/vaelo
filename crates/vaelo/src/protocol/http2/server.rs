@@ -342,7 +342,7 @@ async fn send_headers_wait(
     headers: HeaderBlock,
     end_stream: bool,
 ) -> Result<()> {
-    let mut headers = Some(headers);
+    let mut headers = Some(headers.into());
     poll_fn(|cx| send.poll_send_headers(cx, &mut headers, end_stream))
         .await
         .map_err(|_| Error::Channel("failed to send HTTP/2 response HEADERS".into()))
