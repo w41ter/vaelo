@@ -1020,8 +1020,7 @@ impl H2Reader {
         };
         shared.state.fetch_or(STREAM_WIRE_OPEN, Ordering::Release);
         self.publish(WriterMeta::PeerOpen(shared.clone()));
-        self.streams
-            .insert(id, RecvStreamState::new(shared, None, self.stream_window_size));
+        self.streams.insert(id, RecvStreamState::new(shared, None, self.stream_window_size));
         Ok(true)
     }
 

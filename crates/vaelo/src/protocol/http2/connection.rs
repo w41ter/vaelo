@@ -854,9 +854,7 @@ impl H2Connection {
         control_frames.push_back(local_settings.frame(role == ConnectionRole::Client));
         control_frames.push_back(Self::window_update_frame(
             StreamId::CONNECTION,
-            http2
-                .connection_window_size_value()
-                .saturating_sub(INITIAL_WINDOW_SIZE as u32),
+            http2.connection_window_size_value().saturating_sub(INITIAL_WINDOW_SIZE as u32),
         ));
         let connection = Self::resource_pool()
             .acquire_with_init(|| Self {
@@ -878,8 +876,9 @@ impl H2Connection {
                 recv_consumed: AtomicUsize::new(0),
                 stream_window_update_threshold: (http2.stream_window_size_value() as usize / 2)
                     .max(1),
-                connection_window_update_threshold: (http2.connection_window_size_value() as usize / 2)
-                    .max(1),
+                connection_window_update_threshold: (http2.connection_window_size_value() as usize
+                    / 2)
+                .max(1),
                 credit_notified: AtomicBool::new(false),
                 socket,
                 writer: UnsafeCell::new(H2WriterCore {

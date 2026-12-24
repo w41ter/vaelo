@@ -481,7 +481,7 @@ impl GrpcConnection {
                     socket,
                     connection.http2_options,
                 )
-                    .map_err(recv_status)
+                .map_err(recv_status)
             });
         match result {
             Ok(h2) => {
@@ -1995,8 +1995,7 @@ mod tests {
             slot: 0,
             connect_timeout: None,
         };
-        let (connection, activity) =
-            connection_for(key, false, Http2Options::default()).unwrap();
+        let (connection, activity) = connection_for(key, false, Http2Options::default()).unwrap();
         let original_id = connection.id();
 
         for bucket in 0..DEFAULT_BUCKETS {
@@ -2028,8 +2027,7 @@ mod tests {
             slot: 0,
             connect_timeout: None,
         };
-        let (connection, activity) =
-            connection_for(key, true, Http2Options::default()).unwrap();
+        let (connection, activity) = connection_for(key, true, Http2Options::default()).unwrap();
         assert!(activity.is_none());
         assert!(connection.activity.is_none());
     }

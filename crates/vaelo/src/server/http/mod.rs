@@ -15,9 +15,8 @@ use std::task::{Context, Poll};
 use http::{HeaderMap, Method, StatusCode as HttpStatusCode};
 
 use super::ServiceRegistry;
-use crate::IoBuf;
 use crate::http::Incoming;
-use crate::Http2Options;
+use crate::{Http2Options, IoBuf};
 
 pub type HttpHandlerFuture = Pin<Box<dyn Future<Output = HttpResponse> + Send + 'static>>;
 

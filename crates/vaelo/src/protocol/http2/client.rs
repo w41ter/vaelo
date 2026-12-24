@@ -246,11 +246,9 @@ impl Http2ClientSession {
                 socket,
                 session.http2_options,
             )
-            .map_err(
-                |error| {
+            .map_err(|error| {
                 Error::Channel(format!("HTTP/2 initialization failed: {error:?}").into())
-                },
-            )
+            })
         }
         .await;
         match result {
