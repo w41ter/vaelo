@@ -866,7 +866,7 @@ impl UnaryReceiver {
     pub(crate) fn receive_packed_success(
         &mut self,
         message: IoBuf,
-        retired: RetiredH2Stream,
+        retired: Option<RetiredH2Stream>,
     ) -> (bool, Option<ClientActivityGuard>) {
         let _receive_time = TIMELINE.scope(Step::ReadGrpcReceive);
         let _complete_time = TIMELINE.scope(Step::ReadComplete);
@@ -979,6 +979,13 @@ impl UnaryReceiver {
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         Self(tests::test_exchange())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_token() -> (Self, crate::transport::inflight::CallToken) {
+        let exchange = tests::test_exchange();
+        let token = crate::transport::inflight::CallToken::new(exchange.context.clone());
+        (Self(exchange), token)
     }
 }
 

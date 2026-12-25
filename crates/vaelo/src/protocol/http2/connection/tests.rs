@@ -1956,6 +1956,74 @@ async fn grpc_streams_use_per_message_instead_of_cumulative_http_body_limit() {
 }
 
 #[tokio::test]
+async fn cancel_packed_unary_writes_one_reset_and_releases_peer_quota() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let socket = TcpSocket::resource_pool()
+            .acquire_with_init(|| TcpSocket::new(TcpTransport::new(client)))
+            .unwrap();
+        let connection = H2Connection::new(ConnectionRole::Client, socket);
+        peer.read_exact(&mut [0; CLIENT_HANDSHAKE_SIZE]).await.unwrap();
+
+        let settings = Settings { max_concurrent_streams: Some(1), ..Settings::default() };
+        peer.write_all(&flatten(&frame::encode(settings.frame(false)).unwrap())).await.unwrap();
+        let ack = read_wire_frame(&mut peer).await;
+        assert_eq!(ack.header.kind, FrameKind::Settings);
+        assert!(ack.header.flags.contains(FrameFlags::ACK));
+
+        let publish = || {
+            let packed = PackedUnary::encode(&[0x83, 0x87, 0x84], 5, None, |wire| {
+                wire.put_slice(&[0; 5]);
+                Ok::<_, ()>(())
+            })
+            .unwrap()
+            .unwrap();
+            let (receiver, token) = UnaryReceiver::for_test_with_token();
+            assert!(
+                connection
+                    .publish_open(PendingOpen::Unary(H2UnaryOpen {
+                        request: H2UnaryRequest::Packed(packed),
+                        receiver,
+                    }))
+                    .is_ok()
+            );
+            token
+        };
+        let first = publish();
+        let _second = publish();
+        connection.drive_published();
+        let headers = read_wire_frame(&mut peer).await;
+        let data = read_wire_frame(&mut peer).await;
+        assert_eq!(headers.header.kind, FrameKind::Headers);
+        assert_eq!(data.header.kind, FrameKind::Data);
+        assert_eq!(headers.header.stream_id.as_u32(), 1);
+        assert_eq!(data.header.stream_id, headers.header.stream_id);
+
+        assert!(first.cancel());
+        assert!(!first.cancel());
+        let reset = read_wire_frame(&mut peer).await;
+        assert_eq!(reset.header.kind, FrameKind::RstStream);
+        assert_eq!(reset.header.stream_id, headers.header.stream_id);
+        assert_eq!(flatten(&reset.payload), (ErrorCode::Cancel as u32).to_be_bytes());
+        let next = read_wire_frame(&mut peer).await;
+        assert_eq!(next.header.kind, FrameKind::Headers);
+        assert_eq!(next.header.stream_id.as_u32(), 3);
+        let next_data = read_wire_frame(&mut peer).await;
+        assert_eq!(next_data.header.kind, FrameKind::Data);
+        assert_eq!(next_data.header.stream_id, next.header.stream_id);
+        peer.write_all(&flatten(&frame::encode(ping_frame([1; 8])).unwrap())).await.unwrap();
+        let pong = read_wire_frame(&mut peer).await;
+        assert_eq!(pong.header.kind, FrameKind::Ping);
+        assert!(pong.header.flags.contains(FrameFlags::ACK));
+        connection.close();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn producer_can_open_and_pack_streams_while_socket_is_owned() {
     tokio::time::timeout(Duration::from_secs(2), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

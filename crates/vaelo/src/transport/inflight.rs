@@ -83,7 +83,7 @@ enum CallCompletion {
     Full(CallOutput),
     Packed {
         payload: IoBuf,
-        retired: RetiredH2Stream,
+        retired: Option<RetiredH2Stream>,
         latency: Duration,
         #[cfg(feature = "profile")]
         h2_trace_id: Option<u32>,
@@ -111,7 +111,7 @@ impl CallCompletion {
                 #[cfg(feature = "profile")]
                 h2_trace_id,
                 deferred_headers: None,
-                _retired_h2: Some(retired),
+                _retired_h2: retired,
             },
         }
     }
@@ -253,7 +253,7 @@ impl CallContext {
     pub(crate) fn complete_packed_success(
         &self,
         payload: IoBuf,
-        retired: RetiredH2Stream,
+        retired: Option<RetiredH2Stream>,
     ) -> (bool, Option<ClientActivityGuard>) {
         #[cfg(feature = "profile")]
         let trace_id;

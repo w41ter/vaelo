@@ -220,6 +220,7 @@ struct H2WriterCore {
 enum StreamClose {
     EndpointsDropped(StreamId),
     Cancel(StreamId, Option<ResourceId<H2StreamShared>>),
+    CancelPacked(StreamId),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -353,7 +354,8 @@ impl PeerBatch {
 
 enum ReaderCommand {
     Register(Resource<H2StreamShared>, Option<UnaryReceiver>),
-    RegisterPackedBatch(Vec<(Resource<H2StreamShared>, UnaryReceiver)>),
+    RegisterPackedBatch(Vec<(StreamId, UnaryReceiver)>),
+    CancelPacked(StreamId),
     LocalOpened(u32),
     Retire(StreamId),
     RetireBatch(smallvec::SmallVec<[StreamId; 4]>),
@@ -746,7 +748,16 @@ pub(crate) struct H2SendStream {
 pub(crate) struct H2StreamCancel {
     connection: ResourceId<H2Connection>,
     stream_id: StreamId,
-    resource: Option<ResourceId<H2StreamShared>>,
+    target: StreamCancelTarget,
+}
+
+#[derive(Clone, Copy)]
+enum StreamCancelTarget {
+    Stream,
+    Detachable(ResourceId<H2StreamShared>),
+    // Packed client opens register with the reader before they reach the wire.
+    // Cancellation for those opens follows the same reader command queue.
+    Packed,
 }
 
 pub(crate) struct H2RecvStream {
@@ -1711,19 +1722,6 @@ impl H2Connection {
                 return Ok(drained);
             };
             core.next_local_stream_id = core.next_local_stream_id.saturating_add(2);
-            let slot = match unsafe { H2StreamShared::resource_pool().acquire_uninit() } {
-                Ok(slot) => slot,
-                Err(_) => {
-                    self.publish_packed_opens(&mut registers);
-                    open.fail(OpenStreamError::Busy);
-                    return Ok(drained);
-                }
-            };
-            let stream = slot.write(Self::stream_shared(
-                id,
-                self.resource_id(),
-                core.peer_settings.initial_window_size,
-            ));
             let open = match open {
                 PendingOpen::Unary(H2UnaryOpen {
                     request: H2UnaryRequest::Packed(packed),
@@ -1735,27 +1733,18 @@ impl H2Connection {
                     && packed.fits(core, i64::from(core.peer_settings.initial_window_size)) =>
                 {
                     let cancel = H2StreamCancel {
-                        connection: stream.connection,
+                        connection: self.resource_id(),
                         stream_id: id,
-                        resource: Some(stream.id()),
+                        target: StreamCancelTarget::Packed,
                     };
                     Timeline::client().point(id.as_u32(), "opened");
                     if receiver.bind(cancel) {
-                        // The stream remains private until the batch of reader
-                        // registrations is published ahead of the wire batch.
-                        stream.state.store(
-                            STREAM_WIRE_OPEN
-                                | STREAM_LOCAL_CLOSED
-                                | STREAM_CAN_DETACH
-                                | STREAM_DETACHED,
-                            Ordering::Release,
-                        );
                         core.last_local_stream_id = id.as_u32();
                         core.next_wire_stream_id = core.next_local_stream_id;
                         core.timeline.point(id.as_u32(), "drain");
                         core.connection_send_window -= packed.data_len as i64;
                         Self::append_packed_bytes(core, id, packed);
-                        registers.push((stream, receiver));
+                        registers.push((id, receiver));
                         drained += 1;
                     }
                     continue;
@@ -1763,12 +1752,24 @@ impl H2Connection {
                 open => open,
             };
             self.publish_packed_opens(&mut registers);
+            let slot = match unsafe { H2StreamShared::resource_pool().acquire_uninit() } {
+                Ok(slot) => slot,
+                Err(_) => {
+                    open.fail(OpenStreamError::Busy);
+                    return Ok(drained);
+                }
+            };
+            let stream = slot.write(Self::stream_shared(
+                id,
+                self.resource_id(),
+                core.peer_settings.initial_window_size,
+            ));
             core.streams.insert(id, stream.clone());
             if let PendingOpen::Unary(H2UnaryOpen { request, mut receiver }) = open {
                 let cancel = H2StreamCancel {
                     connection: stream.connection,
                     stream_id: id,
-                    resource: Some(stream.id()),
+                    target: StreamCancelTarget::Detachable(stream.id()),
                 };
                 Timeline::client().point(id.as_u32(), "opened");
                 if receiver.bind(cancel) {
@@ -1818,10 +1819,7 @@ impl H2Connection {
         Ok(drained)
     }
 
-    fn publish_packed_opens(
-        &self,
-        registrations: &mut Vec<(Resource<H2StreamShared>, UnaryReceiver)>,
-    ) {
+    fn publish_packed_opens(&self, registrations: &mut Vec<(StreamId, UnaryReceiver)>) {
         if !registrations.is_empty() {
             self.detached_unary.fetch_add(registrations.len(), Ordering::SeqCst);
             self.reader_commands
@@ -1896,6 +1894,10 @@ impl H2Connection {
         let (id, endpoints, detached) = match close {
             StreamClose::EndpointsDropped(id) => (id, true, None),
             StreamClose::Cancel(id, detached) => (id, false, detached),
+            StreamClose::CancelPacked(id) => {
+                self.notify_reader(ReaderCommand::CancelPacked(id));
+                return;
+            }
         };
         let Entry::Occupied(entry) = core.streams.entry(id) else {
             if let Some(stream) = detached.and_then(|id| H2StreamShared::resource_pool().get(id))
@@ -2855,7 +2857,7 @@ impl H2SendStream {
         H2StreamCancel {
             connection: self.shared.connection,
             stream_id: self.shared.id,
-            resource: None,
+            target: StreamCancelTarget::Stream,
         }
     }
 
@@ -3131,10 +3133,14 @@ impl H2StreamCancel {
         let Some(connection) = H2Connection::resource_pool().get(self.connection) else {
             return;
         };
-        H2Connection::request_stream_close(
-            connection,
-            StreamClose::Cancel(self.stream_id, self.resource),
-        );
+        let close = match self.target {
+            StreamCancelTarget::Stream => StreamClose::Cancel(self.stream_id, None),
+            StreamCancelTarget::Detachable(resource) => {
+                StreamClose::Cancel(self.stream_id, Some(resource))
+            }
+            StreamCancelTarget::Packed => StreamClose::CancelPacked(self.stream_id),
+        };
+        H2Connection::request_stream_close(connection, close);
     }
 }
 
