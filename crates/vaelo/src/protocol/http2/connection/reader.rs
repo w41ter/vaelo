@@ -7,7 +7,7 @@ use std::time::Instant;
 use slab::Slab;
 
 use super::*;
-use crate::protocol::grpc::server::PendingRequest;
+use crate::protocol::grpc::server::{PendingRequest, ReadyRequest};
 use crate::protocol::http2::server::{ServerSession, is_grpc};
 use crate::runtime::TimeScheduler;
 
@@ -79,6 +79,7 @@ struct RequestDispatch {
     // Reuse incomplete request storage without growing each receive entry.
     requests: Slab<PendingRequest>,
     deadlines: BTreeSet<(Instant, StreamId)>,
+    ready: Vec<ReadyRequest>,
 }
 
 struct HeaderReception<'a> {
@@ -198,6 +199,7 @@ impl H2Reader {
                 self.error = Some(error);
                 self.publish(WriterMeta::Error(error));
             }
+            self.dispatch.flush_unary();
             if !self.connection.commands.is_empty() {
                 self.connection.defer_writer();
             }
@@ -334,7 +336,7 @@ impl H2Reader {
                         dispatch.deadlines.remove(&(deadline, id));
                     }
                     if let Some(message) = message {
-                        dispatch.session.as_ref().unwrap().dispatch_unary(request.finish(message));
+                        dispatch.queue_unary(request.finish(message));
                     } else {
                         Self::validate_request_headers(connection, error, request);
                     }
@@ -453,6 +455,30 @@ impl H2Reader {
 }
 
 impl RequestDispatch {
+    fn queue_unary(&mut self, request: ReadyRequest) {
+        const DISPATCH_BATCH: usize = 16;
+        self.ready.push(request);
+        if self.ready.len() == DISPATCH_BATCH {
+            self.flush_unary();
+        }
+    }
+
+    fn flush_unary(&mut self) {
+        match self.ready.len() {
+            0 => {}
+            1 => self.session.as_ref().unwrap().dispatch_unary(self.ready.pop().unwrap()),
+            _ => {
+                let requests = std::mem::take(&mut self.ready);
+                let session = self.session.as_ref().unwrap().clone();
+                tokio::spawn(async move {
+                    for request in requests {
+                        session.dispatch_unary(request);
+                    }
+                });
+            }
+        }
+    }
+
     fn install_unary(
         &mut self,
         recv: &mut RecvStreamState,
@@ -461,7 +487,7 @@ impl RequestDispatch {
         recv.target = ReceiveTarget::ServerUnary(None);
         match request.take_ready() {
             Some(Some(message)) => {
-                self.session.as_ref().unwrap().dispatch_unary(request.finish(message));
+                self.queue_unary(request.finish(message));
             }
             Some(None) => {
                 request.validate_headers().map_err(|_| RecvStreamError::CompressionError)?
