@@ -969,10 +969,11 @@ impl H2Reader {
         let mut recv = entry.remove();
 
         let _time = self.timeline.scope(Step::ReadFrameHandle);
-        let payload = self
-            .input
-            .split_after_prefix(data_offset + MESSAGE_PREFIX_LEN, bytes - MESSAGE_PREFIX_LEN);
-        self.input.consume(end - data_offset - bytes);
+        let payload = self.input.split_after_prefix_discarding_tail(
+            data_offset + MESSAGE_PREFIX_LEN,
+            bytes - MESSAGE_PREFIX_LEN,
+            end - data_offset - bytes,
+        );
         self.connection_recv_window -= bytes as i64;
         let _ = recv.shared.state.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
             Some((state | STREAM_REMOTE_CLOSED) & !STREAM_DETACHED)

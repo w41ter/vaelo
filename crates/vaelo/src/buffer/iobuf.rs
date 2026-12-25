@@ -592,7 +592,18 @@ impl IoBuf {
 
     /// Discard a prefix and move out the following bytes.
     pub(crate) fn split_after_prefix(&mut self, prefix: usize, count: usize) -> Self {
-        let end = prefix + count;
+        self.split_after_prefix_discarding_tail(prefix, count, 0)
+    }
+
+    /// Move out a payload while consuming both its prefix and its tail.
+    #[inline]
+    pub(crate) fn split_after_prefix_discarding_tail(
+        &mut self,
+        prefix: usize,
+        count: usize,
+        tail: usize,
+    ) -> Self {
+        let end = prefix + count + tail;
         debug_assert!(prefix > 0 && end <= self.len);
         if count != 0 {
             let front = self.refs.front_mut().expect("nonempty IoBuf has a front range");
@@ -614,7 +625,11 @@ impl IoBuf {
             }
         }
         self.consume(prefix);
-        self.split_to(count)
+        let payload = self.split_to(count);
+        if tail != 0 {
+            self.consume(tail);
+        }
+        payload
     }
 
     pub fn chunks(&self) -> IoBufChunks<'_> {
