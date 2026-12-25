@@ -2369,7 +2369,10 @@ impl H2Connection {
             }
         }
 
-        stream.write_ready.store(false, Ordering::Release);
+        // The producer publishes with `swap(true)`. Clearing readiness with
+        // another RMW orders it with that publication instead of letting the
+        // following queue recheck run before this clear is visible.
+        stream.write_ready.swap(false, Ordering::AcqRel);
         let Some(outbound) = stream.outbound_if_present() else { return Ok(()) };
         if outbound.is_empty() || stream.write_ready.swap(true, Ordering::AcqRel) {
             return Ok(());
@@ -2853,6 +2856,28 @@ impl H2SendStream {
         self.shared.headers_sent.load(Ordering::Acquire)
     }
 
+    /// Registers the sender waker and publishes that this stream is waiting.
+    ///
+    /// The writer clears `send_waiting` with `swap(false, AcqRel)` after it
+    /// removes work from the outbound queue. Publishing the wait with another
+    /// read-modify-write puts both sides in one modification order: if the
+    /// writer sees this wait it wakes the sender, and if it does not, this
+    /// side's recheck is ordered after the dequeue. A plain release store
+    /// instead lets the writer read `false` while this side's recheck,
+    /// reordered before the store becomes visible, observes the dequeue;
+    /// both sides then miss each other and leave the sender asleep.
+    fn register_sender_wait(&self, context: &mut Context<'_>) {
+        let io = self.shared.io();
+        register_waker(&mut io.send_waker.lock().unwrap(), context.waker());
+        io.send_waiting.swap(true, Ordering::AcqRel);
+    }
+
+    fn clear_sender_wait(&self) {
+        let io = self.shared.io();
+        io.send_waiting.store(false, Ordering::Release);
+        io.send_waker.lock().unwrap().take();
+    }
+
     pub(crate) fn cancel_handle(&self) -> H2StreamCancel {
         H2StreamCancel {
             connection: self.shared.connection,
@@ -3056,13 +3081,11 @@ impl H2SendStream {
             {
                 return Poll::Ready(Ok(()));
             }
-            register_waker(&mut self.shared.io().send_waker.lock().unwrap(), context.waker());
-            self.shared.io().send_waiting.store(true, Ordering::Release);
+            self.register_sender_wait(context);
             if self.shared.outbound().is_empty()
                 && self.shared.state.load(Ordering::Acquire) & STREAM_DIRECT_SEND_PENDING == 0
             {
-                self.shared.io().send_waiting.store(false, Ordering::Release);
-                self.shared.io().send_waker.lock().unwrap().take();
+                self.clear_sender_wait();
                 continue;
             }
             return Poll::Pending;
@@ -3083,14 +3106,12 @@ impl H2SendStream {
                 Err(error) => return Poll::Ready(Err(error)),
             }
 
-            register_waker(&mut self.shared.io().send_waker.lock().unwrap(), context.waker());
-            self.shared.io().send_waiting.store(true, Ordering::Release);
+            self.register_sender_wait(context);
 
             // The consumer may have freed capacity immediately before waiter
             // publication. Recheck after publishing to avoid a lost wakeup.
             if !self.shared.outbound().is_full() {
-                self.shared.io().send_waiting.store(false, Ordering::Release);
-                self.shared.io().send_waker.lock().unwrap().take();
+                self.clear_sender_wait();
                 continue;
             }
             return Poll::Pending;
@@ -3111,11 +3132,9 @@ impl H2SendStream {
                 Err(error) => return Poll::Ready(Err(error)),
             }
 
-            register_waker(&mut self.shared.io().send_waker.lock().unwrap(), context.waker());
-            self.shared.io().send_waiting.store(true, Ordering::Release);
+            self.register_sender_wait(context);
             if !self.shared.outbound().is_full() {
-                self.shared.io().send_waiting.store(false, Ordering::Release);
-                self.shared.io().send_waker.lock().unwrap().take();
+                self.clear_sender_wait();
                 continue;
             }
             return Poll::Pending;
