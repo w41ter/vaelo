@@ -285,6 +285,7 @@ enum ConnectionCommand {
 
 enum WriterMeta {
     PeerOpen(Resource<H2StreamShared>),
+    PeerOpenBatch(Vec<Resource<H2StreamShared>>),
     PeerEnd(StreamId),
     Incoming(Frame),
     Outgoing(Frame),
@@ -1259,11 +1260,11 @@ impl H2Connection {
     ) -> Result<(), RecvStreamError> {
         match meta {
             WriterMeta::Error(error) => return Err(error),
-            WriterMeta::PeerOpen(stream) => {
-                unsafe { &mut *stream.send.get() }.send_window =
-                    i64::from(core.peer_settings.initial_window_size);
-                core.last_peer_stream_id = core.last_peer_stream_id.max(stream.id.as_u32());
-                core.streams.insert(stream.id, stream);
+            WriterMeta::PeerOpen(stream) => Self::register_peer_open(core, stream),
+            WriterMeta::PeerOpenBatch(streams) => {
+                for stream in streams {
+                    Self::register_peer_open(core, stream);
+                }
             }
             WriterMeta::PeerEnd(id) => {
                 if let Some(stream) = core.streams.get(&id) {
@@ -1503,6 +1504,14 @@ impl H2Connection {
         if let Some(connection) = H2Connection::resource_pool().get(stream.connection) {
             connection.publish_ready(stream.clone());
         }
+    }
+
+    fn register_peer_open(core: &mut H2WriterCore, stream: Resource<H2StreamShared>) {
+        // SAFETY: the protocol owner sets the initial send window.
+        unsafe { &mut *stream.send.get() }.send_window =
+            i64::from(core.peer_settings.initial_window_size);
+        core.last_peer_stream_id = core.last_peer_stream_id.max(stream.id.as_u32());
+        core.streams.insert(stream.id, stream);
     }
 
     fn service_pending_opens(&self, core: &mut H2WriterCore) -> Result<usize, ()> {

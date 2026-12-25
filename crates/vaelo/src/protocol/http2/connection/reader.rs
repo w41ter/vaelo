@@ -13,6 +13,8 @@ use crate::protocol::http2::server::{ServerSession, is_grpc};
 use crate::runtime::TimeScheduler;
 use crate::server::MethodId;
 
+const DISPATCH_BATCH: usize = 16;
+
 struct RecvStreamState {
     shared: Resource<H2StreamShared>,
     target: ReceiveTarget,
@@ -82,6 +84,7 @@ struct RequestDispatch {
     requests: Slab<PendingRequest>,
     deadlines: BTreeSet<(Instant, StreamId)>,
     ready: Vec<ReadyRequest>,
+    peer_opens: Vec<Resource<H2StreamShared>>,
     packed_route: Option<(HeaderBlock, MethodId)>,
 }
 
@@ -459,11 +462,19 @@ impl H2Reader {
 
 impl RequestDispatch {
     fn queue_unary(&mut self, request: ReadyRequest) {
-        const DISPATCH_BATCH: usize = 16;
         self.ready.push(request);
         if self.ready.len() == DISPATCH_BATCH {
             self.flush_unary();
         }
+    }
+
+    fn flush_peer_opens(&mut self, connection: &H2Connection) {
+        let meta = match self.peer_opens.len() {
+            0 => return,
+            1 => WriterMeta::PeerOpen(self.peer_opens.pop().unwrap()),
+            _ => WriterMeta::PeerOpenBatch(std::mem::take(&mut self.peer_opens)),
+        };
+        connection.commands.push(ConnectionCommand::Read(meta));
     }
 
     fn flush_unary(&mut self) {
@@ -834,6 +845,9 @@ impl H2Reader {
                 *frames += 2;
                 continue;
             }
+            // The writer must see these opens before later wire control or
+            // responses from a batch of handlers.
+            self.dispatch.flush_peer_opens(&self.connection);
             let decode_time = self.timeline.scope(Step::ReadFrameDecode);
             let decoded = frame::decode(&mut self.input, self.local_max_frame_size)
                 .map_err(|_| RecvStreamError::ProtocolError)?;
@@ -977,6 +991,7 @@ impl H2Reader {
         recv.headers_received = true;
         recv.remote_closed = true;
         recv.shared.state.fetch_or(STREAM_REMOTE_CLOSED, Ordering::AcqRel);
+        self.dispatch.peer_opens.push(recv.shared.clone());
         let stream = H2Stream::new(recv.shared.clone(), self.connection.clone());
         self.streams.insert(id, recv);
         #[cfg(feature = "profile")]
@@ -984,6 +999,9 @@ impl H2Reader {
             self.timeline.point_at(id.as_u32(), "socket_read", at);
         }
         self.timeline.point(id.as_u32(), "decoded");
+        if self.dispatch.ready.len() + 1 == DISPATCH_BATCH {
+            self.dispatch.flush_peer_opens(&self.connection);
+        }
         self.dispatch.queue_unary(ReadyRequest::from_packed(stream, headers, route, message));
         self.return_unary_credit(id, bytes, false);
         true
@@ -1286,7 +1304,6 @@ impl H2Reader {
         let shared = self.connection.new_stream_shared(id, INITIAL_WINDOW_SIZE as u32).ok()?;
         self.last_peer_stream_id = id.as_u32();
         shared.state.fetch_or(STREAM_WIRE_OPEN, Ordering::Release);
-        self.publish(WriterMeta::PeerOpen(shared.clone()));
         Some(RecvStreamState::new(shared, None, self.stream_window_size))
     }
 
@@ -1340,8 +1357,6 @@ impl H2Reader {
     }
 }
 
-// Recognize one complete response without consuming any bytes on a miss.
-// The normal reader still processes fragmented, interleaved and non-OK frames.
 fn contiguous_frame(input: &[u8], max_frame_size: u32) -> Option<(FrameHeader, &[u8], &[u8])> {
     let header = FrameHeader::parse(input.first_chunk()?);
     if header.length > max_frame_size {
@@ -1352,6 +1367,7 @@ fn contiguous_frame(input: &[u8], max_frame_size: u32) -> Option<(FrameHeader, &
     Some((header, payload, rest))
 }
 
+// Leave fragmented and interleaved responses to the regular frame reader.
 fn packed_unary_frames<'a>(
     input: &'a [u8],
     initial: &[u8],
@@ -1420,6 +1436,7 @@ impl H2Reader {
                 )));
                 return Ok(());
             };
+            self.publish(WriterMeta::PeerOpen(stream.shared.clone()));
             self.streams.entry(id).insert_entry(stream)
         } else {
             match self.streams.entry(id) {
@@ -1544,6 +1561,53 @@ mod tests {
 
     use super::*;
     use crate::transport::TcpTransport;
+
+    #[test]
+    fn packed_unary_requires_complete_frames_for_one_stream() {
+        let initial = b"headers";
+        let payload = b"message";
+        let trailers = b"trailers";
+        let stream_id = StreamId::new(1).unwrap();
+        let mut wire = Vec::new();
+        for (kind, flags, bytes) in [
+            (FrameKind::Headers, FrameFlags::END_HEADERS, &initial[..]),
+            (FrameKind::Data, 0, &payload[..]),
+            (FrameKind::Headers, FrameFlags::END_HEADERS | FrameFlags::END_STREAM, &trailers[..]),
+        ] {
+            let mut header = [0; frame::FRAME_HEADER_LEN];
+            FrameHeader {
+                length: bytes.len() as u32,
+                kind,
+                flags: FrameFlags::new(flags),
+                stream_id,
+            }
+            .encode_into(&mut header);
+            wire.extend_from_slice(&header);
+            wire.extend_from_slice(bytes);
+        }
+
+        let (id, data_offset, data, end) =
+            packed_unary_frames(&wire, initial, trailers, frame::DEFAULT_MAX_FRAME_SIZE).unwrap();
+        assert_eq!(id, stream_id);
+        assert_eq!(data, payload);
+        assert_eq!(&wire[data_offset..][..payload.len()], payload);
+        assert_eq!(end, wire.len());
+        for cutoff in 0..wire.len() {
+            assert!(
+                packed_unary_frames(
+                    &wire[..cutoff],
+                    initial,
+                    trailers,
+                    frame::DEFAULT_MAX_FRAME_SIZE
+                )
+                .is_none()
+            );
+        }
+        wire[data_offset - 1] = 3;
+        assert!(
+            packed_unary_frames(&wire, initial, trailers, frame::DEFAULT_MAX_FRAME_SIZE).is_none()
+        );
+    }
 
     #[tokio::test]
     async fn streaming_and_unary_contribute_to_one_connection_update() {
