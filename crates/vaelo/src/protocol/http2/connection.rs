@@ -15,7 +15,7 @@ use std::io::{self, IoSlice};
 use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
@@ -170,6 +170,8 @@ pub(crate) struct H2Connection {
     waiting_peer_batch: AtomicBool,
     packed_resets: OnceLock<Mutex<HashSet<StreamId>>>,
     commands: SegQueue<ConnectionCommand>,
+    registered_peer_high: AtomicU32,
+    packed_outbound: OnceLock<Box<SegQueue<PackedResponse>>>,
     #[cfg(test)]
     accepted_streams: ArrayQueue<AcceptedStream>,
     ready_credits: OnceLock<Box<SegQueue<Resource<H2StreamShared>>>>,
@@ -201,7 +203,7 @@ struct H2WriterCore {
     last_local_stream_id: u32,
     streams: HashMap<StreamId, Resource<H2StreamShared>>,
     ready_streams: VecDeque<Resource<H2StreamShared>>,
-    ready_packed: VecDeque<(Resource<H2StreamShared>, PackedUnary)>,
+    ready_packed: VecDeque<PackedResponse>,
     packed_retired: smallvec::SmallVec<[StreamId; 4]>,
     terminal_streams: VecDeque<StreamId>,
     pending_opens: VecDeque<PendingOpen>,
@@ -286,6 +288,8 @@ enum ConnectionCommand {
     CloseStream(StreamClose),
     Close,
 }
+
+type PackedResponse = (Resource<H2StreamShared>, PackedUnary);
 
 enum WriterMeta {
     PeerOpen(Resource<H2StreamShared>),
@@ -1001,6 +1005,8 @@ impl H2Connection {
                 waiting_peer_batch: AtomicBool::new(false),
                 packed_resets: OnceLock::new(),
                 commands: SegQueue::new(),
+                registered_peer_high: AtomicU32::new(0),
+                packed_outbound: OnceLock::new(),
                 #[cfg(test)]
                 accepted_streams: ArrayQueue::new(ACCEPTED_STREAMS),
                 ready_credits: OnceLock::new(),
@@ -1307,6 +1313,7 @@ impl H2Connection {
         if !core.control_frames.is_empty()
             || !core.ready_streams.is_empty()
             || !core.ready_packed.is_empty()
+            || self.packed_outbound_pending()
         {
             DriveOutcome::More
         } else {
@@ -1345,6 +1352,13 @@ impl H2Connection {
             }
             streams += 1;
         }
+        if let Some(outbound) = self.packed_outbound.get() {
+            while core.batch.bytes < core.write_limit {
+                let Some((stream, packed)) = outbound.pop() else { break };
+                self.drain_packed_response(core, stream, packed)?;
+                streams += 1;
+            }
+        }
         drop(ready_time);
         {
             let _time = core.timeline.scope(Step::WriteReapStreams);
@@ -1375,11 +1389,15 @@ impl H2Connection {
     ) -> Result<(), RecvStreamError> {
         match meta {
             WriterMeta::Error(error) => return Err(error),
-            WriterMeta::PeerOpen(stream) => Self::register_peer_open(core, stream),
+            WriterMeta::PeerOpen(stream) => {
+                Self::register_peer_open(core, stream);
+                self.registered_peer_high.store(core.last_peer_stream_id, Ordering::Release);
+            }
             WriterMeta::PeerOpenBatch(streams) => {
                 for stream in streams {
                     Self::register_peer_open(core, stream);
                 }
+                self.registered_peer_high.store(core.last_peer_stream_id, Ordering::Release);
             }
             WriterMeta::CancelPackedPeer(id) => {
                 if let Some(stream) = core.streams.get(&id) {
@@ -1652,6 +1670,7 @@ impl H2Connection {
                 self.notify_reader(ReaderCommand::Retire(id));
             }
         }
+        self.registered_peer_high.store(core.last_peer_stream_id, Ordering::Release);
         true
     }
 
@@ -2176,6 +2195,7 @@ impl H2Connection {
         let id = stream.id;
         if stream.state.load(Ordering::Acquire) & STREAM_FAILED == 0 {
             let owner = unsafe { &mut *stream.send.get() };
+            owner.remote_closed = true;
             if packed.fits(core, owner.send_window) && core.streams.remove(&id).is_some() {
                 core.timeline.point(id.as_u32(), "drain");
                 core.connection_send_window -= packed.data_len as i64;
@@ -2447,6 +2467,12 @@ impl H2Connection {
     fn has_immediate_work(&self) -> bool {
         self.notified.load(Ordering::SeqCst)
             || !self.waiting_peer_batch.load(Ordering::Acquire) && !self.commands.is_empty()
+            || self.packed_outbound_pending()
+                && !self.socket_queue.lock().unwrap().wait_for_capacity()
+    }
+
+    fn packed_outbound_pending(&self) -> bool {
+        self.packed_outbound.get().is_some_and(|queue| !queue.is_empty())
     }
 
     fn start_reader(reader: H2Reader) {
@@ -2502,6 +2528,12 @@ impl H2Connection {
     }
 
     fn fail_queued_commands(&self) {
+        if let Some(outbound) = self.packed_outbound.get() {
+            while let Some((stream, _)) = outbound.pop() {
+                stream.state.fetch_and(!STREAM_DIRECT_SEND_PENDING, Ordering::AcqRel);
+                stream.fail_receiver(RecvStreamError::ConnectionClosed);
+            }
+        }
         while let Some(command) = self.commands.pop() {
             match command {
                 ConnectionCommand::OpenStream(open) => open.fail(OpenStreamError::ConnectionClosed),
@@ -2857,7 +2889,8 @@ impl H2SendStream {
     }
 
     pub(crate) fn send_direct(&mut self, direct: H2DirectSend) -> Result<(), SendBatchError> {
-        if self.shared.state.load(Ordering::Acquire) & (STREAM_SEND_CLOSED | STREAM_FAILED) != 0 {
+        let state = self.shared.state.load(Ordering::Acquire);
+        if state & (STREAM_SEND_CLOSED | STREAM_FAILED) != 0 {
             return Err(SendBatchError::Closed);
         }
         let connection = &self.connection;
@@ -2881,6 +2914,25 @@ impl H2SendStream {
             .state
             .fetch_or(STREAM_SEND_CLOSED | STREAM_DIRECT_SEND_PENDING, Ordering::AcqRel);
         connection.timeline.point(self.shared.id.as_u32(), "published");
+        let direct = match direct {
+            H2DirectSend(DirectSend::Packed(packed))
+                if connection.role == ConnectionRole::Server
+                    && state & (STREAM_WIRE_OPEN | STREAM_REMOTE_CLOSED)
+                        == STREAM_WIRE_OPEN | STREAM_REMOTE_CLOSED
+                    && self.shared.id.as_u32()
+                        <= connection.registered_peer_high.load(Ordering::Acquire) =>
+            {
+                // The writer already knows this peer stream. Queue the packet
+                // directly and leave settings, flow credit and retire to it.
+                connection
+                    .packed_outbound
+                    .get_or_init(|| Box::new(SegQueue::new()))
+                    .push((self.shared.clone(), packed));
+                connection.drive_published();
+                return Ok(());
+            }
+            direct => direct,
+        };
         connection.commands.push(ConnectionCommand::SendComplete(self.shared.clone(), direct));
         connection.drive_published();
         Ok(())
