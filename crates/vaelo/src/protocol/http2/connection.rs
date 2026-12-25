@@ -900,7 +900,7 @@ impl H2Connection {
     }
 
     fn mark_work(&self) {
-        self.notified.store(true, Ordering::Release);
+        self.notified.store(true, Ordering::SeqCst);
     }
 
     /// The server session supplies the reader for this connection.
@@ -1089,12 +1089,21 @@ impl H2Connection {
 
     // Never run arbitrary write work on the reader or from a TCP callback.
     fn defer_writer(&self) {
-        if !self.writer_owned.swap(true, Ordering::AcqRel) {
+        // Command publication (SegQueue's tail update) and explicit work
+        // notification precede this SC load. If it sees the active owner,
+        // that owner's SC release and work check follow the publication.
+        if !self.writer_owned.load(Ordering::SeqCst)
+            && self
+                .writer_owned
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
             let connection = self.resource().expect("live connection");
             self.runtime.spawn(async move {
-                // Allow concurrently runnable producers to join a multiplexed
-                // write. No timer, minimum queue depth or persistent driver.
-                if connection.multiplexed.load(Ordering::Relaxed) {
+                // Give a small multiplexed batch a turn for other producers to
+                // join it. An existing backlog is enough work to start now.
+                if connection.multiplexed.load(Ordering::Relaxed) && connection.commands.len() < 16
+                {
                     tokio::task::yield_now().await;
                 }
                 Self::drive_owned(connection)
@@ -1150,7 +1159,7 @@ impl H2Connection {
         let acquire_time = connection.timeline.scope(Step::WriteOwnerAcquire);
         // The losing RMW publishes the preceding enqueue to the releasing
         // owner. A producer arriving after release becomes the next owner.
-        if connection.writer_owned.swap(true, Ordering::AcqRel) {
+        if connection.writer_owned.swap(true, Ordering::SeqCst) {
             return false;
         }
         drop(acquire_time);
@@ -1173,7 +1182,7 @@ impl H2Connection {
             (outcome, send)
         };
 
-        connection.writer_owned.swap(false, Ordering::AcqRel);
+        connection.writer_owned.store(false, Ordering::SeqCst);
         match outcome {
             DriveOutcome::Idle | DriveOutcome::More => {
                 if connection.has_immediate_work() {
@@ -2370,7 +2379,7 @@ impl H2Connection {
     }
 
     fn has_immediate_work(&self) -> bool {
-        self.notified.load(Ordering::Acquire)
+        self.notified.load(Ordering::SeqCst)
             || !self.waiting_peer_batch.load(Ordering::Acquire) && !self.commands.is_empty()
     }
 
