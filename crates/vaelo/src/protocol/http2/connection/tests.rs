@@ -1861,9 +1861,9 @@ async fn grpc_streams_use_per_message_instead_of_cumulative_http_body_limit() {
     let socket = TcpSocket::resource_pool()
         .acquire_with_init(|| TcpSocket::new(TcpTransport::new(client)))
         .unwrap();
-    let connection = H2Connection::new(ConnectionRole::Client, socket);
     let mut encoder = HpackEncoder::new(HpackConfig::default());
-    let mut wire = flatten(&frame::encode(Settings::default().frame(false)).unwrap());
+    let mut wire = CLIENT_PREFACE.to_vec();
+    wire.extend(flatten(&frame::encode(Settings::default().frame(false)).unwrap()));
     wire.extend(flatten(
         &frame::encode(request_headers_frame(&mut encoder, 1, Some(b"application/grpc+proto")))
             .unwrap(),
@@ -1884,19 +1884,17 @@ async fn grpc_streams_use_per_message_instead_of_cumulative_http_body_limit() {
     }
     wire.extend(flatten(&frame::encode(request_headers_frame(&mut encoder, 3, None)).unwrap()));
     wire.extend(data_frames(3, 5));
-    let reader = H2Reader::new(
-        connection.clone(),
-        ConnectionRole::Server,
+    let (connection, reader) = H2Connection::new_server(
+        socket,
         payload(&wire),
-        HpackConfig::default(),
-        Some(H2ServerLimits {
+        H2ServerLimits {
             max_header_size: 32768,
             max_body_size: 4,
             max_concurrent_streams: None,
             http2: Http2Options::default(),
-        }),
-        Http2Options::default(),
-    );
+        },
+    )
+    .unwrap();
     tokio::spawn(reader.run());
     let accepted = [
         H2Connection::read_server_stream(&connection).await.unwrap(),

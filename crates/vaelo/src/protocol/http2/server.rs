@@ -15,10 +15,10 @@ use super::connection::{
 use super::hpack::{DeferredHeaders, HeaderBlock, HeaderField, HeaderIndexing};
 use crate::error::{Error, Result};
 use crate::http::{Frame as HttpFrame, Incoming, SizeHint};
-use crate::protocol::grpc::server::{PendingRequest, UnaryHeaders};
+use crate::protocol::grpc::server::{PendingRequest, UnaryHeaders, UnaryRequestContext};
 use crate::runtime::profile::h2::{Step, Timeline};
 use crate::server::http::{HttpResponse, dispatch};
-use crate::server::{MethodId, ServerRequestContext, ServerSessionContext};
+use crate::server::{MethodId, ServerSessionContext};
 use crate::transport::tcp::TcpConnection;
 use crate::{IoBuf, Resource, StaticResource};
 
@@ -81,24 +81,19 @@ impl ServerSession {
         accepted: AcceptedStream,
         grpc: bool,
     ) -> Option<PendingRequest> {
-        let remote_addr = *self.connection.remote_addr();
         let accepted = if grpc {
             let _time = Timeline::server().scope(Step::ReadRoute);
-            match PendingRequest::new(
-                remote_addr,
-                &self.context.services,
-                accepted,
-                self.context.grpc_options,
-            ) {
+            match PendingRequest::new(&self.context.services, accepted, self.context.grpc_options) {
                 Ok(request) => return Some(request),
                 Err(accepted) => accepted,
             }
         } else {
             accepted
         };
+        let remote_addr = *self.connection.remote_addr();
         let session = self.clone();
         spawn_service(
-            move || async move { session.handle_stream(remote_addr, accepted, grpc).await },
+            async move { session.handle_stream(remote_addr, accepted, grpc).await },
             remote_addr,
         );
         None
@@ -107,19 +102,19 @@ impl ServerSession {
     pub(super) fn resolve_unary(
         &self,
         headers: &HeaderBlock,
-    ) -> Option<(MethodId, ServerRequestContext)> {
+    ) -> Option<(MethodId, UnaryRequestContext)> {
         if !is_grpc(headers) {
             return None;
         }
         let _time = Timeline::server().scope(Step::ReadRoute);
-        PendingRequest::resolve(*self.connection.remote_addr(), &self.context.services, headers)
+        PendingRequest::resolve(&self.context.services, headers)
     }
 
     pub(super) fn accept_deferred_unary(
         &self,
         stream: H2Stream,
         headers: DeferredHeaders,
-        route: (MethodId, ServerRequestContext),
+        route: (MethodId, UnaryRequestContext),
         end_stream: bool,
     ) -> PendingRequest {
         PendingRequest::from_stream(
@@ -143,11 +138,12 @@ impl ServerSession {
         timeline.point(trace_id, "handler_published");
         let session = self.clone();
         spawn_service(
-            move || async move {
+            async move {
                 timeline.point(trace_id, "handler_started");
                 if let Err(error) = crate::protocol::grpc::server::handle_unary_request(
                     &session.context.services,
                     request,
+                    remote_addr,
                     session.context.grpc_options,
                 )
                 .await
@@ -184,26 +180,29 @@ impl ServerSession {
     }
 }
 
-fn spawn_service<F>(call: impl FnOnce() -> F + Send + 'static, remote_addr: SocketAddr)
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    tokio::spawn(async move {
-        let mut call = Box::pin(call());
-        poll_fn(|cx| poll_service(call.as_mut(), cx, remote_addr)).await;
-    });
+fn spawn_service(call: impl Future<Output = ()> + Send + 'static, remote_addr: SocketAddr) {
+    tokio::spawn(ServiceTask { call, remote_addr });
 }
 
-fn poll_service(
-    call: Pin<&mut impl Future<Output = ()>>,
-    cx: &mut Context<'_>,
-    remote_addr: SocketAddr,
-) -> Poll<()> {
-    match catch_unwind(AssertUnwindSafe(|| call.poll(cx))) {
-        Ok(result) => result,
-        Err(_) => {
-            log::warn!("HTTP/2 service panicked: remote={remote_addr}");
-            Poll::Ready(())
+pin_project_lite::pin_project! {
+    struct ServiceTask<F> {
+        #[pin]
+        call: F,
+        remote_addr: SocketAddr,
+    }
+}
+
+impl<F: Future<Output = ()>> Future for ServiceTask<F> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let task = self.project();
+        match catch_unwind(AssertUnwindSafe(|| task.call.poll(cx))) {
+            Ok(result) => result,
+            Err(_) => {
+                log::warn!("HTTP/2 service panicked: remote={}", task.remote_addr);
+                Poll::Ready(())
+            }
         }
     }
 }

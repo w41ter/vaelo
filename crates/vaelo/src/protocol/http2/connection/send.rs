@@ -21,6 +21,13 @@ impl WriteBatch {
         mut bytes: usize,
         _written_at: Option<std::time::Instant>,
     ) -> (usize, usize) {
+        #[cfg(not(any(test, feature = "profile")))]
+        if bytes == self.bytes {
+            // A complete write has no partial frame cursor to update.
+            self.segments.clear();
+            self.bytes = 0;
+            return (0, 0);
+        }
         #[cfg(any(test, feature = "profile"))]
         let mut application = 0;
         #[cfg(any(test, feature = "profile"))]
@@ -131,11 +138,16 @@ impl SocketWriter for Resource<H2Connection> {
                         break;
                     }
                 }
-                for chunk in segment.payload.chunks() {
+                if let Some(chunk) = segment.payload.single_chunk() {
                     slots[count].write(IoSlice::new(chunk));
                     count += 1;
-                    if count == slots.len() {
-                        break;
+                } else {
+                    for chunk in segment.payload.chunks() {
+                        slots[count].write(IoSlice::new(chunk));
+                        count += 1;
+                        if count == slots.len() {
+                            break;
+                        }
                     }
                 }
                 if count == slots.len() {

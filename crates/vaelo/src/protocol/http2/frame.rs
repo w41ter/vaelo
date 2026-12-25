@@ -179,8 +179,7 @@ pub(crate) fn decode(input: &mut IoBuf, max_frame_size: u32) -> Result<Option<Fr
         flags: FrameFlags::new(header[4]),
         stream_id,
     };
-    input.consume(FRAME_HEADER_LEN);
-    let payload = input.split_to(length as usize);
+    let payload = input.split_after_prefix(FRAME_HEADER_LEN, length as usize);
     Ok(Some(Frame { header, payload }))
 }
 

@@ -73,7 +73,7 @@ struct LocalBlockCache {
 
 impl LocalBlockCache {
     fn new() -> Self {
-        Self { free: Vec::with_capacity(LOCAL_HIGH_WATERMARK), active: None }
+        Self { free: Vec::with_capacity(LOCAL_HIGH_WATERMARK + 1), active: None }
     }
 }
 
@@ -109,11 +109,21 @@ impl IoBlockPool {
     fn acquire_empty(&'static self) -> NonNull<IoBlock> {
         LOCAL_BLOCK_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
-            if cache.free.is_empty() {
-                self.refill_local(&mut cache);
-            }
-            let pointer = cache.free.pop().expect("IoBlock refill did not provide a block");
-            prepare_acquired(pointer)
+            prepare_acquired(self.take_empty(&mut cache))
+        })
+    }
+
+    fn take_empty(&self, cache: &mut LocalBlockCache) -> NonNull<IoBlock> {
+        if cache.free.is_empty() {
+            self.refill_local(cache);
+        }
+        block_pointer(cache.free.pop().expect("IoBlock refill did not provide a block"))
+    }
+
+    fn reserve_empty<const N: usize>(&self, count: usize) -> [Option<NonNull<IoBlock>>; N] {
+        LOCAL_BLOCK_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            std::array::from_fn(|index| (index < count).then(|| self.take_empty(&mut cache)))
         })
     }
 
@@ -123,11 +133,7 @@ impl IoBlockPool {
             if let Some(active) = cache.active.take() {
                 return active;
             }
-            if cache.free.is_empty() {
-                self.refill_local(&mut cache);
-            }
-            let pointer = cache.free.pop().expect("IoBlock refill did not provide a block");
-            let block = prepare_acquired(pointer);
+            let block = prepare_acquired(self.take_empty(&mut cache));
             ActiveBlock { pointer: block.as_ptr() as usize, offset: 0 }
         })
     }
@@ -154,44 +160,56 @@ impl IoBlockPool {
     fn recycle_empty(&'static self, pointer: NonNull<IoBlock>) {
         let address = pointer.as_ptr() as usize;
         let result = LOCAL_BLOCK_CACHE.try_with(|cache| {
-            let mut cache = cache.borrow_mut();
-            cache.free.push(address);
-            if cache.free.len() > LOCAL_HIGH_WATERMARK {
-                let split_at = cache.free.len() - LOCAL_TRANSFER_BATCH;
-                let batch = cache.free.split_off(split_at);
-                self.cache_central(batch);
-            }
+            self.recycle_local(&mut cache.borrow_mut(), address);
         });
         if result.is_err() {
-            self.cache_central(vec![address]);
+            self.cache_central(&[address]);
         }
     }
 
-    fn refill_local(&'static self, local: &mut LocalBlockCache) {
+    fn recycle_reserved(&self, blocks: &[Option<NonNull<IoBlock>>]) {
+        let result = LOCAL_BLOCK_CACHE.try_with(|cache| {
+            let mut cache = cache.borrow_mut();
+            for block in blocks.iter().flatten() {
+                self.recycle_local(&mut cache, block.as_ptr() as usize);
+            }
+        });
+        if result.is_err() {
+            for block in blocks.iter().flatten() {
+                self.cache_central(&[block.as_ptr() as usize]);
+            }
+        }
+    }
+
+    fn recycle_local(&self, local: &mut LocalBlockCache, address: usize) {
+        local.free.push(address);
+        if local.free.len() > LOCAL_HIGH_WATERMARK {
+            let split_at = local.free.len() - LOCAL_TRANSFER_BATCH;
+            self.cache_central(&local.free[split_at..]);
+            local.free.truncate(split_at);
+        }
+    }
+
+    fn refill_local(&self, local: &mut LocalBlockCache) {
         {
             let mut central = self.central.lock().expect("IoBlock central cache mutex poisoned");
             let count = LOCAL_TRANSFER_BATCH.min(central.free.len());
             let split_at = central.free.len() - count;
-            local.free.extend(central.free.split_off(split_at));
+            local.free.extend(central.free.drain(split_at..));
         }
         while local.free.len() < LOCAL_TRANSFER_BATCH {
             local.free.push(allocate_block().as_ptr() as usize);
         }
     }
 
-    fn cache_central(&'static self, batch: Vec<usize>) {
-        let mut overflow = Vec::new();
-        {
+    fn cache_central(&self, batch: &[usize]) {
+        let retained = {
             let mut central = self.central.lock().expect("IoBlock central cache mutex poisoned");
-            for address in batch {
-                if central.free.len() < CENTRAL_CACHE_BLOCKS {
-                    central.free.push(address);
-                } else {
-                    overflow.push(address);
-                }
-            }
-        }
-        for address in overflow {
+            let retained = batch.len().min(CENTRAL_CACHE_BLOCKS - central.free.len());
+            central.free.extend_from_slice(&batch[..retained]);
+            retained
+        };
+        for &address in &batch[retained..] {
             let pointer = block_pointer(address);
             // SAFETY: no cache retained this block and no references remain.
             unsafe { deallocate_block(pointer) };
@@ -208,8 +226,7 @@ fn checked_block_range_value(value: usize) -> u16 {
     value.try_into().expect("IoBlock range value exceeds fixed block size")
 }
 
-fn prepare_acquired(pointer: usize) -> NonNull<IoBlock> {
-    let pointer = NonNull::new(pointer as *mut IoBlock).expect("cached null IoBlock");
+fn prepare_acquired(pointer: NonNull<IoBlock>) -> NonNull<IoBlock> {
     // SAFETY: cached blocks have no live references.
     unsafe { pointer.as_ref() }.references.store(1, Ordering::Relaxed);
     pointer
@@ -573,8 +590,42 @@ impl IoBuf {
         output
     }
 
+    /// Discard a prefix and move out the following bytes.
+    pub(crate) fn split_after_prefix(&mut self, prefix: usize, count: usize) -> Self {
+        let end = prefix + count;
+        debug_assert!(prefix > 0 && end <= self.len);
+        if count != 0 {
+            let front = self.refs.front_mut().expect("nonempty IoBuf has a front range");
+            let front_len = front.len();
+            if end < front_len {
+                let payload =
+                    IoBlockRef::from_borrowed(front.block, front.offset() + prefix, count);
+                front.offset += checked_block_range_value(end);
+                front.len -= checked_block_range_value(end);
+                self.len -= end;
+                return Self { len: count, refs: BlockRefs::One(payload) };
+            }
+            if end == front_len {
+                let mut payload = self.refs.pop_front().expect("front range was present");
+                payload.offset += checked_block_range_value(prefix);
+                payload.len = checked_block_range_value(count);
+                self.len -= end;
+                return Self { len: count, refs: BlockRefs::One(payload) };
+            }
+        }
+        self.consume(prefix);
+        self.split_to(count)
+    }
+
     pub fn chunks(&self) -> IoBufChunks<'_> {
         IoBufChunks { refs: &self.refs, index: 0 }
+    }
+
+    pub(crate) fn single_chunk(&self) -> Option<&[u8]> {
+        match &self.refs {
+            BlockRefs::One(block) => Some(block.bytes()),
+            _ => None,
+        }
     }
 
     /// Fills a caller-owned iovec array without allocating. Adjacent chunks
@@ -600,9 +651,8 @@ impl IoBuf {
         });
 
         let block_count = N - usize::from(tail.is_some());
-        let blocks = std::array::from_fn(|index| {
-            (index < block_count).then(|| IO_BLOCK_POOL.acquire_empty())
-        });
+        // These blocks stay private with a zero reference count until commit.
+        let blocks = IO_BLOCK_POOL.reserve_empty(block_count);
 
         IoBufMut { target: self, tail, blocks, block_count, exposed_capacity: 0 }
     }
@@ -713,7 +763,7 @@ impl<const N: usize> IoBufMut<'_, N> {
                 .take()
                 .expect("IoBufMut reserved read block missing during commit");
             let len = remaining.min(IO_BLOCK_BYTES);
-            self.target.push_ref(IoBlockRef::from_owned(block, 0, len));
+            self.target.push_ref(IoBlockRef::from_owned(prepare_acquired(block), 0, len));
             remaining -= len;
         }
         debug_assert_eq!(remaining, 0, "read exceeded exposed reservation capacity");
@@ -722,11 +772,7 @@ impl<const N: usize> IoBufMut<'_, N> {
 
 impl<const N: usize> Drop for IoBufMut<'_, N> {
     fn drop(&mut self) {
-        for block in self.blocks.iter_mut().take(self.block_count) {
-            if let Some(block) = block.take() {
-                release_block_reference(block);
-            }
-        }
+        IO_BLOCK_POOL.recycle_reserved(&self.blocks[..self.block_count]);
     }
 }
 

@@ -73,6 +73,7 @@ struct GrpcUnaryExchange {
 // Unary state is intentionally inline on the pooled exchange hot path.
 #[allow(clippy::large_enum_variant)]
 enum GrpcExchangeState {
+    Opening { max_message_size: usize, queued_request: Option<H2UnaryRequest> },
     Unary(GrpcUnaryState),
     Streaming(Resource<GrpcStreamingCall>),
 }
@@ -80,8 +81,6 @@ enum GrpcExchangeState {
 struct GrpcUnaryState {
     #[cfg(feature = "profile")]
     published_at: Option<Instant>,
-    // Only populated while waiting for a connection.
-    pending_send: Option<H2UnaryRequest>,
     decoder: MessageStreamDecoder,
     response_headers_seen: bool,
     response: Option<IoBuf>,
@@ -256,20 +255,10 @@ pub(crate) fn submit_unary(
             submitted_at: TIMELINE.now(),
             context,
             cancel: OnceLock::new(),
-            state: UnsafeCell::new(GrpcExchangeState::Unary(GrpcUnaryState {
-                #[cfg(feature = "profile")]
-                published_at: None,
-                pending_send: None,
-                decoder: MessageStreamDecoder::new(
-                    config.max_decoding_message_size,
-                    MessageDirection::Response,
-                ),
-                response_headers_seen: false,
-                response: None,
-                metadata: crate::MetadataMap::new(),
-                trailers: crate::MetadataMap::new(),
-                deferred: None,
-            })),
+            state: UnsafeCell::new(GrpcExchangeState::Opening {
+                max_message_size: config.max_decoding_message_size,
+                queued_request: None,
+            }),
         })
         .map_err(|_| Status::new(StatusCode::ResourceExhausted, "gRPC call resources exhausted"))?;
     drop(alloc_time);
@@ -439,10 +428,12 @@ impl GrpcConnection {
         }
         if let Some(send) = send {
             // SAFETY: this exchange has not been published to the connect queue.
-            let GrpcExchangeState::Unary(state) = (unsafe { &mut *exchange.state.get() }) else {
+            let GrpcExchangeState::Opening { queued_request, .. } =
+                (unsafe { &mut *exchange.state.get() })
+            else {
                 unreachable!()
             };
-            state.pending_send = Some(send);
+            *queued_request = Some(send);
         }
         let exchange_id = exchange.id().as_u64();
         let previous = connection.submit_head.swap(exchange_id, Ordering::AcqRel);
@@ -724,16 +715,16 @@ impl SubmitCursor {
 impl GrpcUnaryExchange {
     fn into_pending_open(exchange: Resource<Self>, send: Option<H2UnaryRequest>) -> PendingOpen {
         // SAFETY: the submitter owns the exchange until publication.
-        if let GrpcExchangeState::Unary(state) = unsafe { &mut *exchange.state.get() } {
-            #[cfg(feature = "profile")]
-            {
-                state.published_at = TIMELINE.now();
+        let state = unsafe { &mut *exchange.state.get() };
+        match state {
+            GrpcExchangeState::Opening { max_message_size, queued_request } => {
+                let request =
+                    send.or_else(|| queued_request.take()).expect("unary request published once");
+                *state = GrpcExchangeState::Unary(GrpcUnaryState::new(*max_message_size));
+                PendingOpen::Unary(H2UnaryOpen { request, receiver: UnaryReceiver(exchange) })
             }
-            let send =
-                send.or_else(|| state.pending_send.take()).expect("unary request published once");
-            PendingOpen::Unary(H2UnaryOpen { request: send, receiver: UnaryReceiver(exchange) })
-        } else {
-            PendingOpen::Handoff(Self::into_handoff(exchange))
+            GrpcExchangeState::Streaming(_) => PendingOpen::Handoff(Self::into_handoff(exchange)),
+            GrpcExchangeState::Unary(_) => unreachable!("unary exchange already published"),
         }
     }
 
@@ -807,7 +798,9 @@ impl GrpcUnaryExchange {
             let status = open_status(error);
             // SAFETY: rejection is serialized by the connection submit owner.
             match unsafe { &*exchange.state.get() } {
-                GrpcExchangeState::Unary(_) => exchange.complete(Err(status)),
+                GrpcExchangeState::Opening { .. } | GrpcExchangeState::Unary(_) => {
+                    exchange.complete(Err(status))
+                }
                 GrpcExchangeState::Streaming(call) => call.fail(status),
             }
         }
@@ -854,6 +847,18 @@ impl UnaryReceiver {
         event: ReceivedEvent,
         end_stream: bool,
     ) -> H2StreamDisposition {
+        self.receive_with(end_stream, |state| state.receive(event, end_stream))
+    }
+
+    pub(crate) fn receive_fixed_success(&mut self) -> H2StreamDisposition {
+        self.receive_with(true, |state| state.finish_success().map(Some))
+    }
+
+    fn receive_with(
+        &mut self,
+        end_stream: bool,
+        receive: impl FnOnce(&mut GrpcUnaryState) -> Result<Option<GrpcUnaryOutput>, Status>,
+    ) -> H2StreamDisposition {
         let _time = TIMELINE.scope(Step::ReadGrpcReceive);
         let exchange = &self.0;
         // SAFETY: the receiver is the sole owner of the published unary state.
@@ -864,7 +869,7 @@ impl UnaryReceiver {
             drop(state.deferred.take());
             return H2StreamDisposition::Cancel;
         }
-        let result = state.receive(event, end_stream);
+        let result = receive(state);
         Self::finish_event(exchange, state, result, end_stream)
     }
 
@@ -1431,6 +1436,19 @@ fn open_status(error: OpenStreamError) -> Status {
 }
 
 impl GrpcUnaryState {
+    fn new(max_message_size: usize) -> Self {
+        Self {
+            #[cfg(feature = "profile")]
+            published_at: TIMELINE.now(),
+            decoder: MessageStreamDecoder::new(max_message_size, MessageDirection::Response),
+            response_headers_seen: false,
+            response: None,
+            metadata: crate::MetadataMap::new(),
+            trailers: crate::MetadataMap::new(),
+            deferred: None,
+        }
+    }
+
     fn receive(
         &mut self,
         event: ReceivedEvent,
@@ -1835,17 +1853,7 @@ mod tests {
                 submitted_at: TIMELINE.now(),
                 context,
                 cancel: OnceLock::new(),
-                state: UnsafeCell::new(GrpcExchangeState::Unary(GrpcUnaryState {
-                    #[cfg(feature = "profile")]
-                    published_at: None,
-                    pending_send: None,
-                    decoder: MessageStreamDecoder::new(1024, MessageDirection::Response),
-                    response_headers_seen: false,
-                    response: None,
-                    metadata: crate::MetadataMap::new(),
-                    trailers: crate::MetadataMap::new(),
-                    deferred: None,
-                })),
+                state: UnsafeCell::new(GrpcExchangeState::Unary(GrpcUnaryState::new(1024))),
             })
             .unwrap()
     }

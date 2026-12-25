@@ -2,6 +2,8 @@
 
 //! Incremental gRPC length-prefixed message framing.
 
+use std::num::NonZeroU32;
+
 use bytes::{Buf, BufMut};
 
 use crate::{IoBuf, IoBufBuilder, Status, StatusCode};
@@ -27,8 +29,8 @@ pub(crate) struct MessageStreamDecoder {
     max_message_size: usize,
     direction: MessageDirection,
     prefix: [u8; MESSAGE_PREFIX_LEN],
-    prefix_len: usize,
-    expected_len: Option<usize>,
+    prefix_len: u8,
+    expected_len: Option<NonZeroU32>,
     payload: IoBuf,
 }
 
@@ -62,57 +64,39 @@ impl MessageStreamDecoder {
     ) -> Result<(), Status> {
         while !data.is_empty() {
             let expected_len = if let Some(len) = self.expected_len {
+                len.get()
+            } else if self.prefix_len == 0
+                && let Some(prefix) = data.chunk().first_chunk()
+            {
+                let len = self.parse_prefix(prefix)?;
+                if len as usize <= data.len() - MESSAGE_PREFIX_LEN {
+                    emit(data.split_after_prefix(MESSAGE_PREFIX_LEN, len as usize))?;
+                    continue;
+                }
+                data.consume(MESSAGE_PREFIX_LEN);
                 len
             } else {
-                let chunk = data.chunk();
-                let prefix = if self.prefix_len == 0 && chunk.len() >= MESSAGE_PREFIX_LEN {
-                    let prefix = [chunk[0], chunk[1], chunk[2], chunk[3], chunk[4]];
-                    data.consume(MESSAGE_PREFIX_LEN);
-                    prefix
-                } else {
-                    while self.prefix_len < MESSAGE_PREFIX_LEN && !data.is_empty() {
-                        let chunk = data.chunk();
-                        let count = (MESSAGE_PREFIX_LEN - self.prefix_len).min(chunk.len());
-                        self.prefix[self.prefix_len..self.prefix_len + count]
-                            .copy_from_slice(&chunk[..count]);
-                        data.consume(count);
-                        self.prefix_len += count;
-                    }
-                    if self.prefix_len != MESSAGE_PREFIX_LEN {
-                        break;
-                    }
-                    self.prefix
-                };
-                if prefix[0] != 0 {
-                    return Err(Status::new(
-                        StatusCode::Unimplemented,
-                        "compressed gRPC messages are not supported",
-                    ));
+                while usize::from(self.prefix_len) < MESSAGE_PREFIX_LEN && !data.is_empty() {
+                    let start = usize::from(self.prefix_len);
+                    let chunk = data.chunk();
+                    let count = (MESSAGE_PREFIX_LEN - start).min(chunk.len());
+                    self.prefix[start..start + count].copy_from_slice(&chunk[..count]);
+                    data.consume(count);
+                    self.prefix_len += count as u8;
                 }
-                let len = u32::from_be_bytes([prefix[1], prefix[2], prefix[3], prefix[4]]) as usize;
-                if len > self.max_message_size {
-                    return Err(Status::new(
-                        StatusCode::ResourceExhausted,
-                        format!(
-                            "gRPC {} message size {len} exceeds decoding limit {}",
-                            self.direction.as_str(),
-                            self.max_message_size,
-                        ),
-                    ));
+                if usize::from(self.prefix_len) != MESSAGE_PREFIX_LEN {
+                    break;
                 }
-                len
+                self.parse_prefix(&self.prefix)?
             };
 
-            let missing = expected_len - self.payload.len();
-            let available = data.len();
-            let take = missing.min(available);
-            let mut chunk =
-                if take == available { std::mem::take(&mut data) } else { data.split_to(take) };
-            if take != missing {
-                self.payload.append_movable(&mut chunk);
-                self.expected_len = Some(expected_len);
+            let missing = expected_len as usize - self.payload.len();
+            if missing > data.len() {
+                self.payload.append_movable(&mut data);
+                self.expected_len = NonZeroU32::new(expected_len);
                 break;
             }
+            let mut chunk = data.split_to(missing);
             if !self.payload.is_empty() {
                 self.payload.append_movable(&mut chunk);
                 chunk = std::mem::take(&mut self.payload);
@@ -123,6 +107,30 @@ impl MessageStreamDecoder {
         }
 
         if end_stream { self.finish() } else { Ok(()) }
+    }
+
+    fn parse_prefix(
+        &self,
+        &[compressed, a, b, c, d]: &[u8; MESSAGE_PREFIX_LEN],
+    ) -> Result<u32, Status> {
+        if compressed != 0 {
+            return Err(Status::new(
+                StatusCode::Unimplemented,
+                "compressed gRPC messages are not supported",
+            ));
+        }
+        let len = u32::from_be_bytes([a, b, c, d]);
+        if len as usize > self.max_message_size {
+            return Err(Status::new(
+                StatusCode::ResourceExhausted,
+                format!(
+                    "gRPC {} message size {len} exceeds decoding limit {}",
+                    self.direction.as_str(),
+                    self.max_message_size,
+                ),
+            ));
+        }
+        Ok(len)
     }
 
     pub(crate) fn finish(&self) -> Result<(), Status> {

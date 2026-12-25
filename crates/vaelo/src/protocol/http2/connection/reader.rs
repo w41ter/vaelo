@@ -600,6 +600,31 @@ impl HeaderReception<'_> {
             let wire = block.chunk();
             wire.len() == block.len() && wire == crate::protocol::grpc::server::ok_trailers_bytes()
         };
+        if fixed
+            && self.grpc_ok_trailers.is_some()
+            && let Some(recv) = recv.as_deref_mut()
+            && recv.headers_received
+            && matches!(recv.target, ReceiveTarget::ClientUnary(_))
+        {
+            // The first occurrence validated this exact block against the
+            // connection's HPACK limits. It has only grpc-status: 0.
+            recv.observe_peer_end(self.connection);
+            let id = recv.shared.id.as_u32();
+            {
+                let _time = timeline.scope(Step::ReadDeliver);
+                timeline.point(id, "deliver");
+                timeline.point(id, "decoded");
+                recv.shared.state.fetch_or(STREAM_REMOTE_CLOSED, Ordering::AcqRel);
+                let ReceiveTarget::ClientUnary(receiver) = &mut recv.target else { unreachable!() };
+                let disposition = receiver.receive_fixed_success();
+                return Ok(H2Reader::finish_client_delivery(
+                    self.connection,
+                    recv,
+                    disposition,
+                    true,
+                ));
+            }
+        }
         let cached = {
             let _time = timeline.scope(Step::ReadHpackCache);
             if fixed { self.grpc_ok_trailers.clone() } else { self.decoder.cached(&block) }

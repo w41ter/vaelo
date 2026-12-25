@@ -163,7 +163,7 @@ impl UnaryHeaders {
 pub(crate) struct PendingRequest {
     headers: UnaryHeaders,
     method: MethodId,
-    context: ServerRequestContext,
+    context: UnaryRequestContext,
     send: H2SendStream,
     decoder: MessageStreamDecoder,
     terminal: bool,
@@ -173,20 +173,31 @@ pub(crate) struct PendingRequest {
 pub(crate) struct ReadyRequest {
     headers: UnaryHeaders,
     method: MethodId,
-    context: ServerRequestContext,
+    context: UnaryRequestContext,
     send: H2SendStream,
     message: Result<IoBuf, Status>,
 }
 
+pub(crate) struct UnaryRequestContext {
+    deadline: Option<Instant>,
+    cancellation: CancellationToken,
+}
+
+struct PreparedUnaryRequest {
+    method: MethodId,
+    context: UnaryRequestContext,
+    send: H2SendStream,
+    message: Result<IoBuf, Status>,
+    metadata: MetadataMap,
+}
+
 impl PendingRequest {
     pub(crate) fn new(
-        remote_addr: SocketAddr,
         services: &ServiceRegistry,
         accepted: AcceptedStream,
         config: GrpcServerOptions,
     ) -> Result<Self, AcceptedStream> {
-        let Some((method, context)) = Self::resolve(remote_addr, services, &accepted.headers)
-        else {
+        let Some((method, context)) = Self::resolve(services, &accepted.headers) else {
             return Err(accepted);
         };
         let AcceptedStream { stream, headers, end_stream } = accepted;
@@ -201,22 +212,22 @@ impl PendingRequest {
     }
 
     pub(crate) fn resolve(
-        remote_addr: SocketAddr,
         services: &ServiceRegistry,
         headers: &HeaderBlock,
-    ) -> Option<(MethodId, ServerRequestContext)> {
+    ) -> Option<(MethodId, UnaryRequestContext)> {
         let (method, kind) = resolve_method(services, headers).ok()?;
         if kind != MethodKind::Unary {
             return None;
         }
-        Some((method, request_context(remote_addr, headers).ok()?))
+        let deadline = request_deadline(headers).ok()?;
+        Some((method, UnaryRequestContext { deadline, cancellation: CancellationToken::new() }))
     }
 
     pub(crate) fn from_stream(
         stream: H2Stream,
         headers: UnaryHeaders,
         method: MethodId,
-        context: ServerRequestContext,
+        context: UnaryRequestContext,
         end_stream: bool,
         config: GrpcServerOptions,
     ) -> Self {
@@ -371,12 +382,8 @@ pub(crate) async fn handle_grpc_request(
     handle_call(send, prepare_call, kind, deadline, cancellation, config).await
 }
 
-pub(crate) async fn handle_unary_request(
-    services: &ServiceRegistry,
-    request: ReadyRequest,
-    config: GrpcServerOptions,
-) -> Result<(), Status> {
-    let ReadyRequest { headers, method, mut context, mut send, mut message } = request;
+fn prepare_unary_request(request: ReadyRequest) -> Result<PreparedUnaryRequest, Status> {
+    let ReadyRequest { headers, method, context, send, mut message } = request;
     let headers = match headers.decode() {
         Ok(headers) => headers,
         Err(error) => {
@@ -384,39 +391,58 @@ pub(crate) async fn handle_unary_request(
             return Err(Status::internal(error.to_string()));
         }
     };
-    {
+    let metadata = {
         let _time = TIMELINE.scope(Step::ReadMetadata);
         match metadata_from_headers(&headers) {
-            Ok(metadata) => context.metadata = metadata,
+            Ok(metadata) => metadata,
             Err(error) => {
-                message = Err(Status::new(StatusCode::InvalidArgument, error.to_string()))
+                message = Err(Status::new(StatusCode::InvalidArgument, error.to_string()));
+                MetadataMap::new()
             }
-        }
-    }
-    drop(headers);
-    let deadline = context.deadline;
-    let cancellation = context.cancellation.clone();
-    let message = match message {
-        Ok(message) => message,
-        Err(status) => {
-            if cancellation.is_cancelled() {
-                return Ok(());
-            }
-            if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
-                return send_deadline_exceeded(&mut send);
-            }
-            send_response(&mut send, ServerResponse::failed(status), config.limits)
-                .finish()
-                .await?;
-            // Let the writer take the error headers before endpoint cleanup can
-            // reset an unfinished request body.
-            return poll_fn(|cx| send.poll_flush(cx))
-                .await
-                .map_err(|_| Status::unavailable("failed to send gRPC error response"));
         }
     };
-    let prepare_call = async move { Ok(services.start_resolved(method, context, message)) };
-    handle_call(send, prepare_call, MethodKind::Unary, deadline, cancellation, config).await
+    drop(headers);
+    Ok(PreparedUnaryRequest { method, context, send, message, metadata })
+}
+
+pub(crate) fn handle_unary_request(
+    services: &ServiceRegistry,
+    request: ReadyRequest,
+    remote_addr: SocketAddr,
+    config: GrpcServerOptions,
+) -> impl Future<Output = Result<(), Status>> + Send + '_ {
+    // The service task calls this on its first poll. Release the header
+    // storage before constructing the future that can suspend in the handler.
+    let request = prepare_unary_request(request);
+    async move {
+        let PreparedUnaryRequest { mut send, method, context, metadata, message } = request?;
+        let UnaryRequestContext { deadline, cancellation } = context;
+        let message = match message {
+            Ok(message) => message,
+            Err(status) => {
+                if cancellation.is_cancelled() {
+                    return Ok(());
+                }
+                if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                    return send_deadline_exceeded(&mut send);
+                }
+                send_response(&mut send, ServerResponse::failed(status), config.limits)
+                    .finish()
+                    .await?;
+                // Let the writer take the error headers before endpoint cleanup can
+                // reset an unfinished request body.
+                return poll_fn(|cx| send.poll_flush(cx))
+                    .await
+                    .map_err(|_| Status::unavailable("failed to send gRPC error response"));
+            }
+        };
+        let handler_cancellation = cancellation.clone();
+        let prepare_call = async move {
+            let context = grpc_context(remote_addr, deadline, handler_cancellation, metadata);
+            Ok(services.start_resolved(method, context, message))
+        };
+        handle_call(send, prepare_call, MethodKind::Unary, deadline, cancellation, config).await
+    }
 }
 
 async fn handle_call(
@@ -513,6 +539,11 @@ fn request_context(
     remote_addr: SocketAddr,
     headers: &HeaderBlock,
 ) -> Result<ServerRequestContext, Status> {
+    let deadline = request_deadline(headers)?;
+    Ok(grpc_context(remote_addr, deadline, CancellationToken::new(), MetadataMap::new()))
+}
+
+fn request_deadline(headers: &HeaderBlock) -> Result<Option<Instant>, Status> {
     let (mut content_type, mut te, mut timeout) = (None, None, None);
     for field in headers.fields() {
         let value = Some(field.value.as_ref());
@@ -532,18 +563,25 @@ fn request_context(
         return Err(Status::new(StatusCode::InvalidArgument, "gRPC requires TE: trailers"));
     }
 
-    let deadline =
-        timeout.map(parse_grpc_timeout).transpose()?.map(|timeout| Instant::now() + timeout);
-    Ok(ServerRequestContext {
+    Ok(timeout.map(parse_grpc_timeout).transpose()?.map(|timeout| Instant::now() + timeout))
+}
+
+fn grpc_context(
+    remote_addr: SocketAddr,
+    deadline: Option<Instant>,
+    cancellation: CancellationToken,
+    metadata: MetadataMap,
+) -> ServerRequestContext {
+    ServerRequestContext {
         remote_addr,
         protocol: RequestProtocol::Grpc,
         deadline,
-        cancellation: CancellationToken::new(),
-        metadata: MetadataMap::new(),
+        cancellation,
+        metadata,
         log_id: None,
         request_id: None,
         attachment: IoBuf::new(),
-    })
+    }
 }
 
 fn validate_request_trailers(headers: &HeaderBlock) -> Result<(), Status> {

@@ -375,8 +375,18 @@ impl SendHeaders {
 pub(crate) struct H2DirectSend(DirectSend);
 
 enum DirectSend {
-    Parts(DirectParts),
     Packed(PackedUnary),
+    Encoded {
+        blocks: IoBuf,
+        payload: Option<IoBuf>,
+        // The writer separates the encoded blocks at this range boundary.
+        trailers_at: Option<usize>,
+    },
+    Fields {
+        headers: HeaderBlock,
+        payload: Option<IoBuf>,
+        trailers: Option<HeaderBlock>,
+    },
 }
 
 struct DirectParts {
@@ -386,12 +396,17 @@ struct DirectParts {
 }
 
 impl H2DirectSend {
-    pub(crate) fn encoded(headers: IoBuf, payload: Option<IoBuf>, trailers: Option<IoBuf>) -> Self {
-        Self(DirectSend::Parts(DirectParts {
-            headers: SendHeaders::Encoded { block: headers, has_pseudo: true },
-            payload,
-            trailers: trailers.map(|block| SendHeaders::Encoded { block, has_pseudo: false }),
-        }))
+    pub(crate) fn encoded(
+        mut headers: IoBuf,
+        payload: Option<IoBuf>,
+        trailers: Option<IoBuf>,
+    ) -> Self {
+        let trailers_at = trailers.map(|mut trailers| {
+            let offset = headers.len();
+            headers.append_movable(&mut trailers);
+            offset
+        });
+        Self(DirectSend::Encoded { blocks: headers, payload, trailers_at })
     }
 
     pub(crate) fn packed(unary: PackedUnary) -> Self {
@@ -1135,12 +1150,12 @@ impl H2Connection {
                     }
                 }
                 ConnectionCommand::SendComplete(stream, direct) => {
-                    let state = if core.streams.contains_key(&stream.id) {
-                        stream.state.load(Ordering::Acquire)
-                    } else {
-                        STREAM_FAILED
-                    };
+                    let state = stream.state.load(Ordering::Acquire);
                     if state & STREAM_FAILED == 0 {
+                        // A direct send claims the initial headers before
+                        // publication. Before its local end, only failure can
+                        // remove the stream from the writer table.
+                        debug_assert!(core.streams.contains_key(&stream.id));
                         let send = unsafe { &mut *stream.send.get() };
                         if core.role == ConnectionRole::Server && state & STREAM_REMOTE_CLOSED != 0
                         {
@@ -1493,6 +1508,9 @@ impl H2Connection {
     fn service_pending_opens(&self, core: &mut H2WriterCore) -> Result<usize, ()> {
         let mut drained = 0;
         let _time = core.timeline.scope(Step::WriteOpenStreams);
+        if core.pending_opens.is_empty() {
+            return Ok(drained);
+        }
         if self.state.load(Ordering::Acquire) != CONNECTION_OPEN {
             while let Some(open) = core.pending_opens.pop_front() {
                 open.fail(OpenStreamError::ConnectionDraining);
@@ -1500,8 +1518,8 @@ impl H2Connection {
             return Ok(drained);
         }
         let limit = core.peer_settings.max_concurrent_streams.unwrap_or(u32::MAX) as usize;
-        while self.active_streams(core) < limit {
-            let Some(open) = core.pending_opens.pop_front() else { break };
+        while !core.pending_opens.is_empty() && self.active_streams(core) < limit {
+            let open = core.pending_opens.pop_front().unwrap();
             if !open.is_active() {
                 continue;
             }
@@ -1855,14 +1873,28 @@ impl H2Connection {
         }
     }
 
-    fn mark_direct_headers(&self, core: &mut H2WriterCore, stream: &H2StreamShared) {
-        stream.state.fetch_and(!STREAM_DIRECT_SEND_PENDING, Ordering::AcqRel);
-        stream.wake_sender();
-        stream.headers_sent.store(true, Ordering::Release);
+    fn mark_direct_headers(
+        &self,
+        core: &mut H2WriterCore,
+        stream: &H2StreamShared,
+        unary_open: bool,
+    ) {
+        // A send endpoint claimed its initial headers before publication.
+        // Writer-owned unary opens have no pending producer send or waiter.
+        if !unary_open {
+            stream.state.fetch_and(!STREAM_DIRECT_SEND_PENDING, Ordering::AcqRel);
+            stream.wake_sender();
+        }
         self.mark_wire_open(core, stream);
     }
 
-    fn append_packed(&self, core: &mut H2WriterCore, stream: &H2StreamShared, packed: PackedUnary) {
+    fn append_packed(
+        &self,
+        core: &mut H2WriterCore,
+        stream: &H2StreamShared,
+        packed: PackedUnary,
+        unary_open: bool,
+    ) {
         let owner = unsafe { &mut *stream.send.get() };
         core.connection_send_window -= packed.data_len as i64;
         owner.send_window -= packed.data_len as i64;
@@ -1902,10 +1934,10 @@ impl H2Connection {
             core.timeline.point(stream, "encoded");
         }
         drop(time);
-        self.mark_direct_headers(core, stream);
+        self.mark_direct_headers(core, stream, unary_open);
         self.mark_local_end(core, stream);
         stream.write_ready.store(false, Ordering::Release);
-        if stream.state.load(Ordering::Acquire) & STREAM_CAN_DETACH != 0 {
+        if unary_open {
             // Reserve the slot before publishing reader ownership.
             self.detached_unary.fetch_add(1, Ordering::SeqCst);
             let detached = stream
@@ -1954,6 +1986,7 @@ impl H2Connection {
         // SAFETY: only the connection owner advances the send phase.
         let owner = unsafe { &mut *stream.send.get() };
         let progress = std::mem::take(&mut owner.progress);
+        let unary_open = state & STREAM_CAN_DETACH != 0;
         core.timeline.point(stream.id.as_u32(), "drain");
         let (pending, trailers) = match progress {
             SendProgress::Idle => (None, None),
@@ -1961,14 +1994,33 @@ impl H2Connection {
             SendProgress::Initial(H2DirectSend(direct)) => {
                 let window = owner.send_window.min(core.connection_send_window).max(0) as usize;
                 let (direct, can_pack) = match direct {
-                    DirectSend::Parts(parts) => (parts, true),
+                    DirectSend::Encoded { mut blocks, payload, trailers_at } => {
+                        let (headers, trailers) = if let Some(offset) = trailers_at {
+                            (
+                                blocks.split_to(offset),
+                                Some(SendHeaders::Encoded { block: blocks, has_pseudo: false }),
+                            )
+                        } else {
+                            (blocks, None)
+                        };
+                        let headers = SendHeaders::Encoded { block: headers, has_pseudo: true };
+                        (DirectParts { headers, payload, trailers }, true)
+                    }
+                    DirectSend::Fields { headers, payload, trailers } => (
+                        DirectParts {
+                            headers: SendHeaders::Fields(headers),
+                            payload,
+                            trailers: trailers.map(SendHeaders::Fields),
+                        },
+                        true,
+                    ),
                     DirectSend::Packed(packed)
                         if packed.data_len <= window
                             && packed.wire.len() <= MAX_PACKED_BYTES
                             && packed.wire.is_contiguous()
                             && !core.hpack_encoder.has_pending_update() =>
                     {
-                        self.append_packed(core, &stream, packed);
+                        self.append_packed(core, &stream, packed, unary_open);
                         return Ok(());
                     }
                     DirectSend::Packed(packed) => (packed.into_parts(), false),
@@ -1984,11 +2036,11 @@ impl H2Connection {
                     && let Some(packed) =
                         pack_contiguous(&encoded, payload, direct.trailers.as_ref())
                 {
-                    self.append_packed(core, &stream, packed);
+                    self.append_packed(core, &stream, packed, unary_open);
                     return Ok(());
                 }
                 Self::append_header_frames(core, stream.id, encoded, headers_end_stream)?;
-                self.mark_direct_headers(core, &stream);
+                self.mark_direct_headers(core, &stream, unary_open);
                 if headers_end_stream {
                     self.mark_local_end(core, &stream);
                 }
@@ -2515,11 +2567,7 @@ impl H2SendStream {
         payload: Option<IoBuf>,
         trailers: Option<HeaderBlock>,
     ) -> Result<(), SendBatchError> {
-        self.send_direct(H2DirectSend(DirectSend::Parts(DirectParts {
-            headers: SendHeaders::Fields(headers),
-            payload,
-            trailers: trailers.map(SendHeaders::Fields),
-        })))
+        self.send_direct(H2DirectSend(DirectSend::Fields { headers, payload, trailers }))
     }
 
     pub(crate) fn send_complete_encoded(
@@ -2539,8 +2587,8 @@ impl H2SendStream {
         if connection.state.load(Ordering::Acquire) == CONNECTION_CLOSED {
             return Err(SendBatchError::Closed);
         }
-        if let DirectSend::Parts(DirectParts { trailers: Some(trailers), .. }) = &direct.0
-            && trailers.has_pseudo()
+        if let DirectSend::Fields { trailers: Some(trailers), .. } = &direct.0
+            && trailers.pseudo.has_fields()
         {
             return Err(SendBatchError::InvalidTrailers);
         }
