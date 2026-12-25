@@ -4,6 +4,7 @@ use std::cell::{RefCell, UnsafeCell};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
@@ -62,6 +63,7 @@ struct GrpcConnection {
 #[derive(vaelo_derive::StaticResource)]
 struct GrpcUnaryExchange {
     next: AtomicU64,
+    #[cfg(feature = "profile")]
     submitted_at: Option<Instant>,
     context: Resource<CallContext>,
     cancel: OnceLock<H2StreamCancel>,
@@ -76,34 +78,71 @@ enum GrpcExchangeState {
 }
 
 struct GrpcUnaryState {
+    #[cfg(feature = "profile")]
     published_at: Option<Instant>,
     // Only populated while waiting for a connection.
     pending_send: Option<H2UnaryRequest>,
     decoder: MessageStreamDecoder,
     response_headers_seen: bool,
     response: Option<IoBuf>,
-    grpc_status: Option<Status>,
     metadata: crate::MetadataMap,
     trailers: crate::MetadataMap,
-    deferred: Option<Box<DeferredResponseHeaders>>,
+    deferred: Option<DeferredResponseHeaders>,
 }
 
 struct GrpcUnaryOutput {
     payload: IoBuf,
     metadata: crate::MetadataMap,
     trailers: crate::MetadataMap,
-    deferred: Option<Box<DeferredResponseHeaders>>,
+    deferred: Option<DeferredResponseHeaders>,
+}
+
+pub(crate) struct DeferredResponseHeaders(DeferredHeaderStorage);
+
+enum DeferredHeaderStorage {
+    Pooled(Resource<DeferredHeaderBlocks>),
+    Heap(Box<DeferredHeaderBlocks>),
 }
 
 /// Owns validation even if completion loses the timeout race or the caller
 /// drops a ready response. The connection ID does not pin a closed socket.
-pub(crate) struct DeferredResponseHeaders {
+#[derive(vaelo_derive::StaticResource)]
+struct DeferredHeaderBlocks {
     connection: ResourceId<H2Connection>,
     initial: Option<DeferredHeaders>,
     trailers: Option<DeferredHeaders>,
 }
 
 impl DeferredResponseHeaders {
+    fn new(connection: ResourceId<H2Connection>) -> Self {
+        let create = || DeferredHeaderBlocks { connection, initial: None, trailers: None };
+        let storage = match DeferredHeaderBlocks::resource_pool().acquire_with_init(create) {
+            Ok(blocks) => DeferredHeaderStorage::Pooled(blocks),
+            Err(_) => DeferredHeaderStorage::Heap(Box::new(create())),
+        };
+        Self(storage)
+    }
+
+    fn blocks_mut(&mut self) -> &mut DeferredHeaderBlocks {
+        match &mut self.0 {
+            DeferredHeaderStorage::Pooled(blocks) => {
+                // SAFETY: this wrapper owns the only handle; it never exposes the ID.
+                unsafe { blocks.get_mut_unchecked() }.expect("unique deferred header storage")
+            }
+            DeferredHeaderStorage::Heap(blocks) => blocks,
+        }
+    }
+
+    pub(crate) fn decode(
+        &mut self,
+        metadata: &mut crate::MetadataMap,
+        trailers: &mut crate::MetadataMap,
+    ) -> Result<(), Status> {
+        self.blocks_mut().decode(metadata, trailers)
+    }
+}
+
+impl DeferredHeaderBlocks {
     fn decode_block(
         connection: ResourceId<H2Connection>,
         block: DeferredHeaders,
@@ -117,7 +156,7 @@ impl DeferredResponseHeaders {
         })
     }
 
-    pub(crate) fn decode(
+    fn decode(
         &mut self,
         metadata: &mut crate::MetadataMap,
         trailers: &mut crate::MetadataMap,
@@ -140,7 +179,7 @@ impl DeferredResponseHeaders {
     }
 }
 
-impl Drop for DeferredResponseHeaders {
+impl Drop for DeferredHeaderBlocks {
     fn drop(&mut self) {
         for block in [self.initial.take(), self.trailers.take()].into_iter().flatten() {
             let _ = Self::decode_block(self.connection, block);
@@ -213,10 +252,12 @@ pub(crate) fn submit_unary(
     let exchange = GrpcUnaryExchange::resource_pool()
         .acquire_with_init(|| GrpcUnaryExchange {
             next: AtomicU64::new(UNCONNECTED_ID),
+            #[cfg(feature = "profile")]
             submitted_at: TIMELINE.now(),
             context,
             cancel: OnceLock::new(),
             state: UnsafeCell::new(GrpcExchangeState::Unary(GrpcUnaryState {
+                #[cfg(feature = "profile")]
                 published_at: None,
                 pending_send: None,
                 decoder: MessageStreamDecoder::new(
@@ -225,7 +266,6 @@ pub(crate) fn submit_unary(
                 ),
                 response_headers_seen: false,
                 response: None,
-                grpc_status: None,
                 metadata: crate::MetadataMap::new(),
                 trailers: crate::MetadataMap::new(),
                 deferred: None,
@@ -278,6 +318,7 @@ pub(crate) fn submit_streaming(
     let exchange = GrpcUnaryExchange::resource_pool()
         .acquire_with_init(|| GrpcUnaryExchange {
             next: AtomicU64::new(UNCONNECTED_ID),
+            #[cfg(feature = "profile")]
             submitted_at: TIMELINE.now(),
             context,
             cancel: OnceLock::new(),
@@ -684,7 +725,10 @@ impl GrpcUnaryExchange {
     fn into_pending_open(exchange: Resource<Self>, send: Option<H2UnaryRequest>) -> PendingOpen {
         // SAFETY: the submitter owns the exchange until publication.
         if let GrpcExchangeState::Unary(state) = unsafe { &mut *exchange.state.get() } {
-            state.published_at = TIMELINE.now();
+            #[cfg(feature = "profile")]
+            {
+                state.published_at = TIMELINE.now();
+            }
             let send =
                 send.or_else(|| state.pending_send.take()).expect("unary request published once");
             PendingOpen::Unary(H2UnaryOpen { request: send, receiver: UnaryReceiver(exchange) })
@@ -782,19 +826,22 @@ impl UnaryReceiver {
     pub(crate) fn bind(&mut self, cancel: H2StreamCancel) -> bool {
         let exchange = &self.0;
         let token = exchange.id().as_u64();
-        let id = cancel.trace_id();
-        if TIMELINE.sampled(id) {
-            if let Some(at) = exchange.submitted_at {
-                TIMELINE.point_at(id, "submitted", at);
+        #[cfg(feature = "profile")]
+        {
+            let id = cancel.trace_id();
+            if TIMELINE.sampled(id) {
+                if let Some(at) = exchange.submitted_at {
+                    TIMELINE.point_at(id, "submitted", at);
+                }
+                exchange.context.set_h2_trace_id(id);
             }
-            exchange.context.set_h2_trace_id(id);
-        }
-        // SAFETY: bind runs once before the receiver is handed to the reader.
-        let GrpcExchangeState::Unary(state) = (unsafe { &*exchange.state.get() }) else {
-            unreachable!()
-        };
-        if let Some(at) = state.published_at {
-            TIMELINE.point_at(id, "published", at);
+            // SAFETY: bind runs once before the receiver is handed to the reader.
+            let GrpcExchangeState::Unary(state) = (unsafe { &*exchange.state.get() }) else {
+                unreachable!()
+            };
+            if let Some(at) = state.published_at {
+                TIMELINE.point_at(id, "published", at);
+            }
         }
         // The call context invokes this hook at most once. The cancellation
         // handle contains IDs only and can live until the exchange is dropped.
@@ -802,7 +849,11 @@ impl UnaryReceiver {
         exchange.context.set_completion_notifier(token, GrpcUnaryExchange::cancel)
     }
 
-    pub(crate) fn receive(&mut self, event: ReceivedEvent) -> H2StreamDisposition {
+    pub(crate) fn receive(
+        &mut self,
+        event: ReceivedEvent,
+        end_stream: bool,
+    ) -> H2StreamDisposition {
         let _time = TIMELINE.scope(Step::ReadGrpcReceive);
         let exchange = &self.0;
         // SAFETY: the receiver is the sole owner of the published unary state.
@@ -813,22 +864,13 @@ impl UnaryReceiver {
             drop(state.deferred.take());
             return H2StreamDisposition::Cancel;
         }
-        let end = match &event {
-            ReceivedEvent::Headers { end_stream, .. } => *end_stream,
-            ReceivedEvent::Data(data) => data.end_stream,
-        };
-        let result = state.receive(event);
-        Self::finish_event(exchange, state, result, end)
+        let result = state.receive(event, end_stream);
+        Self::finish_event(exchange, state, result, end_stream)
     }
 
     pub(crate) fn can_defer_headers(headers: &HeaderBlock, trailers: bool) -> bool {
         let pseudo = &headers.pseudo;
-        if pseudo.method.is_some()
-            || pseudo.scheme.is_some()
-            || pseudo.authority.is_some()
-            || pseudo.path.is_some()
-            || pseudo.protocol.is_some()
-        {
+        if pseudo.has_request_fields() {
             return false;
         }
         if trailers {
@@ -849,9 +891,10 @@ impl UnaryReceiver {
         let GrpcExchangeState::Unary(state) = (unsafe { &mut *exchange.state.get() }) else {
             unreachable!("only unary receivers defer response headers")
         };
-        let pending = state.deferred.get_or_insert_with(|| {
-            Box::new(DeferredResponseHeaders { connection, initial: None, trailers: None })
-        });
+        let pending = state
+            .deferred
+            .get_or_insert_with(|| DeferredResponseHeaders::new(connection))
+            .blocks_mut();
         if trailers {
             debug_assert!(pending.trailers.is_none());
             pending.trailers = Some(block);
@@ -865,8 +908,7 @@ impl UnaryReceiver {
             return H2StreamDisposition::Cancel;
         }
         if trailers {
-            state.grpc_status = Some(Status::new(StatusCode::Ok, ""));
-            let result = state.finish_response().map(Some);
+            let result = state.finish_success().map(Some);
             Self::finish_event(exchange, state, result, true)
         } else {
             H2StreamDisposition::Continue
@@ -947,21 +989,13 @@ impl GrpcUnaryExchange {
         let complete_start = sample.start();
         match result {
             Ok(output) => {
-                if let Some(deferred) = output.deferred {
-                    self.context.complete_with_deferred_headers(
-                        output.payload,
-                        output.metadata,
-                        output.trailers,
-                        deferred,
-                    );
-                } else {
-                    self.context.complete_from_protocol(
-                        output.payload,
-                        None,
-                        output.metadata,
-                        output.trailers,
-                    );
-                }
+                self.context.complete_with_headers(
+                    output.payload,
+                    None,
+                    output.metadata,
+                    output.trailers,
+                    output.deferred,
+                );
             }
             Err(status) => {
                 let _ = self.context.complete_from_protocol(
@@ -1075,7 +1109,7 @@ impl GrpcStreamingCall {
         if let Some(result) = open.send.take() {
             return Poll::Ready(result);
         }
-        open.send_waker = Some(context.waker().clone());
+        crate::runtime::sched::register_waker(&mut open.send_waker, context.waker());
         Poll::Pending
     }
 
@@ -1084,7 +1118,7 @@ impl GrpcStreamingCall {
         if let Some(result) = open.recv.take() {
             return Poll::Ready(result);
         }
-        open.recv_waker = Some(context.waker().clone());
+        crate::runtime::sched::register_waker(&mut open.recv_waker, context.waker());
         Poll::Pending
     }
 
@@ -1314,7 +1348,7 @@ impl GrpcClientRecvStream {
                 }
                 Poll::Ready(Ok(Some(ReceivedEvent::Data(data)))) => {
                     let (payload, end_stream, credit) = data.into_parts_with_credit();
-                    self.credits.push(credit);
+                    self.credits.extend(credit);
                     let messages = &mut self.messages;
                     self.decoder.push_each(payload, end_stream, |message| {
                         messages.push_back(message);
@@ -1343,7 +1377,7 @@ impl GrpcClientRecvStream {
                             "invalid gRPC response trailers",
                         )));
                     }
-                    self.decoder.push_each(IoBuf::new(), true, |_| Ok(()))?;
+                    self.decoder.finish()?;
                     let status = grpc_status_from_headers(&headers)?.ok_or_else(|| {
                         Status::new(StatusCode::Unknown, "gRPC response missing grpc-status")
                     })?;
@@ -1397,9 +1431,13 @@ fn open_status(error: OpenStreamError) -> Status {
 }
 
 impl GrpcUnaryState {
-    fn receive(&mut self, event: ReceivedEvent) -> Result<Option<GrpcUnaryOutput>, Status> {
-        let end_stream = match event {
-            ReceivedEvent::Headers { headers, end_stream, trailers } => {
+    fn receive(
+        &mut self,
+        event: ReceivedEvent,
+        end_stream: bool,
+    ) -> Result<Option<GrpcUnaryOutput>, Status> {
+        let status = match event {
+            ReceivedEvent::Headers { headers, trailers, .. } => {
                 if !trailers {
                     if headers.pseudo.status != Some(200) {
                         return Err(Status::new(
@@ -1412,16 +1450,18 @@ impl GrpcUnaryState {
                     self.metadata = metadata_from_headers(&headers)?;
                 }
                 if trailers || end_stream {
-                    self.grpc_status = grpc_status_from_headers(&headers)?;
-                    self.trailers = match self.grpc_status.as_mut() {
+                    let mut status = grpc_status_from_headers(&headers)?;
+                    self.trailers = match status.as_mut() {
                         Some(status) if status.code() == StatusCode::Ok => {
                             std::mem::take(status.metadata_mut())
                         }
                         Some(_) => crate::MetadataMap::new(),
                         None => metadata_from_headers(&headers)?,
                     };
+                    status
+                } else {
+                    None
                 }
-                end_stream
             }
             ReceivedEvent::Data(data) => {
                 if !self.response_headers_seen {
@@ -1430,15 +1470,20 @@ impl GrpcUnaryState {
                         "gRPC DATA arrived before response headers",
                     ));
                 }
-                let (payload, end_stream) = data.into_parts();
+                let (payload, _) = data.into_parts();
                 self.push_payload(payload, end_stream)?;
-                end_stream
+                None
             }
         };
         if !end_stream {
             return Ok(None);
         }
-        self.finish_response().map(Some)
+        let status = status
+            .ok_or_else(|| Status::new(StatusCode::Unknown, "gRPC response missing grpc-status"))?;
+        if status.code() != StatusCode::Ok {
+            return Err(status);
+        }
+        self.finish_success().map(Some)
     }
 
     fn decode_before_error(&mut self, status: Status) -> Status {
@@ -1446,15 +1491,8 @@ impl GrpcUnaryState {
         deferred.decode(&mut self.metadata, &mut self.trailers).err().unwrap_or(status)
     }
 
-    fn finish_response(&mut self) -> Result<GrpcUnaryOutput, Status> {
-        let status = self
-            .grpc_status
-            .take()
-            .ok_or_else(|| Status::new(StatusCode::Unknown, "gRPC response missing grpc-status"))?;
-        if status.code() != StatusCode::Ok {
-            return Err(status);
-        }
-        self.push_payload(IoBuf::new(), true)?;
+    fn finish_success(&mut self) -> Result<GrpcUnaryOutput, Status> {
+        self.decoder.finish()?;
         Ok(GrpcUnaryOutput {
             payload: self.response.take().unwrap_or_default(),
             metadata: std::mem::take(&mut self.metadata),
@@ -1554,7 +1592,7 @@ fn reverse_published_stack_until(raw_head: u64, stop_id: u64) -> Resource<GrpcUn
 struct RequestHeaderPrefix {
     remote: SocketAddr,
     method: &'static MethodDescriptor,
-    encoded: HeaderPrefix,
+    encoded: Rc<HeaderPrefix>,
 }
 
 thread_local! {
@@ -1564,7 +1602,7 @@ thread_local! {
 fn request_header_prefix(
     remote: SocketAddr,
     method: &'static MethodDescriptor,
-) -> Result<HeaderPrefix, Status> {
+) -> Result<Rc<HeaderPrefix>, Status> {
     LAST_REQUEST_PREFIX.with(|cached| {
         let mut cached = cached.borrow_mut();
         if let Some(prefix) = cached.as_ref()
@@ -1574,8 +1612,10 @@ fn request_header_prefix(
             return Ok(prefix.encoded.clone());
         }
         let _time = TIMELINE.scope(Step::WriteHpack);
-        let encoded = HpackEncoder::encode_prefix(&grpc_request_base(remote, method))
-            .map_err(|error| Status::internal(error.to_string()))?;
+        let encoded = Rc::new(
+            HpackEncoder::encode_prefix(&grpc_request_base(remote, method))
+                .map_err(|error| Status::internal(error.to_string()))?,
+        );
         *cached = Some(RequestHeaderPrefix { remote, method, encoded: encoded.clone() });
         Ok(encoded)
     })
@@ -1601,7 +1641,7 @@ pub(crate) fn prepare_unary(
             config.max_encoding_message_size,
             MessageDirection::Request,
         )?;
-        request.encode_to(builder)?;
+        request.encode_to_with_len(builder, size)?;
         options.sample.record_elapsed(ProfileStage::ClientPayloadEncode, stage_start);
         Ok::<_, Status>(())
     };
@@ -1616,7 +1656,11 @@ pub(crate) fn prepare_unary(
     let mut payload = IoBufBuilder::new();
     encode(&mut payload)?;
     let _prepare_time = TIMELINE.scope(Step::WriteGrpcPrepare);
-    let headers = encode_request_headers(&prefix, options)?;
+    let headers = if fixed {
+        super::copy_header_bytes(&prefix.bytes)
+    } else {
+        encode_request_suffix(&prefix, options)?
+    };
     Ok(H2UnaryRequest::Parts { headers, body: payload.finish() })
 }
 
@@ -1627,6 +1671,10 @@ fn encode_request_headers(
     if options.deadline.is_none() && options.metadata.is_empty() {
         return Ok(super::copy_header_bytes(&prefix.bytes));
     }
+    encode_request_suffix(prefix, options)
+}
+
+fn encode_request_suffix(prefix: &HeaderPrefix, options: &RequestOptions) -> Result<IoBuf, Status> {
     let _time = TIMELINE.scope(Step::WriteHpack);
     let mut suffix = HeaderBlock::new();
     append_request_fields(&mut suffix, options)?;
@@ -1682,31 +1730,54 @@ fn grpc_timeout_value(deadline: Instant) -> Bytes {
         .checked_duration_since(Instant::now())
         .map_or(1, |duration| duration.as_nanos().max(1));
     for (scale, suffix) in UNITS {
-        let value = nanos.saturating_add(scale - 1) / scale;
+        let value = (nanos + scale - 1) / scale;
         if value <= MAX_VALUE {
-            return Bytes::from(format!("{value}{}", char::from(suffix)));
+            let mut value = value as u32;
+            let mut wire = [0; 9];
+            wire[8] = suffix;
+            let mut start = 8;
+            loop {
+                start -= 1;
+                wire[start] = b'0' + (value % 10) as u8;
+                value /= 10;
+                if value == 0 {
+                    return Bytes::copy_from_slice(&wire[start..]);
+                }
+            }
         }
     }
     Bytes::from_static(b"99999999H")
 }
 
 fn grpc_status_from_headers(headers: &HeaderBlock) -> Result<Option<Status>, Status> {
-    let Some(value) = header_value(headers, b"grpc-status") else { return Ok(None) };
-    let code = std::str::from_utf8(value)
-        .map_err(|_| Status::new(StatusCode::Internal, "grpc-status is not ASCII"))?
-        .parse::<i32>()
-        .map_err(|_| Status::new(StatusCode::Internal, "grpc-status is not numeric"))?;
-    let code = StatusCode::from_i32(code)
-        .ok_or_else(|| Status::new(StatusCode::Internal, "unknown gRPC status code"))?;
-    let message = header_value(headers, b"grpc-message")
-        .map(decode_grpc_message)
-        .transpose()?
-        .unwrap_or_default();
-    let details = header_value(headers, b"grpc-status-details-bin")
-        .map(decode_status_details)
-        .transpose()?
-        .unwrap_or_default();
-    let mut status = Status::new(code, message).with_details(details);
+    let (mut status, mut message, mut details) = (None, None, None);
+    for field in headers.fields() {
+        let value = Some(field.value.as_ref());
+        match field.name.as_ref() {
+            b"grpc-status" if status.is_none() => status = value,
+            b"grpc-message" if message.is_none() => message = value,
+            b"grpc-status-details-bin" if details.is_none() => details = value,
+            _ => {}
+        }
+    }
+    let Some(value) = status else { return Ok(None) };
+    let code = if value == b"0" {
+        StatusCode::Ok
+    } else {
+        let code = std::str::from_utf8(value)
+            .map_err(|_| Status::new(StatusCode::Internal, "grpc-status is not ASCII"))?
+            .parse::<i32>()
+            .map_err(|_| Status::new(StatusCode::Internal, "grpc-status is not numeric"))?;
+        StatusCode::from_i32(code)
+            .ok_or_else(|| Status::new(StatusCode::Internal, "unknown gRPC status code"))?
+    };
+    let mut status = if let Some(message) = message {
+        Status::new(code, decode_grpc_message(message)?)
+    } else {
+        Status::new(code, "")
+    };
+    status =
+        status.with_details(details.map(decode_status_details).transpose()?.unwrap_or_default());
     *status.metadata_mut() = metadata_from_headers(headers)?;
     Ok(Some(status))
 }
@@ -1760,16 +1831,17 @@ mod tests {
         GrpcUnaryExchange::resource_pool()
             .acquire_with_init(|| GrpcUnaryExchange {
                 next: AtomicU64::new(UNCONNECTED_ID),
+                #[cfg(feature = "profile")]
                 submitted_at: TIMELINE.now(),
                 context,
                 cancel: OnceLock::new(),
                 state: UnsafeCell::new(GrpcExchangeState::Unary(GrpcUnaryState {
+                    #[cfg(feature = "profile")]
                     published_at: None,
                     pending_send: None,
                     decoder: MessageStreamDecoder::new(1024, MessageDirection::Response),
                     response_headers_seen: false,
                     response: None,
-                    grpc_status: None,
                     metadata: crate::MetadataMap::new(),
                     trailers: crate::MetadataMap::new(),
                     deferred: None,

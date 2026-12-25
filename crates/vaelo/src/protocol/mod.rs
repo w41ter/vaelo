@@ -11,6 +11,7 @@ pub(crate) mod http_call;
 
 use std::time::Instant;
 
+pub(crate) use codec::encode_prost_with_len;
 pub use codec::{Decode, Encode};
 
 use crate::request_options::RequestOptions;

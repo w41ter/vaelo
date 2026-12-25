@@ -48,7 +48,7 @@ pub use descriptor::{RequestProtocol, RpcProtocol};
 pub use error::{Error, ExecutionCertainty, Result, Status, StatusCode, StatusDetails};
 pub(crate) use foundation::resource_pool::{
     Resource, ResourceId, ResourceLocal, ResourcePool, ResourcePoolConfig, ResourcePoolError,
-    StaticResource, UninitResource,
+    StaticResource,
 };
 pub use metadata::{InvalidMetadataKey, MetadataEntry, MetadataKey, MetadataMap, MetadataValue};
 pub use protocol::grpc::GrpcOptions;

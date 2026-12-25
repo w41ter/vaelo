@@ -79,9 +79,10 @@ impl ServerSession {
     pub(super) fn accept(
         self: &Resource<Self>,
         accepted: AcceptedStream,
+        grpc: bool,
     ) -> Option<PendingRequest> {
         let remote_addr = *self.connection.remote_addr();
-        let accepted = if is_grpc(&accepted.headers) {
+        let accepted = if grpc {
             let _time = Timeline::server().scope(Step::ReadRoute);
             match PendingRequest::new(
                 remote_addr,
@@ -97,7 +98,7 @@ impl ServerSession {
         };
         let session = self.clone();
         spawn_service(
-            move || async move { session.handle_stream(remote_addr, accepted).await },
+            move || async move { session.handle_stream(remote_addr, accepted, grpc).await },
             remote_addr,
         );
         None
@@ -145,7 +146,7 @@ impl ServerSession {
             move || async move {
                 timeline.point(trace_id, "handler_started");
                 if let Err(error) = crate::protocol::grpc::server::handle_unary_request(
-                    session.context.services.clone(),
+                    &session.context.services,
                     request,
                     session.context.grpc_options,
                 )
@@ -158,8 +159,8 @@ impl ServerSession {
         );
     }
 
-    async fn handle_stream(&self, remote_addr: SocketAddr, accepted: AcceptedStream) {
-        if is_grpc(&accepted.headers) {
+    async fn handle_stream(&self, remote_addr: SocketAddr, accepted: AcceptedStream, grpc: bool) {
+        if grpc {
             if let Err(error) = crate::protocol::grpc::server::handle_grpc_request(
                 remote_addr,
                 self.context.services.clone(),
@@ -207,7 +208,7 @@ fn poll_service(
     }
 }
 
-fn is_grpc(headers: &HeaderBlock) -> bool {
+pub(super) fn is_grpc(headers: &HeaderBlock) -> bool {
     headers.fields().any(|field| {
         field.name.as_ref() == b"content-type"
             && field.value.as_ref().starts_with(b"application/grpc")

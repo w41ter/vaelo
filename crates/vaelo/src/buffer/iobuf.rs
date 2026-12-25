@@ -536,31 +536,35 @@ impl IoBuf {
     }
 
     pub fn append_movable(&mut self, other: &mut Self) {
+        if self.is_empty() {
+            *self = std::mem::take(other);
+            return;
+        }
+        self.len += std::mem::take(&mut other.len);
         while let Some(reference) = other.refs.pop_front() {
-            other.len -= reference.len();
-            self.push_ref(reference);
+            self.refs.push_back(reference);
         }
     }
 
     pub fn split_to(&mut self, mut count: usize) -> Self {
-        count = count.min(self.len);
+        if count >= self.len {
+            return std::mem::take(self);
+        }
         let mut output = Self::new();
         while count > 0 {
-            let front_len = self.refs.front().expect("IoBuf split_to missing front ref").len();
+            let front = self.refs.front_mut().expect("IoBuf split_to missing front ref");
+            let front_len = front.len();
             if front_len <= count {
                 let reference =
                     self.refs.pop_front().expect("IoBuf split_to front ref disappeared");
-                let reference_len = reference.len();
-                self.len -= reference_len;
-                count -= reference_len;
+                self.len -= front_len;
+                count -= front_len;
                 output.push_ref(reference);
             } else {
-                let front = self.refs.front_mut().expect("IoBuf split_to front ref disappeared");
                 let mut prefix = front.clone();
                 prefix.len = checked_block_range_value(count);
-                prefix.offset = front.offset;
                 front.offset = checked_block_range_value(front.offset() + count);
-                front.len = checked_block_range_value(front.len() - count);
+                front.len = checked_block_range_value(front_len - count);
                 self.len -= count;
                 output.push_ref(prefix);
                 count = 0;
@@ -595,11 +599,10 @@ impl IoBuf {
             })
         });
 
-        let mut blocks = [None; N];
         let block_count = N - usize::from(tail.is_some());
-        for block in blocks.iter_mut().take(block_count) {
-            *block = Some(IO_BLOCK_POOL.acquire_empty());
-        }
+        let blocks = std::array::from_fn(|index| {
+            (index < block_count).then(|| IO_BLOCK_POOL.acquire_empty())
+        });
 
         IoBufMut { target: self, tail, blocks, block_count, exposed_capacity: 0 }
     }
@@ -642,6 +645,25 @@ pub struct IoBufMut<'a, const N: usize> {
 }
 
 impl<const N: usize> IoBufMut<'_, N> {
+    pub(crate) fn io_slices(&mut self) -> [IoSliceMut<'_>; N] {
+        self.exposed_capacity = self.capacity();
+        let tail = self.tail;
+        let skip = usize::from(tail.is_some());
+        std::array::from_fn(|index| {
+            let (block, offset, len) = if index == 0
+                && let Some(tail) = tail
+            {
+                (tail.block, tail.offset, tail.len)
+            } else {
+                let block = self.blocks[index - skip].expect("reserved read block missing");
+                (block, 0, checked_block_range_value(IO_BLOCK_BYTES))
+            };
+            // SAFETY: each slot refers to a different reserved block or its
+            // unique tail, and the reservation is borrowed for these slices.
+            IoSliceMut::new(unsafe { IoBlock::bytes_mut_from(block, offset, len) })
+        })
+    }
+
     pub fn fill_io_slices<'a>(&'a mut self, output: &mut [IoSliceMut<'a>]) -> usize {
         self.exposed_capacity = 0;
         let mut count = 0;
@@ -719,19 +741,21 @@ impl Buf for IoBuf {
 
     fn advance(&mut self, mut count: usize) {
         assert!(count <= self.len);
+        if count == self.len {
+            self.clear();
+            return;
+        }
+        self.len -= count;
         while count > 0 {
-            let front_len = self.refs.front().expect("IoBuf advance missing front ref").len();
+            let front = self.refs.front_mut().expect("IoBuf advance missing front ref");
+            let front_len = front.len();
             if front_len <= count {
-                let reference = self.refs.pop_front().expect("IoBuf advance front ref disappeared");
-                let reference_len = reference.len();
-                self.len -= reference_len;
-                count -= reference_len;
+                drop(self.refs.pop_front());
+                count -= front_len;
             } else {
-                let front = self.refs.front_mut().expect("IoBuf advance front ref disappeared");
                 front.offset = checked_block_range_value(front.offset() + count);
-                front.len = checked_block_range_value(front.len() - count);
-                self.len -= count;
-                count = 0;
+                front.len = checked_block_range_value(front_len - count);
+                break;
             }
         }
     }
@@ -773,22 +797,13 @@ impl UnpublishedIoBuf {
         matches!(self.0.refs, BlockRefs::One(_))
     }
 
-    pub(crate) fn patch(&mut self, offset: usize, bytes: &[u8]) {
+    pub(crate) fn contiguous_bytes_mut(&mut self) -> &mut [u8] {
         let BlockRefs::One(range) = &self.0.refs else {
-            panic!("patch requires a contiguous buffer");
+            panic!("expected a contiguous unpublished buffer");
         };
-        assert!(offset <= range.len() && bytes.len() <= range.len() - offset);
         // SAFETY: this range has never been shared. Other ranges of the same
         // block, including the producer's active tail, do not overlap it.
-        unsafe {
-            range
-                .block
-                .as_ref()
-                .data()
-                .add(range.offset() + offset)
-                .cast::<u8>()
-                .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-        }
+        unsafe { IoBlock::bytes_mut_from(range.block, range.offset, range.len) }
     }
 
     pub(crate) fn into_iobuf(self) -> IoBuf {
@@ -961,7 +976,7 @@ mod tests {
         next.put_slice(b"next");
         let next = next.finish();
         assert_eq!(first.0.refs.front().unwrap().block, next.refs.front().unwrap().block);
-        first.patch(0, b"head");
+        first.contiguous_bytes_mut()[..4].copy_from_slice(b"head");
         assert_eq!(collect(&first.into_iobuf()), b"headbody");
         assert_eq!(collect(&next), b"next");
     }

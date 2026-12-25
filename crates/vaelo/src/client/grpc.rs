@@ -46,15 +46,11 @@ where
     sample.record_elapsed(ProfileStage::ClientCallContextAlloc, alloc_start);
     drop(alloc_time);
     let token = CallToken::new(context.clone());
-    submit_unary(
-        key,
-        short_connection,
-        send,
-        config,
-        channel.options().http2_options,
-        context.clone(),
-    )?;
-    TimeScheduler::register(context);
+    let deadline_context = options.deadline.map(|_| context.clone());
+    submit_unary(key, short_connection, send, config, channel.options().http2_options, context)?;
+    if let Some(context) = deadline_context {
+        TimeScheduler::register(context);
+    }
     Ok(token)
 }
 

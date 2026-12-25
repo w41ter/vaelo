@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::convert::Infallible;
 use std::fmt;
 
+use bytes::Bytes;
+
 /// A validated, canonical metadata key.
 ///
 /// Keys are normalized to lowercase ASCII when constructed. Protocol codecs
@@ -90,13 +92,14 @@ impl From<Infallible> for InvalidMetadataKey {
 /// The representation is intentionally private. Callers can transfer an
 /// owned `Vec<u8>` or use static bytes without copying; protocol decoders may
 /// add shared receive-buffer representations later without changing this API.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct MetadataValue(MetadataValueRepr);
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 enum MetadataValueRepr {
     Static(&'static [u8]),
     Owned(Vec<u8>),
+    Shared(Bytes),
 }
 
 impl MetadataValue {
@@ -108,6 +111,10 @@ impl MetadataValue {
         Self(MetadataValueRepr::Owned(value))
     }
 
+    pub(crate) fn from_shared(value: Bytes) -> Self {
+        Self(MetadataValueRepr::Shared(value))
+    }
+
     /// Explicitly copies borrowed bytes into owned metadata storage.
     pub fn copy_from_slice(value: &[u8]) -> Self {
         Self::from_vec(value.to_vec())
@@ -117,6 +124,7 @@ impl MetadataValue {
         match &self.0 {
             MetadataValueRepr::Static(value) => value,
             MetadataValueRepr::Owned(value) => value,
+            MetadataValueRepr::Shared(value) => value,
         }
     }
 
@@ -124,9 +132,20 @@ impl MetadataValue {
         match self.0 {
             MetadataValueRepr::Static(value) => value.to_vec(),
             MetadataValueRepr::Owned(value) => value,
+            MetadataValueRepr::Shared(value) => value.into(),
         }
     }
 }
+
+impl PartialEq for MetadataValue {
+    fn eq(&self, other: &Self) -> bool {
+        // Shared HTTP/2 bytes have the same value semantics as owned bytes.
+        let is_static = |value: &Self| matches!(value.0, MetadataValueRepr::Static(_));
+        is_static(self) == is_static(other) && self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for MetadataValue {}
 
 impl From<Vec<u8>> for MetadataValue {
     fn from(value: Vec<u8>) -> Self {
@@ -153,6 +172,14 @@ impl MetadataEntry {
 
     pub fn value(&self) -> &[u8] {
         self.value.as_bytes()
+    }
+
+    pub(crate) fn share_value(&self) -> Bytes {
+        match &self.value.0 {
+            MetadataValueRepr::Static(value) => Bytes::from_static(value),
+            MetadataValueRepr::Owned(value) => Bytes::copy_from_slice(value),
+            MetadataValueRepr::Shared(value) => value.clone(),
+        }
     }
 }
 

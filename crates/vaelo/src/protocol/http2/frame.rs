@@ -2,6 +2,7 @@
 
 //! Zero-copy HTTP/2 frame envelope.
 
+use bytes::Buf;
 #[cfg(test)]
 use bytes::BufMut;
 
@@ -139,18 +140,22 @@ pub(crate) fn decode(input: &mut IoBuf, max_frame_size: u32) -> Result<Option<Fr
         return Ok(None);
     }
 
-    // A frame header may straddle pooled blocks. Copy only its fixed nine
-    // bytes; the payload remains zero-copy in `IoBuf` references.
-    let mut header = [0_u8; FRAME_HEADER_LEN];
-    let mut copied = 0;
-    for chunk in input.chunks() {
-        let count = (FRAME_HEADER_LEN - copied).min(chunk.len());
-        header[copied..copied + count].copy_from_slice(&chunk[..count]);
-        copied += count;
-        if copied == FRAME_HEADER_LEN {
-            break;
+    let mut scratch;
+    let header = if let Some(header) = input.chunk().first_chunk::<FRAME_HEADER_LEN>() {
+        header
+    } else {
+        scratch = [0; FRAME_HEADER_LEN];
+        let mut copied = 0;
+        for chunk in input.chunks() {
+            let count = (FRAME_HEADER_LEN - copied).min(chunk.len());
+            scratch[copied..copied + count].copy_from_slice(&chunk[..count]);
+            copied += count;
+            if copied == FRAME_HEADER_LEN {
+                break;
+            }
         }
-    }
+        &scratch
+    };
 
     let length = u32::from_be_bytes([0, header[0], header[1], header[2]]);
     if length > max_frame_size || length > MAX_FRAME_SIZE {
@@ -168,17 +173,15 @@ pub(crate) fn decode(input: &mut IoBuf, max_frame_size: u32) -> Result<Option<Fr
     let raw_stream_id =
         u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
     let stream_id = StreamId::new(raw_stream_id).expect("masked stream id is valid");
+    let header = FrameHeader {
+        length,
+        kind: FrameKind::from_wire(header[3]),
+        flags: FrameFlags::new(header[4]),
+        stream_id,
+    };
     input.consume(FRAME_HEADER_LEN);
     let payload = input.split_to(length as usize);
-    Ok(Some(Frame {
-        header: FrameHeader {
-            length,
-            kind: FrameKind::from_wire(header[3]),
-            flags: FrameFlags::new(header[4]),
-            stream_id,
-        },
-        payload,
-    }))
+    Ok(Some(Frame { header, payload }))
 }
 
 #[cfg(test)]
@@ -227,6 +230,19 @@ mod tests {
         assert!(frame.header.flags.contains(FrameFlags::END_STREAM));
         assert_eq!(frame.payload.chunks().flatten().copied().collect::<Vec<_>>(), [1, 2, 3]);
         assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn frame_header_can_cross_buffer_chunks() {
+        let frame_bytes = [0, 0, 1, 0, 1, 0x80, 0, 0, 3, 42];
+        for split in 1..FRAME_HEADER_LEN {
+            let mut bytes = input(&frame_bytes[..split]);
+            bytes.append_movable(&mut input(&frame_bytes[split..]));
+            let frame = decode(&mut bytes, DEFAULT_MAX_FRAME_SIZE).unwrap().unwrap();
+            assert_eq!(frame.header.stream_id.as_u32(), 3);
+            assert_eq!(frame.payload.chunk(), &[42]);
+            assert!(bytes.is_empty());
+        }
     }
 
     #[test]

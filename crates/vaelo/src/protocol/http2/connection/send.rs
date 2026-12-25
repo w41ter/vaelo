@@ -17,35 +17,53 @@ pub(crate) struct WriteBatch {
 impl WriteBatch {
     fn consume(
         &mut self,
-        timeline: Timeline,
+        _timeline: Timeline,
         mut bytes: usize,
-        written_at: Option<std::time::Instant>,
+        _written_at: Option<std::time::Instant>,
     ) -> (usize, usize) {
+        #[cfg(any(test, feature = "profile"))]
         let mut application = 0;
+        #[cfg(any(test, feature = "profile"))]
         let mut control = 0;
+        self.bytes -= bytes;
         while bytes != 0 {
             let segment =
                 self.segments.front_mut().expect("HTTP/2 write batch and segment ledger diverged");
-            let head = bytes.min((segment.header_len - segment.header_pos) as usize);
-            segment.header_pos += head as u8;
-            bytes -= head;
-            let body = bytes.min(segment.payload.len());
-            segment.payload.consume(body);
-            bytes -= body;
-            let consumed = head + body;
-            self.bytes -= consumed;
+            let header = segment
+                .header
+                .as_ref()
+                .map_or(0, |header| frame::FRAME_HEADER_LEN - usize::from(header.pos));
+            let remaining = header + segment.payload.len();
+            let consumed = bytes.min(remaining);
+            bytes -= consumed;
+            #[cfg(any(test, feature = "profile"))]
             match segment.class {
                 WriteClass::Application => application += consumed,
                 WriteClass::Control => control += consumed,
             }
-            if segment.header_pos == segment.header_len && segment.payload.is_empty() {
-                if let (Some(stream), Some(at)) = (segment.terminal_stream, written_at) {
-                    timeline.point_at(stream, "written", at);
+            if consumed == remaining {
+                #[cfg(feature = "profile")]
+                if let (Some(stream), Some(at)) = (segment.terminal_stream, _written_at) {
+                    _timeline.point_at(stream, "written", at);
                 }
                 self.segments.pop_front();
+            } else {
+                let head = consumed.min(header);
+                if let Some(prefix) = &mut segment.header {
+                    if head == header {
+                        segment.header = None;
+                    } else {
+                        prefix.pos += head as u8;
+                    }
+                }
+                segment.payload.consume(consumed - head);
             }
         }
-        (application, control)
+        #[cfg(any(test, feature = "profile"))]
+        let totals = (application, control);
+        #[cfg(not(any(test, feature = "profile")))]
+        let totals = (0, 0);
+        totals
     }
 }
 impl Buffers for WriteBatch {
@@ -106,10 +124,8 @@ impl SocketWriter for Resource<H2Connection> {
             let mut slots = [const { MaybeUninit::<IoSlice<'_>>::uninit() }; WRITEV_SLICES];
             let mut count = 0;
             for segment in &batch.segments {
-                if segment.header_pos != segment.header_len {
-                    slots[count].write(IoSlice::new(
-                        &segment.header[segment.header_pos as usize..segment.header_len as usize],
-                    ));
+                if let Some(header) = &segment.header {
+                    slots[count].write(IoSlice::new(&header.bytes[usize::from(header.pos)..]));
                     count += 1;
                     if count == slots.len() {
                         break;
@@ -199,11 +215,10 @@ mod tests {
         let mut body = IoBufBuilder::new();
         body.put_bytes(header + 1, size);
         WriteSegment {
-            header: [header; 9],
-            header_len: 9,
-            header_pos: 0,
+            header: Some(WriteHeader { bytes: [header; 9], pos: 0 }),
             payload: body.finish(),
             class: WriteClass::Application,
+            #[cfg(feature = "profile")]
             terminal_stream: None,
         }
     }
@@ -225,9 +240,12 @@ mod tests {
 
             let mut resumed = queue.take();
             let head = &resumed.segments[0];
-            assert_eq!(head.header_pos as usize, consumed.min(9));
+            assert_eq!(
+                head.header.as_ref().map_or(9, |header| usize::from(header.pos)),
+                consumed.min(9)
+            );
             assert_eq!(head.payload.len(), 4 - consumed.saturating_sub(9));
-            assert_eq!(resumed.segments[1].header[0], 3);
+            assert_eq!(resumed.segments[1].header.as_ref().unwrap().bytes[0], 3);
             resumed.consume(Timeline::client(), resumed.bytes, None);
             assert_eq!(queue.finish(&mut resumed), consumed == 0);
             assert_eq!(queue.available(), WRITE_BYTES);

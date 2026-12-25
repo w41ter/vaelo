@@ -81,7 +81,7 @@ impl GrpcServerRecvStream {
                 }
                 Poll::Ready(Ok(Some(ReceivedEvent::Data(data)))) => {
                     let (payload, end_stream, credit) = data.into_parts_with_credit();
-                    self.credits.push(credit);
+                    self.credits.extend(credit);
                     let messages = &mut self.messages;
                     self.decoder.push_each(payload, end_stream, |message| {
                         messages.push_back(message);
@@ -116,7 +116,7 @@ impl GrpcServerRecvStream {
                         )));
                     }
                     validate_request_trailers(&headers)?;
-                    self.decoder.push_each(IoBuf::new(), true, |_| Ok(()))?;
+                    self.decoder.finish()?;
                     self.terminal = true;
                     self.credits.clear();
                     return Poll::Ready(Ok(None));
@@ -205,8 +205,8 @@ impl PendingRequest {
         services: &ServiceRegistry,
         headers: &HeaderBlock,
     ) -> Option<(MethodId, ServerRequestContext)> {
-        let method = resolve_method(services, headers).ok()?;
-        if services.descriptor(method)?.kind != MethodKind::Unary {
+        let (method, kind) = resolve_method(services, headers).ok()?;
+        if kind != MethodKind::Unary {
             return None;
         }
         Some((method, request_context(remote_addr, headers).ok()?))
@@ -220,8 +220,7 @@ impl PendingRequest {
         end_stream: bool,
         config: GrpcServerOptions,
     ) -> Self {
-        let (send, mut recv) = stream.split();
-        recv.set_cancellation(context.cancellation.clone());
+        let send = stream.into_unary_send(&context.cancellation);
         Self {
             headers,
             method,
@@ -267,7 +266,7 @@ impl PendingRequest {
                     return Err(Status::new(StatusCode::Internal, "invalid gRPC request trailers"));
                 }
                 validate_request_trailers(&headers)?;
-                self.decoder.push_each(IoBuf::new(), true, |_| Ok(()))?;
+                self.decoder.finish()?;
                 self.terminal = true;
             }
         }
@@ -334,12 +333,12 @@ pub(crate) async fn handle_grpc_request(
     config: GrpcServerOptions,
 ) -> Result<(), Status> {
     let AcceptedStream { stream, headers, end_stream } = accepted;
-    let (mut send, mut recv) = stream.split();
-    let (method, context) = match resolve_method(&services, &headers).and_then(|method| {
+    let (mut send, recv) = stream.split();
+    let ((method, kind), context) = match resolve_method(&services, &headers).and_then(|route| {
         let mut context = request_context(remote_addr, &headers)?;
         context.metadata = metadata_from_headers(&headers)
             .map_err(|error| Status::new(StatusCode::InvalidArgument, error.to_string()))?;
-        Ok((method, context))
+        Ok((route, context))
     }) {
         Ok(resolved) => resolved,
         Err(status) => {
@@ -349,13 +348,9 @@ pub(crate) async fn handle_grpc_request(
                 .await;
         }
     };
-    let kind = services
-        .descriptor(method)
-        .ok_or_else(|| Status::new(StatusCode::Unimplemented, "unknown RPC method"))?
-        .kind;
     let deadline = context.deadline;
     let cancellation = context.cancellation.clone();
-    recv.set_cancellation(cancellation.clone());
+    recv.set_cancellation(&cancellation);
     let prepare_call = async move {
         let request =
             GrpcServerRecvStream::new(recv, end_stream, config.limits.max_decoding_message_size);
@@ -377,7 +372,7 @@ pub(crate) async fn handle_grpc_request(
 }
 
 pub(crate) async fn handle_unary_request(
-    services: ServiceRegistry,
+    services: &ServiceRegistry,
     request: ReadyRequest,
     config: GrpcServerOptions,
 ) -> Result<(), Status> {
@@ -494,7 +489,10 @@ async fn handle_call(
     result
 }
 
-fn resolve_method(services: &ServiceRegistry, headers: &HeaderBlock) -> Result<MethodId, Status> {
+fn resolve_method(
+    services: &ServiceRegistry,
+    headers: &HeaderBlock,
+) -> Result<(MethodId, MethodKind), Status> {
     if headers.pseudo.method.as_deref() != Some(b"POST".as_slice()) {
         return Err(Status::new(StatusCode::Unimplemented, "gRPC requires POST"));
     }
@@ -506,29 +504,36 @@ fn resolve_method(services: &ServiceRegistry, headers: &HeaderBlock) -> Result<M
         .ok_or_else(|| Status::new(StatusCode::Unimplemented, "invalid gRPC path"))?;
     let (service, method) = parse_grpc_path(path)
         .ok_or_else(|| Status::new(StatusCode::Unimplemented, "invalid gRPC path"))?;
-    let method = services
-        .resolve(service, method)
-        .ok_or_else(|| Status::new(StatusCode::Unimplemented, "unknown RPC method"))?;
-    Ok(method)
+    services
+        .resolve_with_kind(service, method)
+        .ok_or_else(|| Status::new(StatusCode::Unimplemented, "unknown RPC method"))
 }
 
 fn request_context(
     remote_addr: SocketAddr,
     headers: &HeaderBlock,
 ) -> Result<ServerRequestContext, Status> {
-    let content_type = header_value(headers, b"content-type")
+    let (mut content_type, mut te, mut timeout) = (None, None, None);
+    for field in headers.fields() {
+        let value = Some(field.value.as_ref());
+        match field.name.as_ref() {
+            b"content-type" if content_type.is_none() => content_type = value,
+            b"te" if te.is_none() => te = value,
+            b"grpc-timeout" if timeout.is_none() => timeout = value,
+            _ => {}
+        }
+    }
+    let content_type = content_type
         .ok_or_else(|| Status::new(StatusCode::InvalidArgument, "missing gRPC content-type"))?;
     if !content_type.starts_with(b"application/grpc") {
         return Err(Status::new(StatusCode::InvalidArgument, "invalid gRPC content-type"));
     }
-    if header_value(headers, b"te") != Some(b"trailers".as_slice()) {
+    if te != Some(b"trailers".as_slice()) {
         return Err(Status::new(StatusCode::InvalidArgument, "gRPC requires TE: trailers"));
     }
 
-    let deadline = header_value(headers, b"grpc-timeout")
-        .map(parse_grpc_timeout)
-        .transpose()?
-        .map(|timeout| Instant::now() + timeout);
+    let deadline =
+        timeout.map(parse_grpc_timeout).transpose()?.map(|timeout| Instant::now() + timeout);
     Ok(ServerRequestContext {
         remote_addr,
         protocol: RequestProtocol::Grpc,
@@ -586,8 +591,7 @@ pub(crate) fn pack_response(
         Some(&OK_TRAILERS),
         |body| {
             super::framing::encode_prefix(body, size, usize::MAX, MessageDirection::Response)?;
-            message
-                .encode(body)
+            crate::protocol::encode_prost_with_len(message, body, size)
                 .map_err(|error| Status::internal(format!("encode protobuf response: {error}")))
         },
     )
@@ -799,16 +803,26 @@ fn header_value<'a>(headers: &'a HeaderBlock, name: &[u8]) -> Option<&'a [u8]> {
 }
 
 fn parse_grpc_timeout(value: &[u8]) -> Result<std::time::Duration, Status> {
+    let invalid = || Status::new(StatusCode::InvalidArgument, "invalid grpc-timeout");
     if value.len() < 2 || value.len() > 9 {
-        return Err(Status::new(StatusCode::InvalidArgument, "invalid grpc-timeout"));
+        return Err(invalid());
     }
-    let amount = std::str::from_utf8(&value[..value.len() - 1])
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(|| Status::new(StatusCode::InvalidArgument, "invalid grpc-timeout"))?;
-    let duration = match value[value.len() - 1] {
-        b'H' => std::time::Duration::from_secs(amount.saturating_mul(3600)),
-        b'M' => std::time::Duration::from_secs(amount.saturating_mul(60)),
+    let (unit, digits) = value.split_last().unwrap();
+    let digits = digits.strip_prefix(b"+").unwrap_or(digits);
+    if digits.is_empty() {
+        return Err(invalid());
+    }
+    let mut amount = 0u64;
+    for &byte in digits {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            return Err(invalid());
+        }
+        amount = amount * 10 + u64::from(digit);
+    }
+    let duration = match *unit {
+        b'H' => std::time::Duration::from_secs(amount * 3600),
+        b'M' => std::time::Duration::from_secs(amount * 60),
         b'S' => std::time::Duration::from_secs(amount),
         b'm' => std::time::Duration::from_millis(amount),
         b'u' => std::time::Duration::from_micros(amount),

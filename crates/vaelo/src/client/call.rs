@@ -279,7 +279,9 @@ impl<ResponseMessage: Decode + Default> Future for CallHandle<ResponseMessage> {
         let result = match &mut this.state {
             RpcCallState::Active(token) => {
                 let mut completion = std::task::ready!(token.poll(cx));
+                #[cfg(feature = "profile")]
                 let trace_id = completion.h2_trace_id;
+                #[cfg(feature = "profile")]
                 if let Some(id) = trace_id {
                     TIMELINE.point(id, "caller_resumed");
                 }
@@ -307,6 +309,7 @@ impl<ResponseMessage: Decode + Default> Future for CallHandle<ResponseMessage> {
                 };
                 completion.sample.record_elapsed(ProfileStage::ClientResponseDecode, decode_start);
                 drop(protobuf_time);
+                #[cfg(feature = "profile")]
                 if let Some(id) = trace_id {
                     TIMELINE.point(id, "caller_decoded");
                 }

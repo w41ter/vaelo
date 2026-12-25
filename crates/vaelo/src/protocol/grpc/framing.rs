@@ -61,32 +61,35 @@ impl MessageStreamDecoder {
         mut emit: impl FnMut(IoBuf) -> Result<(), Status>,
     ) -> Result<(), Status> {
         while !data.is_empty() {
-            if self.prefix_len == 0 && data.len() >= MESSAGE_PREFIX_LEN {
-                for (target, byte) in self.prefix.iter_mut().zip(data.chunks().flatten()) {
-                    *target = *byte;
-                }
-                data.consume(MESSAGE_PREFIX_LEN);
-                self.prefix_len = MESSAGE_PREFIX_LEN;
-            }
-            while self.prefix_len < MESSAGE_PREFIX_LEN && !data.is_empty() {
-                self.prefix[self.prefix_len] = first_byte(&data);
-                data.consume(1);
-                self.prefix_len += 1;
-            }
-
-            if self.prefix_len == MESSAGE_PREFIX_LEN && self.expected_len.is_none() {
-                if self.prefix[0] != 0 {
+            let expected_len = if let Some(len) = self.expected_len {
+                len
+            } else {
+                let chunk = data.chunk();
+                let prefix = if self.prefix_len == 0 && chunk.len() >= MESSAGE_PREFIX_LEN {
+                    let prefix = [chunk[0], chunk[1], chunk[2], chunk[3], chunk[4]];
+                    data.consume(MESSAGE_PREFIX_LEN);
+                    prefix
+                } else {
+                    while self.prefix_len < MESSAGE_PREFIX_LEN && !data.is_empty() {
+                        let chunk = data.chunk();
+                        let count = (MESSAGE_PREFIX_LEN - self.prefix_len).min(chunk.len());
+                        self.prefix[self.prefix_len..self.prefix_len + count]
+                            .copy_from_slice(&chunk[..count]);
+                        data.consume(count);
+                        self.prefix_len += count;
+                    }
+                    if self.prefix_len != MESSAGE_PREFIX_LEN {
+                        break;
+                    }
+                    self.prefix
+                };
+                if prefix[0] != 0 {
                     return Err(Status::new(
                         StatusCode::Unimplemented,
                         "compressed gRPC messages are not supported",
                     ));
                 }
-                let len = u32::from_be_bytes([
-                    self.prefix[1],
-                    self.prefix[2],
-                    self.prefix[3],
-                    self.prefix[4],
-                ]) as usize;
+                let len = u32::from_be_bytes([prefix[1], prefix[2], prefix[3], prefix[4]]) as usize;
                 if len > self.max_message_size {
                     return Err(Status::new(
                         StatusCode::ResourceExhausted,
@@ -97,38 +100,33 @@ impl MessageStreamDecoder {
                         ),
                     ));
                 }
-                self.expected_len = Some(len);
-            }
+                len
+            };
 
-            if let Some(expected_len) = self.expected_len {
-                let missing = expected_len.saturating_sub(self.payload.len());
-                let take = missing.min(data.len());
-                if self.payload.is_empty() && take == expected_len {
-                    let message = if take == data.len() {
-                        std::mem::take(&mut data)
-                    } else {
-                        data.split_to(take)
-                    };
-                    emit(message)?;
-                    self.prefix = [0; MESSAGE_PREFIX_LEN];
-                    self.prefix_len = 0;
-                    self.expected_len = None;
-                    continue;
-                }
-                if take > 0 {
-                    let mut chunk = data.split_to(take);
-                    self.payload.append_movable(&mut chunk);
-                }
-                if self.payload.len() == expected_len {
-                    emit(std::mem::take(&mut self.payload))?;
-                    self.prefix = [0; MESSAGE_PREFIX_LEN];
-                    self.prefix_len = 0;
-                    self.expected_len = None;
-                }
+            let missing = expected_len - self.payload.len();
+            let available = data.len();
+            let take = missing.min(available);
+            let mut chunk =
+                if take == available { std::mem::take(&mut data) } else { data.split_to(take) };
+            if take != missing {
+                self.payload.append_movable(&mut chunk);
+                self.expected_len = Some(expected_len);
+                break;
             }
+            if !self.payload.is_empty() {
+                self.payload.append_movable(&mut chunk);
+                chunk = std::mem::take(&mut self.payload);
+            }
+            self.prefix_len = 0;
+            self.expected_len = None;
+            emit(chunk)?;
         }
 
-        if end_stream && (self.prefix_len != 0 || self.expected_len.is_some()) {
+        if end_stream { self.finish() } else { Ok(()) }
+    }
+
+    pub(crate) fn finish(&self) -> Result<(), Status> {
+        if self.prefix_len != 0 || self.expected_len.is_some() {
             return Err(Status::new(
                 StatusCode::Internal,
                 format!("gRPC {} ended before a complete message arrived", self.direction.as_str(),),
@@ -160,8 +158,8 @@ pub(crate) fn encode_prefix(
             ),
         ));
     }
-    builder.put_u8(0);
-    builder.put_u32(len as u32);
+    let [a, b, c, d] = (len as u32).to_be_bytes();
+    builder.put_slice(&[0, a, b, c, d]);
     Ok(())
 }
 
@@ -175,10 +173,6 @@ pub(crate) fn encode_message(
     let mut output = builder.finish();
     output.append_movable(&mut payload);
     Ok(output)
-}
-
-fn first_byte(input: &IoBuf) -> u8 {
-    input.chunk().first().copied().expect("non-empty IoBuf has a first byte")
 }
 
 #[cfg(test)]
@@ -213,6 +207,22 @@ mod tests {
         let progress = decoder.push(iobuf(&bytes[8..]), true).unwrap();
         assert_eq!(progress.messages.len(), 1);
         assert_eq!(flatten(progress.messages.into_iter().next().unwrap()), [3, 4, 5]);
+    }
+
+    #[test]
+    fn prefix_across_buffer_chunks_and_empty_message() {
+        let mut decoder = MessageStreamDecoder::new(16, MessageDirection::Request);
+        let mut data = iobuf(&[0, 0]);
+        data.append_movable(&mut iobuf(&[0, 0, 0, 0, 0, 0, 0, 2, 7]));
+
+        let progress = decoder.push(data, false).unwrap();
+        assert_eq!(progress.messages.len(), 1);
+        assert!(progress.messages[0].is_empty());
+        assert_eq!(decoder.finish().unwrap_err().code(), StatusCode::Internal);
+
+        let progress = decoder.push(iobuf(&[8]), true).unwrap();
+        assert_eq!(progress.messages.len(), 1);
+        assert_eq!(flatten(progress.messages.into_iter().next().unwrap()), [7, 8]);
     }
 
     #[test]

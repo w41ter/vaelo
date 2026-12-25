@@ -1322,6 +1322,8 @@ dependencies = [
  "prost",
  "serde",
  "serde_json",
+ "slab",
+ "smallvec",
  "socket2",
  "tokio",
  "tokio-stream",

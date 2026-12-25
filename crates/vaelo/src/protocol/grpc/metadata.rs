@@ -67,7 +67,7 @@ pub(super) fn append_metadata_unchecked(headers: &mut HeaderBlock, metadata: &Me
         let value = if entry.key().ends_with("-bin") {
             Bytes::from(BASE64_STANDARD_NO_PAD.encode(entry.value()))
         } else {
-            Bytes::copy_from_slice(entry.value())
+            entry.share_value()
         };
         headers.push(HeaderField {
             name: Bytes::copy_from_slice(entry.key().as_bytes()),
@@ -86,14 +86,15 @@ pub(super) fn metadata_from_headers(headers: &HeaderBlock) -> Result<MetadataMap
         let key = std::str::from_utf8(field.name.as_ref())
             .map_err(|_| Status::new(StatusCode::Internal, "gRPC metadata key is not ASCII"))?;
         let value = if key.ends_with("-bin") {
-            BASE64_STANDARD.decode(field.value.as_ref()).map_err(|_| {
+            let value = BASE64_STANDARD.decode(field.value.as_ref()).map_err(|_| {
                 Status::new(StatusCode::Internal, "invalid base64 gRPC binary metadata")
-            })?
+            })?;
+            MetadataValue::from_vec(value)
         } else {
-            field.value.to_vec()
+            MetadataValue::from_shared(field.value.clone())
         };
         metadata
-            .append(key.to_owned(), MetadataValue::from_vec(value))
+            .append(key, value)
             .map_err(|error| Status::new(StatusCode::Internal, error.to_string()))?;
     }
     Ok(metadata)

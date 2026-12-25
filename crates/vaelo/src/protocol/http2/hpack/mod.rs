@@ -7,11 +7,13 @@
 
 mod huffman;
 
+use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use bytes::{Buf, BufMut, Bytes};
+use smallvec::SmallVec;
 
 use super::{ConnectionError, ErrorCode, H2Error};
 use crate::runtime::profile::{self, ProfileEvent};
@@ -30,6 +32,14 @@ pub(crate) struct PseudoHeaders {
 }
 
 impl PseudoHeaders {
+    pub(crate) fn has_request_fields(&self) -> bool {
+        self.method.is_some()
+            || self.scheme.is_some()
+            || self.authority.is_some()
+            || self.path.is_some()
+            || self.protocol.is_some()
+    }
+
     pub(crate) fn has_fields(&self) -> bool {
         self.method.is_some()
             || self.scheme.is_some()
@@ -62,7 +72,7 @@ pub(crate) struct HeaderBlock {
 #[derive(Clone, Debug, vaelo_derive::StaticResource)]
 pub(crate) struct HeaderBlockStorage {
     pub pseudo: PseudoHeaders,
-    fields: HeaderFields,
+    fields: SmallVec<[HeaderField; INLINE_HEADER_FIELDS]>,
 }
 
 impl HeaderBlock {
@@ -71,7 +81,7 @@ impl HeaderBlock {
             storage: HeaderBlockStorage::resource_pool()
                 .acquire_with_init(|| HeaderBlockStorage {
                     pseudo: PseudoHeaders::default(),
-                    fields: HeaderFields::new(),
+                    fields: SmallVec::new(),
                 })
                 .expect("HTTP/2 header block resource pool exhausted"),
         }
@@ -111,30 +121,6 @@ impl DerefMut for HeaderBlock {
         }
         // SAFETY: the only handle is now behind this exclusive borrow.
         unsafe { self.storage.get_mut_unchecked() }.expect("unique header storage")
-    }
-}
-
-#[derive(Clone, Debug)]
-struct HeaderFields {
-    inline: [Option<HeaderField>; INLINE_HEADER_FIELDS],
-    overflow: Vec<HeaderField>,
-}
-
-impl HeaderFields {
-    fn new() -> Self {
-        Self { inline: std::array::from_fn(|_| None), overflow: Vec::new() }
-    }
-
-    fn push(&mut self, field: HeaderField) {
-        if let Some(slot) = self.inline.iter_mut().find(|slot| slot.is_none()) {
-            *slot = Some(field);
-        } else {
-            self.overflow.push(field);
-        }
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &HeaderField> {
-        self.inline.iter().filter_map(Option::as_ref).chain(self.overflow.iter())
     }
 }
 
@@ -240,22 +226,25 @@ impl HpackDecoder {
         Some(headers.clone())
     }
 
-    pub fn decode(&mut self, mut block: IoBuf) -> Result<HeaderBlock, H2Error> {
+    pub fn decode(&mut self, block: IoBuf) -> Result<HeaderBlock, H2Error> {
+        if let Some((previous, decoded)) = &self.last
+            && previous.len() == block.len()
+            && previous.as_ref() == block.chunk()
+        {
+            return Ok(decoded.clone());
+        }
+        self.decode_cache_miss(block)
+    }
+
+    pub(crate) fn decode_cache_miss(&mut self, mut block: IoBuf) -> Result<HeaderBlock, H2Error> {
         self.check_block_size(&block)?;
         let wire = block.chunk();
         if wire.len() != block.len() {
             return self.decode_uncached(&mut block).map(|(headers, _)| headers);
         }
-        let small = wire.len() <= HEADER_CACHE_BYTES;
-        if small
-            && let Some((previous, decoded)) = &self.last
-            && previous.as_ref() == wire
-        {
-            return Ok(decoded.clone());
-        }
         let mut cursor = wire;
         let (headers, reusable) = self.decode_uncached(&mut cursor)?;
-        if small && reusable {
+        if reusable && wire.len() <= HEADER_CACHE_BYTES {
             self.last = Some((Bytes::copy_from_slice(wire), headers.clone()));
         }
         Ok(headers)
@@ -318,7 +307,7 @@ impl HpackDecoder {
                         read_inspected_name(&mut block)?
                     } else {
                         reads_dynamic |= name > STATIC_TABLE.len();
-                        let name = indexed_field(table, name)?.name;
+                        let name = indexed_name(table, name)?;
                         inspected_name(&name).then_some(name)
                     };
                     let field = if let Some(name) = name {
@@ -412,25 +401,25 @@ enum Representation {
 }
 
 fn representation(block: &mut impl Buf) -> Result<Representation, H2Error> {
-    let first = block.chunk()[0];
+    let first = block.get_u8();
     if first & 0x80 != 0 {
-        return Ok(Representation::Indexed(decode_integer(block, 7)?));
+        return Ok(Representation::Indexed(decode_integer(block, first, 7)?));
     }
     if first & 0x40 != 0 {
         return Ok(Representation::Literal {
-            name: decode_integer(block, 6)?,
+            name: decode_integer(block, first, 6)?,
             indexing: HeaderIndexing::Indexed,
         });
     }
     if first & 0x20 != 0 {
-        return Ok(Representation::Size(decode_integer(block, 5)?));
+        return Ok(Representation::Size(decode_integer(block, first, 5)?));
     }
     let indexing = if first & 0x10 != 0 {
         HeaderIndexing::NeverIndexed
     } else {
         HeaderIndexing::WithoutIndexing
     };
-    Ok(Representation::Literal { name: decode_integer(block, 4)?, indexing })
+    Ok(Representation::Literal { name: decode_integer(block, first, 4)?, indexing })
 }
 
 enum Table<'a> {
@@ -439,12 +428,11 @@ enum Table<'a> {
 }
 
 impl Table<'_> {
-    fn get(&self, index: usize) -> Result<HeaderField, H2Error> {
-        let table = match self {
+    fn read(&self) -> Option<&DynamicTable> {
+        match self {
             Self::Write(table) => Some(table.as_ref()),
             Self::Snapshot(table) => *table,
-        };
-        indexed_field(table, index)
+        }
     }
 
     fn write(&mut self) -> Result<&mut DynamicTable, H2Error> {
@@ -482,7 +470,7 @@ fn decode_fields(
 
     while block.has_remaining() {
         let field = match representation(block)? {
-            Representation::Indexed(index) => table.get(index)?,
+            Representation::Indexed(index) => indexed_field(table.read(), index)?,
             Representation::Size(size) => {
                 if !can_resize {
                     return Err(compression_error(
@@ -500,7 +488,7 @@ fn decode_fields(
             Representation::Literal { name, indexing } => {
                 let early = inspected.filter(|early| early.decoded_literals & (1 << fields) != 0);
                 let name = if name != 0 {
-                    table.get(name)?.name
+                    indexed_name(table.read(), name)?
                 } else if early.is_some() {
                     read_inspected_name(block)?.expect("inspected literal name")
                 } else {
@@ -571,12 +559,13 @@ fn read_inspected_name(block: &mut impl Buf) -> Result<Option<Bytes>, H2Error> {
         block.advance(length);
         return Ok(None);
     }
-    let names = if huffman { HUFFMAN_NAMES.each_ref().map(Vec::as_slice) } else { INSPECTED_NAMES };
     let find = |wire: &[u8]| {
-        names
-            .iter()
-            .position(|&name| name == wire)
-            .map(|index| Bytes::from_static(INSPECTED_NAMES[index]))
+        let index = if huffman {
+            HUFFMAN_NAMES.iter().position(|name| name.as_slice() == wire)
+        } else {
+            INSPECTED_NAMES.iter().position(|&name| name == wire)
+        };
+        index.map(|index| Bytes::from_static(INSPECTED_NAMES[index]))
     };
     if let Some(wire) = block.chunk().get(..length) {
         let name = find(wire);
@@ -608,7 +597,6 @@ pub(crate) struct HpackEncoder {
 }
 
 /// An encoded prefix containing only static indices and non-indexing literals.
-#[derive(Clone)]
 pub(crate) struct HeaderPrefix {
     pub(crate) bytes: Bytes,
     fields: usize,
@@ -786,14 +774,14 @@ impl HpackEncoder {
 
 #[derive(Clone)]
 struct DynamicTable {
-    entries: Vec<HeaderField>,
+    entries: VecDeque<HeaderField>,
     size: usize,
     max_size: usize,
 }
 
 impl DynamicTable {
     fn new(max_size: usize) -> Self {
-        Self { entries: Vec::new(), size: 0, max_size }
+        Self { entries: VecDeque::new(), size: 0, max_size }
     }
 
     fn insert(&mut self, field: HeaderField) {
@@ -804,17 +792,17 @@ impl DynamicTable {
             return;
         }
         while self.size + field_size > self.max_size {
-            let Some(evicted) = self.entries.pop() else { break };
+            let Some(evicted) = self.entries.pop_back() else { break };
             self.size -= evicted.name.len() + evicted.value.len() + 32;
         }
-        self.entries.insert(0, field);
+        self.entries.push_front(field);
         self.size += field_size;
     }
 
     fn set_max_size(&mut self, max_size: usize) {
         self.max_size = max_size;
         while self.size > self.max_size {
-            let Some(evicted) = self.entries.pop() else { break };
+            let Some(evicted) = self.entries.pop_back() else { break };
             self.size -= evicted.name.len() + evicted.value.len() + 32;
         }
     }
@@ -832,18 +820,24 @@ fn indexed_field(table: Option<&DynamicTable>, index: usize) -> Result<HeaderFie
             indexing: HeaderIndexing::Indexed,
         });
     }
+    dynamic_field(table, index).cloned()
+}
+
+fn indexed_name(table: Option<&DynamicTable>, index: usize) -> Result<Bytes, H2Error> {
+    if index <= STATIC_TABLE.len() {
+        return Ok(Bytes::from_static(STATIC_TABLE[index - 1].0));
+    }
+    Ok(dynamic_field(table, index)?.name.clone())
+}
+
+fn dynamic_field(table: Option<&DynamicTable>, index: usize) -> Result<&HeaderField, H2Error> {
     table
         .and_then(|table| table.entries.get(index - STATIC_TABLE.len() - 1))
-        .cloned()
         .ok_or_else(|| compression_error("HPACK dynamic table index is invalid"))
 }
 
-fn decode_integer(block: &mut impl Buf, prefix_bits: u8) -> Result<usize, H2Error> {
-    if !block.has_remaining() {
-        return Err(compression_error("truncated HPACK integer"));
-    }
+fn decode_integer(block: &mut impl Buf, first: u8, prefix_bits: u8) -> Result<usize, H2Error> {
     let mask = (1_u8 << prefix_bits) - 1;
-    let first = block.get_u8();
     let mut value = usize::from(first & mask);
     if value < usize::from(mask) {
         return Ok(value);
@@ -871,8 +865,9 @@ fn string_prefix(block: &mut impl Buf) -> Result<(usize, bool), H2Error> {
     if !block.has_remaining() {
         return Err(compression_error("truncated HPACK string"));
     }
-    let huffman = block.chunk()[0] & 0x80 != 0;
-    let length = decode_integer(block, 7)?;
+    let first = block.get_u8();
+    let huffman = first & 0x80 != 0;
+    let length = decode_integer(block, first, 7)?;
     if length > block.remaining() {
         return Err(compression_error("HPACK string exceeds header block"));
     }
@@ -897,9 +892,8 @@ fn decode_string(block: &mut impl Buf) -> Result<Bytes, H2Error> {
         block.advance(length);
         return Ok(value);
     }
-    let mut encoded = vec![0; length];
-    block.copy_to_slice(&mut encoded);
-    if huffman { decode_huffman(&encoded) } else { Ok(Bytes::from(encoded)) }
+    let encoded = block.copy_to_bytes(length);
+    if huffman { decode_huffman(&encoded) } else { Ok(encoded) }
 }
 
 fn insert_decoded_header(

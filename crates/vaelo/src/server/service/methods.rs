@@ -334,7 +334,12 @@ fn encode_response(response: impl prost::Message, grpc_size: Option<usize>) -> S
     {
         return ServerResponse::failed(status);
     }
-    match response.encode(&mut payload) {
+    let encoded = if let Some(size) = grpc_size {
+        crate::protocol::encode_prost_with_len(&response, &mut payload, size)
+    } else {
+        response.encode(&mut payload).map_err(|error| error.to_string())
+    };
+    match encoded {
         Ok(()) => {
             let body = if grpc_size.is_some() {
                 crate::server::ServerResponseBody::GrpcUnary(payload.finish())

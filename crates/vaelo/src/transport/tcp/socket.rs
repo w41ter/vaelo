@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::io;
-use std::io::IoSliceMut;
 use std::sync::Mutex;
 
 use super::TcpTransport;
@@ -74,10 +73,8 @@ impl TcpSocket {
             self.transport.readable().await?;
             let mut reservation = input.reserve::<READV_SLICES>();
             let result = {
-                let mut slices: [IoSliceMut<'_>; READV_SLICES] =
-                    std::array::from_fn(|_| IoSliceMut::new(&mut []));
-                let count = reservation.fill_io_slices(&mut slices);
-                self.transport.try_read_vectored(&mut slices[..count])
+                let mut slices = reservation.io_slices();
+                self.transport.try_read_vectored(&mut slices)
             };
             match result {
                 Ok(read) => {

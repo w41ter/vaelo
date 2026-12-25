@@ -28,8 +28,9 @@ pub(crate) struct CallOutput {
     pub status: Option<Status>,
     pub latency: Duration,
     pub sample: Sample,
+    #[cfg(feature = "profile")]
     pub(crate) h2_trace_id: Option<u32>,
-    deferred_headers: Option<Box<DeferredResponseHeaders>>,
+    deferred_headers: Option<DeferredResponseHeaders>,
 }
 
 impl CallOutput {
@@ -47,7 +48,7 @@ impl CallOutput {
 struct CallHeaders {
     metadata: MetadataMap,
     trailers: MetadataMap,
-    deferred: Option<Box<DeferredResponseHeaders>>,
+    deferred: Option<DeferredResponseHeaders>,
 }
 
 /// One pooled RPC lifecycle and completion target.
@@ -72,6 +73,7 @@ struct CallContextInner {
     completion_notifier: Option<CompletionNotifier>,
     connection_activity: Option<ClientActivityGuard>,
     detached_variables: Option<RpcCallGuard>,
+    #[cfg(feature = "profile")]
     h2_trace_id: Option<u32>,
 }
 
@@ -104,6 +106,7 @@ impl CallContext {
                 completion_notifier: None,
                 connection_activity,
                 detached_variables: None,
+                #[cfg(feature = "profile")]
                 h2_trace_id: None,
             }),
         }
@@ -118,6 +121,7 @@ impl CallContext {
         inner.connection_activity = Some(activity);
     }
 
+    #[cfg(feature = "profile")]
     pub(crate) fn set_h2_trace_id(&self, id: u32) {
         self.inner.lock().unwrap().h2_trace_id = Some(id);
     }
@@ -186,27 +190,22 @@ impl CallContext {
         metadata: MetadataMap,
         trailers: MetadataMap,
     ) -> bool {
-        self.finish(
-            payload,
-            IoBuf::new(),
-            status,
-            CallHeaders { metadata, trailers, deferred: None },
-            false,
-        )
+        self.complete_with_headers(payload, status, metadata, trailers, None)
     }
 
-    pub(crate) fn complete_with_deferred_headers(
+    pub(crate) fn complete_with_headers(
         &self,
         payload: IoBuf,
+        status: Option<Status>,
         metadata: MetadataMap,
         trailers: MetadataMap,
-        deferred: Box<DeferredResponseHeaders>,
+        deferred: Option<DeferredResponseHeaders>,
     ) -> bool {
         self.finish(
             payload,
             IoBuf::new(),
-            None,
-            CallHeaders { metadata, trailers, deferred: Some(deferred) },
+            status,
+            CallHeaders { metadata, trailers, deferred },
             false,
         )
     }
@@ -227,7 +226,9 @@ impl CallContext {
             log::debug!("call completion ignored: call already completed");
             return false;
         }
-        let (waker, notifier, connection_activity, detached_variables, trace_id, status_code) = {
+        #[cfg(feature = "profile")]
+        let trace_id;
+        let (waker, notifier, connection_activity, detached_variables, status_code) = {
             let mut inner = self.inner.lock().expect("call context mutex poisoned");
             // A detached or never-polled call still needs a complete protocol
             // result. HPACK never runs under the CallContext mutex.
@@ -240,6 +241,10 @@ impl CallContext {
                 inner = self.inner.lock().expect("call context mutex poisoned");
             }
             let status_code = status.as_ref().map(Status::code);
+            #[cfg(feature = "profile")]
+            {
+                trace_id = inner.h2_trace_id;
+            }
             inner.completion = Some(CallOutput {
                 payload,
                 attachment,
@@ -248,7 +253,8 @@ impl CallContext {
                 status,
                 latency: self.started.elapsed(),
                 sample: self.sample,
-                h2_trace_id: inner.h2_trace_id,
+                #[cfg(feature = "profile")]
+                h2_trace_id: trace_id,
                 deferred_headers: headers.deferred,
             });
             self.state.store(COMPLETED, Ordering::Release);
@@ -257,7 +263,6 @@ impl CallContext {
                 inner.completion_notifier.take(),
                 inner.connection_activity.take(),
                 inner.detached_variables.take(),
-                inner.h2_trace_id,
                 status_code,
             )
         };
@@ -265,6 +270,7 @@ impl CallContext {
         if let Some(variables) = detached_variables {
             variables.finish(status_code);
         }
+        #[cfg(feature = "profile")]
         if let Some(id) = trace_id {
             crate::runtime::profile::h2::Timeline::client().point(id, "completion_ready");
         }
@@ -326,12 +332,12 @@ impl CallContext {
             return Poll::Ready(completion);
         }
         let mut inner = self.inner.lock().expect("call context mutex poisoned");
-        inner.waiter = Some(cx.waker().clone());
         if self.state.load(Ordering::Acquire) == COMPLETED {
             let completion =
                 inner.completion.take().expect("completed call context must contain completion");
             Poll::Ready(completion)
         } else {
+            crate::runtime::sched::register_waker(&mut inner.waiter, cx.waker());
             Poll::Pending
         }
     }

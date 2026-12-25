@@ -13,6 +13,15 @@
 
 use std::task::Waker;
 
+#[inline]
+pub(crate) fn register_waker(slot: &mut Option<Waker>, waker: &Waker) {
+    if let Some(waiter) = slot {
+        waiter.clone_from(waker);
+    } else {
+        *slot = Some(waker.clone());
+    }
+}
+
 #[cfg(feature = "patched-tokio")]
 #[inline]
 pub(crate) fn wake_lifo(waker: Waker) {

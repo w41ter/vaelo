@@ -12,7 +12,7 @@ use super::http::{HttpRpcRequest, RpcBodyEncoding};
 use crate::protocol::InboundRequest;
 use crate::protocol::http2::connection::PackedUnary;
 use crate::runtime::rpc_variables::{self, RpcCallGuard, RpcMethodVariables};
-use crate::{MethodDescriptor, Status, StatusCode};
+use crate::{MethodDescriptor, MethodKind, Status, StatusCode};
 
 mod controller;
 mod methods;
@@ -139,7 +139,7 @@ pub struct ServiceRegistry {
 }
 
 struct ServiceRegistryInner {
-    routes: HashMap<(&'static str, &'static str), MethodId>,
+    routes: HashMap<(&'static str, &'static str), (MethodId, MethodKind)>,
     methods: Box<[MethodEntry]>,
     raw: Option<Arc<dyn RawService>>,
 }
@@ -184,6 +184,14 @@ impl ServiceRegistry {
     }
 
     pub(crate) fn resolve(&self, service: &str, method: &str) -> Option<MethodId> {
+        self.resolve_with_kind(service, method).map(|(id, _)| id)
+    }
+
+    pub(crate) fn resolve_with_kind(
+        &self,
+        service: &str,
+        method: &str,
+    ) -> Option<(MethodId, MethodKind)> {
         self.inner.routes.get(&(service, method)).copied()
     }
 
@@ -217,10 +225,6 @@ impl ServiceRegistry {
         };
         let guard = entry.variables.start_call();
         entry.method.start_stream(ServerController::new(context), request).recorded(guard)
-    }
-
-    pub(crate) fn descriptor(&self, method: MethodId) -> Option<&'static MethodDescriptor> {
-        self.inner.methods.get(method.index()).map(|entry| entry.descriptor)
     }
 
     pub fn method_descriptors(&self) -> Vec<&'static MethodDescriptor> {
@@ -260,7 +264,7 @@ impl ServiceRegistry {
 
 #[derive(Default)]
 pub struct ServiceRegistryBuilder {
-    routes: HashMap<(&'static str, &'static str), MethodId>,
+    routes: HashMap<(&'static str, &'static str), (MethodId, MethodKind)>,
     methods: Vec<MethodEntry>,
 }
 
@@ -281,12 +285,17 @@ impl ServiceRegistryBuilder {
             variables: rpc_variables::server_method(descriptor),
         };
         let key = (descriptor.service, descriptor.method);
-        if let Some(id) = self.routes.get(&key).copied() {
-            self.methods[id.index()] = entry;
-        } else {
-            let id = MethodId(self.methods.len() as u32);
-            self.routes.insert(key, id);
-            self.methods.push(entry);
+        match self.routes.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut route) => {
+                let id = route.get().0;
+                route.insert((id, descriptor.kind));
+                self.methods[id.index()] = entry;
+            }
+            std::collections::hash_map::Entry::Vacant(route) => {
+                let id = MethodId(self.methods.len() as u32);
+                route.insert((id, descriptor.kind));
+                self.methods.push(entry);
+            }
         }
     }
 
@@ -328,7 +337,6 @@ pub trait RegisterService: Send + Sync + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MethodKind;
     use crate::descriptor::Idempotency;
 
     static FIRST: MethodDescriptor =
@@ -349,7 +357,7 @@ mod tests {
         let mut builder = ServiceRegistry::builder();
         builder.register(&FIRST, DummyMethod);
         builder.register(&SECOND, DummyMethod);
-        let first = builder.routes[&("example.Echo", "First")];
+        let first = builder.routes[&("example.Echo", "First")].0;
         builder.register(&FIRST, DummyMethod);
         let registry = builder.build();
 

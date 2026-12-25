@@ -267,7 +267,7 @@ impl Body for Incoming {
                     }
                     Poll::Ready(Ok(Some(ReceivedEvent::Data(data)))) => {
                         let (payload, end_stream, flow_credit) = data.into_parts_with_credit();
-                        *credit = Some(flow_credit);
+                        *credit = flow_credit;
                         *terminal = end_stream;
                         Poll::Ready(Some(Ok(Frame::Data(payload))))
                     }

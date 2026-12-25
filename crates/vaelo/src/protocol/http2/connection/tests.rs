@@ -56,12 +56,8 @@ async fn deferred_retire_waits_for_io_or_queue_limit() {
             for batch in 1..=batches {
                 for raw in next_id.by_ref().take(streams) {
                     let id = StreamId::new(raw).unwrap();
-                    let stream = H2Connection::new_stream_shared(
-                        id,
-                        connection.resource_id(),
-                        INITIAL_WINDOW_SIZE as u32,
-                    )
-                    .unwrap();
+                    let stream =
+                        connection.new_stream_shared(id, INITIAL_WINDOW_SIZE as u32).unwrap();
                     stream.state.store(STREAM_LOCAL_CLOSED, Ordering::Release);
                     let send = unsafe { &mut *stream.send.get() };
                     send.remote_closed = true;
@@ -96,10 +92,10 @@ async fn deferred_retire_waits_for_io_or_queue_limit() {
             if let Some(resource) = previous {
                 assert!(H2StreamShared::resource_pool().get(resource).is_none());
             }
-            let resource = accepted.stream.shared.id();
+            let resource = accepted.stream.shared().id();
             let cancellation = CancellationToken::new();
-            let (mut send, mut recv) = accepted.stream.split();
-            recv.set_cancellation(cancellation.clone());
+            let (mut send, recv) = accepted.stream.split();
+            recv.set_cancellation(&cancellation);
             drop(recv);
             if id == 3 {
                 peer.write_all(&flatten(&frame::encode(reset_frame(id)).unwrap())).await.unwrap();
@@ -152,12 +148,9 @@ async fn releasing_next_wire_stream_does_not_publish_duplicates() {
     {
         tokio::task::yield_now().await;
     }
-    let stream = H2Connection::new_stream_shared(
-        StreamId::new(1).unwrap(),
-        connection.resource_id(),
-        INITIAL_WINDOW_SIZE as u32,
-    )
-    .unwrap();
+    let stream = connection
+        .new_stream_shared(StreamId::new(1).unwrap(), INITIAL_WINDOW_SIZE as u32)
+        .unwrap();
     stream.write_ready.store(true, Ordering::Release);
     // SAFETY: the test owns the connection baton.
     let core = unsafe { &mut *connection.writer.get() };
@@ -418,9 +411,11 @@ fn late_resets_for_retired_streams_do_not_fail_the_connection() {
 fn window_updates_distinguish_allocated_idle_streams_from_half_closed_streams() {
     let mut core = window_update_core(ConnectionRole::Client);
     let id = StreamId::new(1).unwrap();
-    let stream =
-        H2Connection::new_stream_shared(id, h2_connection_id(NULL_ID), INITIAL_WINDOW_SIZE as u32)
-            .unwrap();
+    let stream = H2StreamShared::resource_pool()
+        .acquire_with_init(|| {
+            H2Connection::stream_shared(id, h2_connection_id(NULL_ID), INITIAL_WINDOW_SIZE as u32)
+        })
+        .unwrap();
     core.streams.insert(id, stream.clone());
     assert_eq!(
         H2Connection::handle_window_update(&mut core, window_update_frame(1, 1)),
@@ -757,7 +752,7 @@ async fn endpoint_drop_keeps_queued_end_stream_when_peer_finishes_during_the_sam
             .unwrap();
         let connection = H2Connection::new(ConnectionRole::Client, socket);
         let stream = connection.open_stream().await.unwrap();
-        let shared = stream.shared.clone();
+        let shared = stream.shared().clone();
         let (mut send, recv) = stream.split();
         send.send_headers(request_headers(), false).ok().unwrap();
         let mut handshake = vec![0; CLIENT_HANDSHAKE_SIZE];
@@ -1908,8 +1903,8 @@ async fn grpc_streams_use_per_message_instead_of_cumulative_http_body_limit() {
         H2Connection::read_server_stream(&connection).await.unwrap(),
     ];
     assert_eq!(accepted[1].stream.id().as_u32(), 3);
-    assert_eq!(accepted[0].stream.shared.state.load(Ordering::Acquire) & STREAM_FAILED, 0);
-    assert_ne!(accepted[1].stream.shared.state.load(Ordering::Acquire) & STREAM_FAILED, 0);
+    assert_eq!(accepted[0].stream.shared().state.load(Ordering::Acquire) & STREAM_FAILED, 0);
+    assert_ne!(accepted[1].stream.shared().state.load(Ordering::Acquire) & STREAM_FAILED, 0);
     connection.close();
 }
 
@@ -1961,7 +1956,7 @@ async fn producer_can_open_and_pack_streams_while_socket_is_owned() {
             assert_eq!(queue.pending.bytes, STREAMS * (9 + 3 + 9 + 25));
             assert_eq!(queue.available(), WRITE_BYTES - first.bytes - queue.pending.bytes);
             for segment in &queue.pending.segments {
-                assert_eq!(segment.header_len, 0);
+                assert!(segment.header.is_none());
                 assert_eq!(segment.payload.chunks().count(), 1);
             }
         }

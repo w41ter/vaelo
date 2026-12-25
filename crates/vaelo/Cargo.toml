@@ -21,6 +21,8 @@ pin-project-lite = { workspace = true }
 percent-encoding = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true }
+slab = "0.4"
+smallvec = "1"
 socket2 = "0.6"
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
