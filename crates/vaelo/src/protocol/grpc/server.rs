@@ -173,9 +173,13 @@ pub(crate) struct PendingRequest {
 pub(crate) struct ReadyRequest {
     headers: UnaryHeaders,
     method: MethodId,
-    context: UnaryRequestContext,
-    send: H2SendStream,
+    stream: ReadyStream,
     message: Result<IoBuf, Status>,
+}
+
+enum ReadyStream {
+    Bound(H2SendStream, UnaryRequestContext),
+    Packed(H2Stream),
 }
 
 pub(crate) struct UnaryRequestContext {
@@ -306,8 +310,7 @@ impl PendingRequest {
         ReadyRequest {
             headers: self.headers,
             method: self.method,
-            context: self.context,
-            send: self.send,
+            stream: ReadyStream::Bound(self.send, self.context),
             message,
         }
     }
@@ -317,22 +320,23 @@ impl ReadyRequest {
     pub(crate) fn from_packed(
         stream: H2Stream,
         headers: HeaderBlock,
-        (method, context): (MethodId, UnaryRequestContext),
+        method: MethodId,
         message: IoBuf,
     ) -> Self {
-        let send = stream.into_unary_send(&context.cancellation);
-        TIMELINE.point(send.trace_id(), "request_ready");
+        TIMELINE.point(stream.trace_id(), "request_ready");
         Self {
             headers: UnaryHeaders::Decoded(headers),
             method,
-            context,
-            send,
+            stream: ReadyStream::Packed(stream),
             message: Ok(message),
         }
     }
 
     pub(crate) fn trace_id(&self) -> u32 {
-        self.send.trace_id()
+        match &self.stream {
+            ReadyStream::Bound(send, _) => send.trace_id(),
+            ReadyStream::Packed(stream) => stream.trace_id(),
+        }
     }
 }
 
@@ -410,7 +414,15 @@ pub(crate) async fn handle_grpc_request(
 }
 
 fn prepare_unary_request(request: ReadyRequest) -> Result<PreparedUnaryRequest, Status> {
-    let ReadyRequest { headers, method, context, send, mut message } = request;
+    let ReadyRequest { headers, method, stream, mut message } = request;
+    let (send, context) = match stream {
+        ReadyStream::Bound(send, context) => (send, context),
+        ReadyStream::Packed(stream) => {
+            let context = UnaryRequestContext::without_deadline();
+            let send = stream.into_packed_unary_send(&context.cancellation);
+            (send, context)
+        }
+    };
     let headers = match headers.decode() {
         Ok(headers) => headers,
         Err(error) => {

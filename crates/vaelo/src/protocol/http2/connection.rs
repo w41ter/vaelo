@@ -9,16 +9,14 @@
 
 use std::cell::UnsafeCell;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io::{self, IoSlice};
 use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-#[cfg(test)]
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
 use bytes::{Buf, BufMut};
@@ -169,6 +167,8 @@ pub(crate) struct H2Connection {
     socket_queue: Mutex<SocketQueue>,
     runtime: tokio::runtime::Handle,
     notified: AtomicBool,
+    waiting_peer_batch: AtomicBool,
+    packed_resets: OnceLock<Mutex<HashSet<StreamId>>>,
     commands: SegQueue<ConnectionCommand>,
     #[cfg(test)]
     accepted_streams: ArrayQueue<AcceptedStream>,
@@ -203,6 +203,7 @@ struct H2WriterCore {
     ready_streams: VecDeque<Resource<H2StreamShared>>,
     terminal_streams: VecDeque<StreamId>,
     pending_opens: VecDeque<PendingOpen>,
+    pending_peer_batch: Option<Arc<PeerBatch>>,
     control_frames: VecDeque<Frame>,
     batch: WriteBatch,
     write_limit: usize,
@@ -276,6 +277,7 @@ struct DataRemainder {
 
 enum ConnectionCommand {
     OpenStream(PendingOpen),
+    PreparePeers(Arc<PeerBatch>),
     Read(WriterMeta),
     SendComplete(Resource<H2StreamShared>, H2DirectSend),
     Ready(Resource<H2StreamShared>),
@@ -286,12 +288,60 @@ enum ConnectionCommand {
 enum WriterMeta {
     PeerOpen(Resource<H2StreamShared>),
     PeerOpenBatch(Vec<Resource<H2StreamShared>>),
+    CancelPackedPeer(StreamId),
     PeerEnd(StreamId),
     Incoming(Frame),
     Outgoing(Frame),
     Reset(StreamId, ErrorCode),
     ResetDetached(Resource<H2StreamShared>),
     Error(RecvStreamError),
+}
+
+type PreparedPeers = Vec<(StreamId, Option<Resource<H2StreamShared>>)>;
+
+#[derive(Default)]
+struct PeerBatch {
+    state: Mutex<PeerBatchState>,
+}
+
+#[derive(Default)]
+enum PeerBatchState {
+    #[default]
+    Preparing,
+    Ready(PreparedPeers),
+    Canceled,
+}
+
+impl PeerBatch {
+    fn publish(&self, peers: PreparedPeers) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if matches!(*state, PeerBatchState::Canceled) {
+            return false;
+        }
+        *state = PeerBatchState::Ready(peers);
+        true
+    }
+
+    fn take(&self) -> Option<PreparedPeers> {
+        let mut state = self.state.lock().unwrap();
+        if matches!(*state, PeerBatchState::Ready(_))
+            && let PeerBatchState::Ready(peers) = std::mem::take(&mut *state)
+        {
+            return Some(peers);
+        }
+        None
+    }
+
+    fn cancel(&self, error: RecvStreamError) {
+        let state = std::mem::replace(&mut *self.state.lock().unwrap(), PeerBatchState::Canceled);
+        if let PeerBatchState::Ready(peers) = state {
+            for (_, stream) in peers {
+                if let Some(stream) = stream {
+                    stream.fail_receiver(error);
+                }
+            }
+        }
+    }
 }
 
 enum ReaderCommand {
@@ -619,10 +669,16 @@ struct H2StreamShared {
     ready_queued: AtomicBool,
     io: OnceLock<Box<StreamIo>>,
     recv_failure: Mutex<Option<RecvStreamError>>,
-    cancellation: Mutex<Option<CancellationToken>>,
+    cancellation: Mutex<StreamCancellation>,
     recv_consumed: AtomicUsize,
     credit_ready: AtomicBool,
     send: UnsafeCell<StreamSendState>,
+}
+
+enum StreamCancellation {
+    Unbound,
+    Bound(CancellationToken),
+    Canceled,
 }
 
 struct StreamIo {
@@ -917,6 +973,8 @@ impl H2Connection {
                 socket_queue: Mutex::new(SocketQueue::new(WRITE_BYTES)),
                 runtime: tokio::runtime::Handle::current(),
                 notified: AtomicBool::new(false),
+                waiting_peer_batch: AtomicBool::new(false),
+                packed_resets: OnceLock::new(),
                 commands: SegQueue::new(),
                 #[cfg(test)]
                 accepted_streams: ArrayQueue::new(ACCEPTED_STREAMS),
@@ -940,6 +998,7 @@ impl H2Connection {
                     ready_streams: VecDeque::new(),
                     terminal_streams: VecDeque::new(),
                     pending_opens: VecDeque::new(),
+                    pending_peer_batch: None,
                     control_frames,
                     batch: WriteBatch { bytes: write_bytes, segments: write_segments },
                     write_limit: WRITE_BYTES,
@@ -1130,8 +1189,13 @@ impl H2Connection {
         core.pending_opens.retain(PendingOpen::is_active);
 
         let command_time = core.timeline.scope(Step::WriteCommands);
-        while let Some(command) = self.commands.pop() {
+        while self.register_prepared_peers(core)
+            && let Some(command) = self.commands.pop()
+        {
             match command {
+                ConnectionCommand::PreparePeers(batch) => {
+                    core.pending_peer_batch = Some(batch);
+                }
                 ConnectionCommand::OpenStream(open) => {
                     if !open.is_active() {
                         continue;
@@ -1264,6 +1328,14 @@ impl H2Connection {
             WriterMeta::PeerOpenBatch(streams) => {
                 for stream in streams {
                     Self::register_peer_open(core, stream);
+                }
+            }
+            WriterMeta::CancelPackedPeer(id) => {
+                if let Some(stream) = core.streams.get(&id) {
+                    stream.cancel_observer();
+                }
+                if let Some(resets) = self.packed_resets.get() {
+                    resets.lock().unwrap().remove(&id);
                 }
             }
             WriterMeta::PeerEnd(id) => {
@@ -1514,6 +1586,24 @@ impl H2Connection {
         core.streams.insert(stream.id, stream);
     }
 
+    fn register_prepared_peers(&self, core: &mut H2WriterCore) -> bool {
+        let Some(batch) = &core.pending_peer_batch else { return true };
+        self.waiting_peer_batch.store(true, Ordering::Release);
+        let Some(peers) = batch.take() else { return false };
+        core.pending_peer_batch = None;
+        self.waiting_peer_batch.store(false, Ordering::Release);
+        for (id, stream) in peers {
+            if let Some(stream) = stream {
+                Self::register_peer_open(core, stream);
+            } else {
+                core.last_peer_stream_id = core.last_peer_stream_id.max(id.as_u32());
+                core.control_frames.push_back(Self::reset_frame(id, ErrorCode::RefusedStream));
+                self.notify_reader(ReaderCommand::Retire(id));
+            }
+        }
+        true
+    }
+
     fn service_pending_opens(&self, core: &mut H2WriterCore) -> Result<usize, ()> {
         let mut drained = 0;
         let _time = core.timeline.scope(Step::WriteOpenStreams);
@@ -1658,7 +1748,7 @@ impl H2Connection {
             ready_queued: AtomicBool::new(false),
             io: OnceLock::new(),
             recv_failure: Mutex::new(None),
-            cancellation: Mutex::new(None),
+            cancellation: Mutex::new(StreamCancellation::Unbound),
             recv_consumed: AtomicUsize::new(0),
             credit_ready: AtomicBool::new(false),
             send: UnsafeCell::new(StreamSendState {
@@ -2216,7 +2306,8 @@ impl H2Connection {
     }
 
     fn has_immediate_work(&self) -> bool {
-        self.notified.load(Ordering::Acquire) || !self.commands.is_empty()
+        self.notified.load(Ordering::Acquire)
+            || !self.waiting_peer_batch.load(Ordering::Acquire) && !self.commands.is_empty()
     }
 
     fn start_reader(reader: H2Reader) {
@@ -2251,6 +2342,9 @@ impl H2Connection {
             self.socket.id().as_u64(),
             core.streams.len()
         );
+        if let Some(batch) = core.pending_peer_batch.take() {
+            batch.cancel(error);
+        }
         for stream in core.streams.values() {
             self.fail_stream(stream, error);
         }
@@ -2270,6 +2364,9 @@ impl H2Connection {
         while let Some(command) = self.commands.pop() {
             match command {
                 ConnectionCommand::OpenStream(open) => open.fail(OpenStreamError::ConnectionClosed),
+                ConnectionCommand::PreparePeers(batch) => {
+                    batch.cancel(RecvStreamError::ConnectionClosed)
+                }
                 ConnectionCommand::SendComplete(stream, _) | ConnectionCommand::Ready(stream) => {
                     stream.state.fetch_and(!STREAM_DIRECT_SEND_PENDING, Ordering::AcqRel);
                     stream.fail_receiver(RecvStreamError::ConnectionClosed);
@@ -2285,6 +2382,10 @@ impl H2Connection {
 }
 
 impl H2Stream {
+    pub(crate) fn trace_id(&self) -> u32 {
+        self.endpoints.as_ref().unwrap().0.id.as_u32()
+    }
+
     fn new(shared: Resource<H2StreamShared>, connection: Resource<H2Connection>) -> Self {
         Self { endpoints: Some((shared, connection)) }
     }
@@ -2310,6 +2411,21 @@ impl H2Stream {
         shared.set_cancellation(cancellation);
         shared.drop_endpoints(RECV_ENDPOINT_DROPPED);
         H2SendStream { shared, connection }
+    }
+
+    pub(crate) fn into_packed_unary_send(self, cancellation: &CancellationToken) -> H2SendStream {
+        let send = self.into_unary_send(cancellation);
+        // The reader records the reset before queuing it behind peer preparation.
+        // The writer makes it sticky on the stream before clearing this record.
+        let reset = send
+            .connection
+            .packed_resets
+            .get()
+            .is_some_and(|resets| resets.lock().unwrap().contains(&send.shared.id));
+        if reset {
+            cancellation.cancel();
+        }
+        send
     }
 }
 
@@ -2462,7 +2578,11 @@ impl H2StreamShared {
     }
 
     fn cancel_observer(&self) {
-        if let Some(cancellation) = self.cancellation.lock().unwrap().take() {
+        let old = std::mem::replace(
+            &mut *self.cancellation.lock().unwrap(),
+            StreamCancellation::Canceled,
+        );
+        if let StreamCancellation::Bound(cancellation) = old {
             cancellation.cancel();
         }
     }
@@ -2832,15 +2952,14 @@ impl H2RecvStream {
 
 impl H2StreamShared {
     fn set_cancellation(&self, cancellation: &CancellationToken) {
-        let failed = self.state.load(Ordering::Acquire) & STREAM_FAILED != 0;
-        if failed {
+        let mut observer = self.cancellation.lock().unwrap();
+        if matches!(*observer, StreamCancellation::Canceled)
+            || self.state.load(Ordering::Acquire) & STREAM_FAILED != 0
+        {
+            drop(observer);
             cancellation.cancel();
-            return;
-        }
-        *self.cancellation.lock().unwrap() = Some(cancellation.clone());
-        if self.state.load(Ordering::Acquire) & STREAM_FAILED != 0 {
-            self.cancellation.lock().unwrap().take();
-            cancellation.cancel();
+        } else {
+            *observer = StreamCancellation::Bound(cancellation.clone());
         }
     }
 }

@@ -24,6 +24,52 @@ fn hot_stream_state_stays_compact() {
 }
 
 #[tokio::test]
+async fn packed_reset_before_registration_cancels_the_handler() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    let socket = TcpSocket::resource_pool()
+        .acquire_with_init(|| TcpSocket::new(TcpTransport::new(server)))
+        .unwrap();
+    let (connection, _reader) = H2Connection::new_server(
+        socket,
+        payload(CLIENT_PREFACE),
+        H2ServerLimits {
+            max_header_size: 32 * 1024,
+            max_body_size: 1024 * 1024,
+            max_concurrent_streams: None,
+            http2: Http2Options::default(),
+        },
+    )
+    .unwrap();
+    let resets = connection.packed_resets.get_or_init(Default::default);
+    let mut core = window_update_core(ConnectionRole::Server);
+
+    for (raw, bind_before_writer) in [(1, true), (3, false)] {
+        let id = StreamId::new(raw).unwrap();
+        resets.lock().unwrap().insert(id);
+        let shared = connection.new_stream_shared(id, INITIAL_WINDOW_SIZE as u32).unwrap();
+        let mut stream = Some(H2Stream::new(shared.clone(), connection.clone()));
+        let cancellation = CancellationToken::new();
+        let send = if bind_before_writer {
+            let send = stream.take().unwrap().into_packed_unary_send(&cancellation);
+            assert!(cancellation.is_cancelled());
+            Some(send)
+        } else {
+            None
+        };
+        H2Connection::register_peer_open(&mut core, shared);
+        connection.apply_read_meta(&mut core, WriterMeta::CancelPackedPeer(id)).unwrap();
+        assert!(!resets.lock().unwrap().contains(&id));
+        if let Some(stream) = stream {
+            let _send = stream.into_packed_unary_send(&cancellation);
+            assert!(cancellation.is_cancelled());
+        }
+        drop(send);
+    }
+}
+
+#[tokio::test]
 async fn deferred_retire_waits_for_io_or_queue_limit() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -352,6 +398,7 @@ fn window_update_core(role: ConnectionRole) -> H2WriterCore {
         ready_streams: VecDeque::new(),
         terminal_streams: VecDeque::new(),
         pending_opens: VecDeque::new(),
+        pending_peer_batch: None,
         control_frames: VecDeque::new(),
         batch: WriteBatch::default(),
         write_limit: WRITE_BYTES,

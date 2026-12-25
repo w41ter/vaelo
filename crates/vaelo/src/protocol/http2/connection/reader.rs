@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
@@ -8,12 +8,13 @@ use slab::Slab;
 
 use super::*;
 use crate::protocol::grpc::framing::MESSAGE_PREFIX_LEN;
-use crate::protocol::grpc::server::{PendingRequest, ReadyRequest, UnaryRequestContext};
+use crate::protocol::grpc::server::{PendingRequest, ReadyRequest};
 use crate::protocol::http2::server::{ServerSession, is_grpc};
 use crate::runtime::TimeScheduler;
 use crate::server::MethodId;
 
 const DISPATCH_BATCH: usize = 16;
+const PREPARE_BATCH: usize = 32;
 
 struct RecvStreamState {
     shared: Resource<H2StreamShared>,
@@ -85,7 +86,15 @@ struct RequestDispatch {
     deadlines: BTreeSet<(Instant, StreamId)>,
     ready: Vec<ReadyRequest>,
     peer_opens: Vec<Resource<H2StreamShared>>,
+    packed_opens: Vec<PackedRequest>,
     packed_route: Option<(HeaderBlock, MethodId)>,
+}
+
+struct PackedRequest {
+    id: StreamId,
+    headers: HeaderBlock,
+    method: MethodId,
+    message: IoBuf,
 }
 
 struct HeaderReception<'a> {
@@ -110,6 +119,7 @@ pub(crate) struct H2Reader {
     #[cfg(feature = "profile")]
     read_at: Option<std::time::Instant>,
     streams: HashMap<StreamId, RecvStreamState>,
+    packed_peers: HashSet<StreamId>,
     dispatch: RequestDispatch,
     hpack_decoder: HpackDecoder,
     grpc_ok_trailers: Option<HeaderBlock>,
@@ -147,6 +157,7 @@ impl H2Reader {
             read_at: None,
             input,
             streams: HashMap::new(),
+            packed_peers: HashSet::new(),
             dispatch: RequestDispatch::default(),
             hpack_decoder: HpackDecoder::new(config),
             grpc_ok_trailers: None,
@@ -237,6 +248,7 @@ impl H2Reader {
     }
 
     fn fail_all(&mut self, error: RecvStreamError) {
+        self.packed_peers.clear();
         for stream in self.streams.values_mut() {
             stream.shared.fail_receiver(error);
             self.connection.release_detached(&stream.shared);
@@ -447,6 +459,9 @@ impl H2Reader {
     }
 
     fn retire_stream(&mut self, id: StreamId) {
+        if self.packed_peers.remove(&id) {
+            return;
+        }
         let Some(mut stream) = self.streams.remove(&id) else { return };
         if self.role == ConnectionRole::Client {
             self.connection.release_detached(&stream.shared);
@@ -461,6 +476,38 @@ impl H2Reader {
 }
 
 impl RequestDispatch {
+    fn flush_packed_opens(&mut self, connection: &Resource<H2Connection>) {
+        if self.packed_opens.is_empty() {
+            return;
+        }
+        let requests = std::mem::take(&mut self.packed_opens);
+        let batch = Arc::new(PeerBatch::default());
+        connection.commands.push(ConnectionCommand::PreparePeers(batch.clone()));
+        let connection = connection.clone();
+        let session = self.session.as_ref().unwrap().clone();
+        tokio::spawn(async move {
+            let mut peers = Vec::with_capacity(requests.len());
+            let mut ready = Vec::with_capacity(requests.len());
+            for request in requests {
+                let PackedRequest { id, headers, method, message } = request;
+                let shared = connection.new_stream_shared(id, INITIAL_WINDOW_SIZE as u32).ok();
+                if let Some(shared) = &shared {
+                    shared.state.store(STREAM_WIRE_OPEN | STREAM_REMOTE_CLOSED, Ordering::Relaxed);
+                    let stream = H2Stream::new(shared.clone(), connection.clone());
+                    ready.push(ReadyRequest::from_packed(stream, headers, method, message));
+                }
+                peers.push((id, shared));
+            }
+            if batch.publish(peers) {
+                connection.mark_work();
+                connection.defer_writer();
+                for request in ready {
+                    session.dispatch_unary(request);
+                }
+            }
+        });
+    }
+
     fn queue_unary(&mut self, request: ReadyRequest) {
         self.ready.push(request);
         if self.ready.len() == DISPATCH_BATCH {
@@ -847,6 +894,7 @@ impl H2Reader {
             }
             // The writer must see these opens before later wire control or
             // responses from a batch of handlers.
+            self.dispatch.flush_packed_opens(&self.connection);
             self.dispatch.flush_peer_opens(&self.connection);
             let decode_time = self.timeline.scope(Step::ReadFrameDecode);
             let decoded = frame::decode(&mut self.input, self.local_max_frame_size)
@@ -966,19 +1014,25 @@ impl H2Reader {
             return false;
         }
         let Some(headers) = self.hpack_decoder.cached_wire(headers) else { return false };
-        let route = if let Some((previous, method)) = &self.dispatch.packed_route
+        let method = if let Some((previous, method)) = &self.dispatch.packed_route
             && headers.shares_storage(previous)
         {
-            (*method, UnaryRequestContext::without_deadline())
+            *method
         } else {
             let Some(route) = session.resolve_unary(&headers) else { return false };
             if route.1.has_deadline() {
                 return false;
             }
             self.dispatch.packed_route = Some((headers.clone(), route.0));
-            route
+            route.0
         };
-        let Some(mut recv) = self.open_peer_stream(id) else { return false };
+        let recv = if self.max_peer_streams.is_some() {
+            let Some(recv) = self.open_peer_stream(id) else { return false };
+            Some(recv)
+        } else {
+            self.last_peer_stream_id = id.as_u32();
+            None
+        };
 
         let _time = self.timeline.scope(Step::ReadFrameHandle);
         let message = self.input.split_after_prefix(
@@ -986,23 +1040,31 @@ impl H2Reader {
             bytes - MESSAGE_PREFIX_LEN,
         );
         self.connection_recv_window -= bytes as i64;
-        recv.recv_window -= bytes as i64;
-        recv.target = ReceiveTarget::ServerUnary(None);
-        recv.headers_received = true;
-        recv.remote_closed = true;
-        recv.shared.state.fetch_or(STREAM_REMOTE_CLOSED, Ordering::AcqRel);
-        self.dispatch.peer_opens.push(recv.shared.clone());
-        let stream = H2Stream::new(recv.shared.clone(), self.connection.clone());
-        self.streams.insert(id, recv);
         #[cfg(feature = "profile")]
         if let Some(at) = self.read_at {
             self.timeline.point_at(id.as_u32(), "socket_read", at);
         }
         self.timeline.point(id.as_u32(), "decoded");
-        if self.dispatch.ready.len() + 1 == DISPATCH_BATCH {
-            self.dispatch.flush_peer_opens(&self.connection);
+        if let Some(mut recv) = recv {
+            recv.recv_window -= bytes as i64;
+            recv.target = ReceiveTarget::ServerUnary(None);
+            recv.headers_received = true;
+            recv.remote_closed = true;
+            recv.shared.state.fetch_or(STREAM_REMOTE_CLOSED, Ordering::AcqRel);
+            self.dispatch.peer_opens.push(recv.shared.clone());
+            let stream = H2Stream::new(recv.shared.clone(), self.connection.clone());
+            self.streams.insert(id, recv);
+            if self.dispatch.ready.len() + 1 == DISPATCH_BATCH {
+                self.dispatch.flush_peer_opens(&self.connection);
+            }
+            self.dispatch.queue_unary(ReadyRequest::from_packed(stream, headers, method, message));
+        } else {
+            self.packed_peers.insert(id);
+            self.dispatch.packed_opens.push(PackedRequest { id, headers, method, message });
+            if self.dispatch.packed_opens.len() == PREPARE_BATCH {
+                self.dispatch.flush_packed_opens(&self.connection);
+            }
         }
-        self.dispatch.queue_unary(ReadyRequest::from_packed(stream, headers, route, message));
         self.return_unary_credit(id, bytes, false);
         true
     }
@@ -1139,7 +1201,7 @@ impl H2Reader {
                         if stream.failed {
                             return Ok(());
                         }
-                    } else {
+                    } else if !self.packed_peers.contains(&id) {
                         let local =
                             id.is_client_initiated() == (self.role == ConnectionRole::Client);
                         let last = if local {
@@ -1180,6 +1242,9 @@ impl H2Reader {
     }
 
     fn fail(&mut self, id: StreamId, error: RecvStreamError) {
+        if self.packed_peers.remove(&id) {
+            return;
+        }
         let mut discarded = None;
         if let Some(stream) = self.streams.get_mut(&id) {
             if !stream.failed {
@@ -1214,6 +1279,11 @@ impl H2Reader {
             return Err(RecvStreamError::ProtocolError);
         }
         let id = frame.header.stream_id;
+        if self.packed_peers.contains(&id) {
+            self.connection.packed_resets.get_or_init(Default::default).lock().unwrap().insert(id);
+            self.publish(WriterMeta::CancelPackedPeer(id));
+            return Ok(());
+        }
         if let Some(stream) = self.streams.get(&id) {
             if stream.failed {
                 return Ok(());
@@ -1419,6 +1489,9 @@ impl H2Reader {
     fn handle_headers(&mut self, frame: Frame) -> Result<(), RecvStreamError> {
         let id = frame.header.stream_id;
         if id.is_connection() {
+            return Err(RecvStreamError::ProtocolError);
+        }
+        if self.packed_peers.contains(&id) {
             return Err(RecvStreamError::ProtocolError);
         }
         // Only odd IDs above the peer watermark can open a new server-side
