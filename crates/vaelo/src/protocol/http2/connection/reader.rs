@@ -442,16 +442,13 @@ impl H2Reader {
         while let Some(command) = self.connection.reader_commands.pop() {
             match command {
                 ReaderCommand::Register(shared, receiver) => {
-                    let id = shared.id;
-                    self.streams.insert(
-                        id,
-                        RecvStreamState::new(shared, receiver, self.stream_window_size),
-                    );
-                    if self.peer_goaway.is_some_and(|(last, _)| id.as_u32() > last.as_u32()) {
-                        self.fail(
-                            id,
-                            RecvStreamError::UnprocessedByPeer(self.peer_goaway.unwrap().1),
-                        );
+                    self.register_stream(shared, receiver);
+                }
+                ReaderCommand::RegisterPackedBatch(registrations) => {
+                    for (shared, receiver) in registrations {
+                        self.last_local_stream_id =
+                            self.last_local_stream_id.max(shared.id.as_u32());
+                        self.register_stream(shared, Some(receiver));
                     }
                 }
                 ReaderCommand::LocalOpened(id) => {
@@ -471,6 +468,20 @@ impl H2Reader {
             }
         }
         closed
+    }
+
+    fn register_stream(
+        &mut self,
+        shared: Resource<H2StreamShared>,
+        receiver: Option<UnaryReceiver>,
+    ) {
+        let id = shared.id;
+        self.streams.insert(id, RecvStreamState::new(shared, receiver, self.stream_window_size));
+        if let Some((last, code)) = self.peer_goaway
+            && id.as_u32() > last.as_u32()
+        {
+            self.fail(id, RecvStreamError::UnprocessedByPeer(code));
+        }
     }
 
     fn retire_stream(&mut self, id: StreamId) {

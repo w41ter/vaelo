@@ -348,6 +348,7 @@ impl PeerBatch {
 
 enum ReaderCommand {
     Register(Resource<H2StreamShared>, Option<UnaryReceiver>),
+    RegisterPackedBatch(Vec<(Resource<H2StreamShared>, UnaryReceiver)>),
     LocalOpened(u32),
     Retire(StreamId),
     RetireBatch(smallvec::SmallVec<[StreamId; 4]>),
@@ -1667,12 +1668,15 @@ impl H2Connection {
             return Ok(drained);
         }
         let limit = core.peer_settings.max_concurrent_streams.unwrap_or(u32::MAX) as usize;
-        while !core.pending_opens.is_empty() && self.active_streams(core) < limit {
+        let mut registers = Vec::new();
+        while !core.pending_opens.is_empty() && self.active_streams(core) + registers.len() < limit
+        {
             let open = core.pending_opens.pop_front().unwrap();
             if !open.is_active() {
                 continue;
             }
             let Some(id) = StreamId::new(core.next_local_stream_id) else {
+                self.publish_packed_opens(&mut registers);
                 let _ = self.state.compare_exchange(
                     CONNECTION_OPEN,
                     CONNECTION_DRAINING,
@@ -1689,6 +1693,7 @@ impl H2Connection {
             let slot = match unsafe { H2StreamShared::resource_pool().acquire_uninit() } {
                 Ok(slot) => slot,
                 Err(_) => {
+                    self.publish_packed_opens(&mut registers);
                     open.fail(OpenStreamError::Busy);
                     return Ok(drained);
                 }
@@ -1698,6 +1703,45 @@ impl H2Connection {
                 self.resource_id(),
                 core.peer_settings.initial_window_size,
             ));
+            let open = match open {
+                PendingOpen::Unary(H2UnaryOpen {
+                    request: H2UnaryRequest::Packed(packed),
+                    mut receiver,
+                }) if core.role == ConnectionRole::Client
+                    && core.ready_streams.is_empty()
+                    && id.as_u32() == core.next_wire_stream_id
+                    && core.batch.bytes < core.write_limit
+                    && packed.fits(core, i64::from(core.peer_settings.initial_window_size)) =>
+                {
+                    let cancel = H2StreamCancel {
+                        connection: stream.connection,
+                        stream_id: id,
+                        resource: Some(stream.id()),
+                    };
+                    Timeline::client().point(id.as_u32(), "opened");
+                    if receiver.bind(cancel) {
+                        // The stream remains private until the batch of reader
+                        // registrations is published ahead of the wire batch.
+                        stream.state.store(
+                            STREAM_WIRE_OPEN
+                                | STREAM_LOCAL_CLOSED
+                                | STREAM_CAN_DETACH
+                                | STREAM_DETACHED,
+                            Ordering::Release,
+                        );
+                        core.last_local_stream_id = id.as_u32();
+                        core.next_wire_stream_id = core.next_local_stream_id;
+                        core.timeline.point(id.as_u32(), "drain");
+                        core.connection_send_window -= packed.data_len as i64;
+                        Self::append_packed_bytes(core, id, packed);
+                        registers.push((stream, receiver));
+                        drained += 1;
+                    }
+                    continue;
+                }
+                open => open,
+            };
+            self.publish_packed_opens(&mut registers);
             core.streams.insert(id, stream.clone());
             if let PendingOpen::Unary(H2UnaryOpen { request, mut receiver }) = open {
                 let cancel = H2StreamCancel {
@@ -1741,6 +1785,7 @@ impl H2Connection {
                 }
             }
         }
+        self.publish_packed_opens(&mut registers);
         if !core.pending_opens.is_empty() && core.role == ConnectionRole::Client {
             // A detached stream can return the last slot before the writer parks.
             self.wait_open_credit.store(true, Ordering::SeqCst);
@@ -1750,6 +1795,17 @@ impl H2Connection {
             }
         }
         Ok(drained)
+    }
+
+    fn publish_packed_opens(
+        &self,
+        registrations: &mut Vec<(Resource<H2StreamShared>, UnaryReceiver)>,
+    ) {
+        if !registrations.is_empty() {
+            self.detached_unary.fetch_add(registrations.len(), Ordering::SeqCst);
+            self.reader_commands
+                .push(ReaderCommand::RegisterPackedBatch(std::mem::take(registrations)));
+        }
     }
 
     fn active_streams(&self, core: &H2WriterCore) -> usize {
