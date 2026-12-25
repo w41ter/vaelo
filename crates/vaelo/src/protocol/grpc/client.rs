@@ -867,7 +867,7 @@ impl UnaryReceiver {
         &mut self,
         message: IoBuf,
         retired: RetiredH2Stream,
-    ) -> H2StreamDisposition {
+    ) -> (bool, Option<ClientActivityGuard>) {
         let _receive_time = TIMELINE.scope(Step::ReadGrpcReceive);
         let _complete_time = TIMELINE.scope(Step::ReadComplete);
         let context = &self.0.context;
@@ -875,7 +875,7 @@ impl UnaryReceiver {
         let start = sample.start();
         let completed = context.complete_packed_success(message, retired);
         sample.record_elapsed(ProfileStage::ClientCompleteContext, start);
-        if completed { H2StreamDisposition::Complete } else { H2StreamDisposition::Cancel }
+        completed
     }
 
     fn receive_with(

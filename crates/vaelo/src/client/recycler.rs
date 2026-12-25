@@ -2,10 +2,12 @@
 
 //! Coarse-grained maintenance for cached RPC client connections.
 
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::foundation::resource_pool::ResourceBatch;
 use crate::{Resource, StaticResource};
 
 const RETIRING: u64 = 1 << 63;
@@ -75,20 +77,20 @@ impl ClientConnectionState {
         self.state.compare_exchange(0, RETIRING, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 
-    fn release(&self) {
+    fn release(&self, released: u64) {
         let mut current = self.state.load(Ordering::Acquire);
         loop {
             let active = current & ACTIVE_MASK;
             debug_assert!(current & RETIRING == 0, "active connection cannot already be retiring");
-            debug_assert!(active > 0, "client connection activity underflow");
-            if active == 1 {
+            debug_assert!(active >= released, "client connection activity underflow");
+            if active == released {
                 // Publish the idle timestamp before making zero activity visible
                 // to the recycler's acquire load.
                 self.idle_since_ms.store(coarse_now_ms(), Ordering::Relaxed);
             }
             match self.state.compare_exchange_weak(
                 current,
-                current - 1,
+                current - released,
                 Ordering::Release,
                 Ordering::Acquire,
             ) {
@@ -101,7 +103,42 @@ impl ClientConnectionState {
 
 impl Drop for ClientActivityGuard {
     fn drop(&mut self) {
-        self.connection.release();
+        self.connection.release(1);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ClientActivityBatch {
+    pending: Option<ResourceBatch<ClientConnectionState>>,
+}
+
+impl ClientActivityBatch {
+    pub(crate) fn push(&mut self, guard: ClientActivityGuard) {
+        if let Some(pending) = &self.pending
+            && pending.resource().id() != guard.connection.id()
+        {
+            self.flush();
+        }
+        let guard = ManuallyDrop::new(guard);
+        // Transfer the guard's owned reference and its activity to the batch.
+        let connection = unsafe { std::ptr::read(&guard.connection) };
+        if let Some(pending) = &mut self.pending {
+            pending.push(connection);
+        } else {
+            self.pending = Some(ResourceBatch::new(connection));
+        }
+    }
+
+    pub(crate) fn flush(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            pending.resource().release(u64::from(pending.len()));
+        }
+    }
+}
+
+impl Drop for ClientActivityBatch {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -147,6 +184,26 @@ fn run_recycler() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_batch_releases_only_its_own_activity_and_references() {
+        let state = ClientConnectionState::create().unwrap();
+        let remaining = ClientConnectionState::try_acquire(&state).unwrap();
+        let mut batch = ClientActivityBatch::default();
+        batch.push(ClientConnectionState::try_acquire(&state).unwrap());
+        batch.push(ClientConnectionState::try_acquire(&state).unwrap());
+        batch.flush();
+        assert_eq!(state.state.load(Ordering::Acquire), 1);
+        assert!(!state.try_retire(u64::MAX));
+        drop(remaining);
+
+        let id = state.id();
+        batch.push(ClientConnectionState::try_acquire(&state).unwrap());
+        batch.push(ClientConnectionState::try_acquire(&state).unwrap());
+        drop(state);
+        drop(batch);
+        assert!(ClientConnectionState::resource_pool().get(id).is_none());
+    }
 
     #[test]
     fn active_connection_cannot_retire_and_idle_connection_can() {

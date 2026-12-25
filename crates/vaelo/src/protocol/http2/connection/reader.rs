@@ -7,6 +7,7 @@ use std::time::Instant;
 use slab::Slab;
 
 use super::*;
+use crate::client::recycler::ClientActivityBatch;
 use crate::protocol::grpc::framing::MESSAGE_PREFIX_LEN;
 use crate::protocol::grpc::server::{PendingRequest, ReadyRequest};
 use crate::protocol::http2::server::{ServerSession, is_grpc};
@@ -131,6 +132,7 @@ pub(crate) struct H2Reader {
     last_local_stream_id: u32,
     connection_recv_window: i64,
     released_packed_slots: usize,
+    packed_activity: ClientActivityBatch,
     packed_bytes_consumed: usize,
     max_body_size: Option<usize>,
     max_peer_streams: Option<u32>,
@@ -172,6 +174,7 @@ impl H2Reader {
             last_local_stream_id: 0,
             connection_recv_window: connection_window_size as i64,
             released_packed_slots: 0,
+            packed_activity: ClientActivityBatch::default(),
             packed_bytes_consumed: 0,
             max_body_size: limits.map(|l| l.max_body_size),
             max_peer_streams: limits.and_then(|l| l.max_concurrent_streams),
@@ -223,6 +226,7 @@ impl H2Reader {
                 self.publish(WriterMeta::Error(error));
             }
             self.dispatch.flush_unary();
+            self.packed_activity.flush();
             if self.packed_bytes_consumed != 0
                 && self
                     .connection
@@ -1041,11 +1045,12 @@ impl H2Reader {
         }
         self.timeline.point(id.as_u32(), "decoded");
         let retired = RetiredH2Stream { _stream: shared };
-        if matches!(
-            receiver.receive_packed_success(payload, retired),
-            H2StreamDisposition::Complete
-        ) {
+        let (completed, activity) = receiver.receive_packed_success(payload, retired);
+        if completed {
             self.timeline.point(id.as_u32(), "completed");
+        }
+        if let Some(activity) = activity {
+            self.packed_activity.push(activity);
         }
         self.packed_bytes_consumed += bytes;
         true

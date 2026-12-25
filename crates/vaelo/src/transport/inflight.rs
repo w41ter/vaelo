@@ -250,13 +250,17 @@ impl CallContext {
         )
     }
 
-    pub(crate) fn complete_packed_success(&self, payload: IoBuf, retired: RetiredH2Stream) -> bool {
+    pub(crate) fn complete_packed_success(
+        &self,
+        payload: IoBuf,
+        retired: RetiredH2Stream,
+    ) -> (bool, Option<ClientActivityGuard>) {
         #[cfg(feature = "profile")]
         let trace_id;
         let (waiter, activity, variables) = {
             let mut inner = self.inner.lock().expect("call context mutex poisoned");
             if self.state.load(Ordering::Relaxed) != ACTIVE {
-                return false;
+                return (false, None);
             }
             #[cfg(feature = "profile")]
             {
@@ -273,7 +277,6 @@ impl CallContext {
             self.state.store(COMPLETED, Ordering::Release);
             (inner.waiter.take(), inner.connection_activity.take(), inner.detached_variables.take())
         };
-        drop(activity);
         if let Some(variables) = variables {
             variables.finish(None);
         }
@@ -284,7 +287,7 @@ impl CallContext {
         if let Some(waiter) = waiter {
             crate::runtime::sched::wake_lifo(waiter);
         }
-        true
+        (true, activity)
     }
 
     fn finish(

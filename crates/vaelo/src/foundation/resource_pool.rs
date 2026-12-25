@@ -728,13 +728,21 @@ impl<T: StaticResource> Deref for Resource<T> {
 
 impl<T: StaticResource> Drop for Resource<T> {
     fn drop(&mut self) {
+        self.release_refs(1);
+    }
+}
+
+impl<T: StaticResource> Resource<T> {
+    #[inline]
+    fn release_refs(&self, released: u32) {
         let slot = unsafe { self.slot.as_ref() };
         let mut old = slot.metadata.load(Ordering::Relaxed);
         loop {
             debug_assert_eq!(state(old), STATE_ALLOCATED);
             debug_assert_eq!(generation(old), self.id.generation());
             let count = references(old);
-            if count == 1 {
+            debug_assert!(count >= released);
+            if count == released {
                 let free = pack(generation(old), 0, STATE_FREE);
                 match slot.metadata.compare_exchange_weak(
                     old,
@@ -752,7 +760,7 @@ impl<T: StaticResource> Drop for Resource<T> {
             } else {
                 match slot.metadata.compare_exchange_weak(
                     old,
-                    with_references(old, count - 1),
+                    with_references(old, count - released),
                     Ordering::AcqRel,
                     Ordering::Relaxed,
                 ) {
@@ -761,6 +769,40 @@ impl<T: StaticResource> Drop for Resource<T> {
                 }
             }
         }
+    }
+}
+
+/// Owns several strong references to a single resource and releases them
+/// with one slot update.
+pub(crate) struct ResourceBatch<T: StaticResource> {
+    resource: ManuallyDrop<Resource<T>>,
+    count: u32,
+}
+
+impl<T: StaticResource> ResourceBatch<T> {
+    pub(crate) fn new(resource: Resource<T>) -> Self {
+        Self { resource: ManuallyDrop::new(resource), count: 1 }
+    }
+
+    pub(crate) fn resource(&self) -> &Resource<T> {
+        &self.resource
+    }
+
+    pub(crate) fn len(&self) -> u32 {
+        self.count
+    }
+
+    pub(crate) fn push(&mut self, resource: Resource<T>) {
+        assert!(self.resource.id() == resource.id());
+        self.count += 1;
+        // The batch takes ownership of this counted reference.
+        std::mem::forget(resource);
+    }
+}
+
+impl<T: StaticResource> Drop for ResourceBatch<T> {
+    fn drop(&mut self) {
+        self.resource.release_refs(self.count);
     }
 }
 
