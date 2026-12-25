@@ -739,6 +739,10 @@ pub(crate) struct H2RecvStream {
     _connection: Resource<H2Connection>,
 }
 
+pub(crate) struct RetiredH2Stream {
+    _stream: Resource<H2StreamShared>,
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum OpenStreamError {
     ConnectionClosed,
@@ -1739,7 +1743,12 @@ impl H2Connection {
             return false;
         }
         stream.state.fetch_and(!STREAM_DETACHED, Ordering::AcqRel);
-        self.detached_unary.fetch_sub(1, Ordering::SeqCst);
+        self.release_detached_slots(1);
+        true
+    }
+
+    fn release_detached_slots(&self, count: usize) {
+        self.detached_unary.fetch_sub(count, Ordering::SeqCst);
         if self.wait_open_credit.load(Ordering::SeqCst)
             && self.wait_open_credit.swap(false, Ordering::SeqCst)
             && self.state.load(Ordering::Acquire) == CONNECTION_OPEN
@@ -1747,7 +1756,6 @@ impl H2Connection {
             self.mark_work();
             self.defer_writer();
         }
-        true
     }
 
     fn new_stream_shared(

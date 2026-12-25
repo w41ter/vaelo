@@ -129,6 +129,7 @@ pub(crate) struct H2Reader {
     last_peer_stream_id: u32,
     last_local_stream_id: u32,
     connection_recv_window: i64,
+    released_packed_slots: usize,
     max_body_size: Option<usize>,
     max_peer_streams: Option<u32>,
     connection: Resource<H2Connection>,
@@ -167,6 +168,7 @@ impl H2Reader {
             last_peer_stream_id: 0,
             last_local_stream_id: 0,
             connection_recv_window: connection_window_size as i64,
+            released_packed_slots: 0,
             max_body_size: limits.map(|l| l.max_body_size),
             max_peer_streams: limits.and_then(|l| l.max_concurrent_streams),
             connection,
@@ -217,6 +219,10 @@ impl H2Reader {
                 self.publish(WriterMeta::Error(error));
             }
             self.dispatch.flush_unary();
+            if self.released_packed_slots != 0 {
+                self.connection
+                    .release_detached_slots(std::mem::take(&mut self.released_packed_slots));
+            }
             if !self.connection.commands.is_empty() {
                 self.connection.defer_writer();
             }
@@ -946,7 +952,8 @@ impl H2Reader {
         {
             return false;
         }
-        let Some(recv) = self.streams.get_mut(&id) else { return false };
+        let Entry::Occupied(mut entry) = self.streams.entry(id) else { return false };
+        let recv = entry.get_mut();
         if recv.headers_received
             || recv.remote_closed
             || recv.failed
@@ -959,6 +966,7 @@ impl H2Reader {
         if !receiver.accepts_packed_message(data) {
             return false;
         }
+        let mut recv = entry.remove();
 
         let _time = self.timeline.scope(Step::ReadFrameHandle);
         let payload = self
@@ -966,18 +974,22 @@ impl H2Reader {
             .split_after_prefix(data_offset + MESSAGE_PREFIX_LEN, bytes - MESSAGE_PREFIX_LEN);
         self.input.consume(end - data_offset - bytes);
         self.connection_recv_window -= bytes as i64;
-        recv.recv_window -= bytes as i64;
-        recv.headers_received = true;
-        recv.remote_closed = true;
-        recv.shared.state.fetch_or(STREAM_REMOTE_CLOSED, Ordering::AcqRel);
+        let _ = recv.shared.state.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            Some((state | STREAM_REMOTE_CLOSED) & !STREAM_DETACHED)
+        });
+        self.released_packed_slots += 1;
         #[cfg(feature = "profile")]
         if let Some(at) = self.read_at {
             self.timeline.point_at(id.as_u32(), "socket_read", at);
         }
         self.timeline.point(id.as_u32(), "decoded");
-        let disposition = receiver.receive_packed_success(payload);
-        if Self::finish_client_delivery(&self.connection, recv, disposition, true) {
-            self.streams.remove(&id);
+        let mut receiver = recv.take_receiver().unwrap();
+        let retired = RetiredH2Stream { _stream: recv.shared };
+        if matches!(
+            receiver.receive_packed_success(payload, retired),
+            H2StreamDisposition::Complete
+        ) {
+            self.timeline.point(id.as_u32(), "completed");
         }
         self.return_unary_credit(id, bytes, false);
         true

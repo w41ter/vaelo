@@ -23,7 +23,8 @@ use crate::foundation::cow_hash_map::CowHashMap;
 use crate::protocol::http2::connection::{
     ConnectionRole, FlowCredit, H2Connection, H2RecvStream, H2SendStream, H2Stream, H2StreamCancel,
     H2StreamDisposition, H2StreamHandoff, H2UnaryOpen, H2UnaryRequest, OpenStreamError,
-    PackedUnary, PendingOpen, ReceivedEvent, RecvStreamError, SendHeaders, SendStreamError,
+    PackedUnary, PendingOpen, ReceivedEvent, RecvStreamError, RetiredH2Stream, SendHeaders,
+    SendStreamError,
 };
 use crate::protocol::http2::hpack::{
     DeferredHeaders, HeaderBlock, HeaderField, HeaderIndexing, HeaderPrefix, HpackEncoder,
@@ -862,18 +863,17 @@ impl UnaryReceiver {
         self.is_active() && state.decoder.is_single_message(data)
     }
 
-    pub(crate) fn receive_packed_success(&mut self, message: IoBuf) -> H2StreamDisposition {
+    pub(crate) fn receive_packed_success(
+        &mut self,
+        message: IoBuf,
+        retired: RetiredH2Stream,
+    ) -> H2StreamDisposition {
         let _receive_time = TIMELINE.scope(Step::ReadGrpcReceive);
         let _complete_time = TIMELINE.scope(Step::ReadComplete);
         let context = &self.0.context;
         let sample = context.sample();
         let start = sample.start();
-        let completed = context.complete_from_protocol(
-            message,
-            None,
-            crate::MetadataMap::new(),
-            crate::MetadataMap::new(),
-        );
+        let completed = context.complete_packed_success(message, retired);
         sample.record_elapsed(ProfileStage::ClientCompleteContext, start);
         if completed { H2StreamDisposition::Complete } else { H2StreamDisposition::Cancel }
     }

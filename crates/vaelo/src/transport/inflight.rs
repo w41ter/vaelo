@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crate::client::recycler::ClientActivityGuard;
 use crate::foundation::intrusive_forward_list::IntrusiveForwardListLink;
 use crate::protocol::grpc::client::DeferredResponseHeaders;
+use crate::protocol::http2::connection::RetiredH2Stream;
 use crate::runtime::profile::Sample;
 use crate::runtime::rpc_variables::RpcCallGuard;
 use crate::{IoBuf, MetadataMap, Resource, ResourceId, StaticResource, Status, StatusCode};
@@ -31,6 +32,7 @@ pub(crate) struct CallOutput {
     #[cfg(feature = "profile")]
     pub(crate) h2_trace_id: Option<u32>,
     deferred_headers: Option<DeferredResponseHeaders>,
+    _retired_h2: Option<RetiredH2Stream>,
 }
 
 impl CallOutput {
@@ -49,6 +51,7 @@ struct CallHeaders {
     metadata: MetadataMap,
     trailers: MetadataMap,
     deferred: Option<DeferredResponseHeaders>,
+    retired_h2: Option<RetiredH2Stream>,
 }
 
 /// One pooled RPC lifecycle and completion target.
@@ -205,7 +208,17 @@ impl CallContext {
             payload,
             IoBuf::new(),
             status,
-            CallHeaders { metadata, trailers, deferred },
+            CallHeaders { metadata, trailers, deferred, retired_h2: None },
+            false,
+        )
+    }
+
+    pub(crate) fn complete_packed_success(&self, payload: IoBuf, retired: RetiredH2Stream) -> bool {
+        self.finish(
+            payload,
+            IoBuf::new(),
+            None,
+            CallHeaders { retired_h2: Some(retired), ..CallHeaders::default() },
             false,
         )
     }
@@ -256,6 +269,7 @@ impl CallContext {
                 #[cfg(feature = "profile")]
                 h2_trace_id: trace_id,
                 deferred_headers: headers.deferred,
+                _retired_h2: headers.retired_h2,
             });
             self.state.store(COMPLETED, Ordering::Release);
             (
