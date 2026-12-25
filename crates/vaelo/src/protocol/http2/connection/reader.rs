@@ -130,6 +130,7 @@ pub(crate) struct H2Reader {
     last_local_stream_id: u32,
     connection_recv_window: i64,
     released_packed_slots: usize,
+    packed_bytes_consumed: usize,
     max_body_size: Option<usize>,
     max_peer_streams: Option<u32>,
     connection: Resource<H2Connection>,
@@ -169,6 +170,7 @@ impl H2Reader {
             last_local_stream_id: 0,
             connection_recv_window: connection_window_size as i64,
             released_packed_slots: 0,
+            packed_bytes_consumed: 0,
             max_body_size: limits.map(|l| l.max_body_size),
             max_peer_streams: limits.and_then(|l| l.max_concurrent_streams),
             connection,
@@ -219,6 +221,13 @@ impl H2Reader {
                 self.publish(WriterMeta::Error(error));
             }
             self.dispatch.flush_unary();
+            if self.packed_bytes_consumed != 0
+                && self
+                    .connection
+                    .consume_connection_bytes(std::mem::take(&mut self.packed_bytes_consumed))
+            {
+                self.drain_receive_credits();
+            }
             if self.released_packed_slots != 0 {
                 self.connection
                     .release_detached_slots(std::mem::take(&mut self.released_packed_slots));
@@ -992,7 +1001,7 @@ impl H2Reader {
         ) {
             self.timeline.point(id.as_u32(), "completed");
         }
-        self.return_unary_credit(id, bytes, false);
+        self.packed_bytes_consumed += bytes;
         true
     }
 
@@ -1078,7 +1087,7 @@ impl H2Reader {
                 self.dispatch.flush_packed_opens(&self.connection);
             }
         }
-        self.return_unary_credit(id, bytes, false);
+        self.packed_bytes_consumed += bytes;
         true
     }
 
