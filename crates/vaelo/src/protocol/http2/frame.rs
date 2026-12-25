@@ -119,6 +119,17 @@ pub(crate) struct FrameHeader {
 }
 
 impl FrameHeader {
+    pub(crate) fn parse(header: &[u8; FRAME_HEADER_LEN]) -> Self {
+        // The high bit is reserved and recipients must ignore it.
+        let stream_id = u32::from_be_bytes([header[5], header[6], header[7], header[8]]);
+        Self {
+            length: u32::from_be_bytes([0, header[0], header[1], header[2]]),
+            kind: FrameKind::from_wire(header[3]),
+            flags: FrameFlags::new(header[4]),
+            stream_id: StreamId(stream_id & 0x7fff_ffff),
+        }
+    }
+
     pub(crate) fn encode_into(self, output: &mut [u8; FRAME_HEADER_LEN]) {
         output[0] = (self.length >> 16) as u8;
         output[1] = (self.length >> 8) as u8;
@@ -157,7 +168,8 @@ pub(crate) fn decode(input: &mut IoBuf, max_frame_size: u32) -> Result<Option<Fr
         &scratch
     };
 
-    let length = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+    let header = FrameHeader::parse(header);
+    let length = header.length;
     if length > max_frame_size || length > MAX_FRAME_SIZE {
         return Err(H2Error::Connection(ConnectionError::new(
             ErrorCode::FrameSizeError,
@@ -169,16 +181,6 @@ pub(crate) fn decode(input: &mut IoBuf, max_frame_size: u32) -> Result<Option<Fr
         return Ok(None);
     }
 
-    // The high bit is reserved and recipients must ignore it.
-    let raw_stream_id =
-        u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
-    let stream_id = StreamId::new(raw_stream_id).expect("masked stream id is valid");
-    let header = FrameHeader {
-        length,
-        kind: FrameKind::from_wire(header[3]),
-        flags: FrameFlags::new(header[4]),
-        stream_id,
-    };
     let payload = input.split_after_prefix(FRAME_HEADER_LEN, length as usize);
     Ok(Some(Frame { header, payload }))
 }
