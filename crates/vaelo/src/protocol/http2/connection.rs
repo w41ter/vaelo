@@ -201,6 +201,8 @@ struct H2WriterCore {
     last_local_stream_id: u32,
     streams: HashMap<StreamId, Resource<H2StreamShared>>,
     ready_streams: VecDeque<Resource<H2StreamShared>>,
+    ready_packed: VecDeque<(Resource<H2StreamShared>, PackedUnary)>,
+    packed_retired: smallvec::SmallVec<[StreamId; 4]>,
     terminal_streams: VecDeque<StreamId>,
     pending_opens: VecDeque<PendingOpen>,
     pending_peer_batch: Option<Arc<PeerBatch>>,
@@ -475,6 +477,14 @@ pub(crate) struct PackedUnary {
 }
 
 impl PackedUnary {
+    fn fits(&self, core: &H2WriterCore, stream_window: i64) -> bool {
+        let window = stream_window.min(core.connection_send_window).max(0) as usize;
+        self.data_len <= window
+            && self.wire.len() <= MAX_PACKED_BYTES
+            && self.wire.is_contiguous()
+            && !core.hpack_encoder.has_pending_update()
+    }
+
     pub(crate) fn encode<E>(
         headers: &[u8],
         data_len: usize,
@@ -996,6 +1006,8 @@ impl H2Connection {
                     last_local_stream_id: 0,
                     streams: HashMap::new(),
                     ready_streams: VecDeque::new(),
+                    ready_packed: VecDeque::new(),
+                    packed_retired: smallvec::SmallVec::new(),
                     terminal_streams: VecDeque::new(),
                     pending_opens: VecDeque::new(),
                     pending_peer_batch: None,
@@ -1225,6 +1237,13 @@ impl H2Connection {
                         if core.role == ConnectionRole::Server && state & STREAM_REMOTE_CLOSED != 0
                         {
                             send.remote_closed = true;
+                            if state & STREAM_WIRE_OPEN != 0
+                                && core.ready_streams.is_empty()
+                                && let H2DirectSend(DirectSend::Packed(packed)) = direct
+                            {
+                                core.ready_packed.push_back((stream, packed));
+                                continue;
+                            }
                         }
                         debug_assert!(matches!(send.progress, SendProgress::Idle));
                         send.progress = SendProgress::Initial(direct);
@@ -1261,7 +1280,10 @@ impl H2Connection {
             self.close_core(core, RecvStreamError::ProtocolError);
             return DriveOutcome::Closed;
         }
-        if !core.control_frames.is_empty() || !core.ready_streams.is_empty() {
+        if !core.control_frames.is_empty()
+            || !core.ready_streams.is_empty()
+            || !core.ready_packed.is_empty()
+        {
             DriveOutcome::More
         } else {
             DriveOutcome::Idle
@@ -1276,6 +1298,11 @@ impl H2Connection {
         // Even at zero budget we can register streams without producing bytes.
         let mut streams = self.service_pending_opens(core)?;
         let ready_time = core.timeline.scope(Step::WriteReadyStreams);
+        while core.batch.bytes < core.write_limit {
+            let Some((stream, packed)) = core.ready_packed.pop_front() else { break };
+            self.drain_packed_response(core, stream, packed)?;
+            streams += 1;
+        }
         while core.batch.bytes < core.write_limit {
             let Some(stream) = core.ready_streams.pop_front() else { break };
             stream.ready_queued.store(false, Ordering::Release);
@@ -1827,7 +1854,7 @@ impl H2Connection {
     }
 
     fn reap_terminal_streams(&self, core: &mut H2WriterCore) {
-        let mut retire_batch = smallvec::SmallVec::new();
+        let mut retire_batch = std::mem::take(&mut core.packed_retired);
         let mut notify_batch = false;
         while let Some(id) = core.terminal_streams.pop_front() {
             let Entry::Occupied(entry) = core.streams.entry(id) else {
@@ -1999,7 +2026,30 @@ impl H2Connection {
         owner.send_window -= packed.data_len as i64;
         owner.packed_send_completed = core.role == ConnectionRole::Server;
         let id = stream.id;
-        let time = core.timeline.scope(Step::WriteFrameEncode);
+        Self::append_packed_bytes(core, id, packed);
+        self.mark_direct_headers(core, stream, unary_open);
+        self.mark_local_end(core, stream);
+        stream.write_ready.store(false, Ordering::Release);
+        if unary_open {
+            // Reserve the slot before publishing reader ownership.
+            self.detached_unary.fetch_add(1, Ordering::SeqCst);
+            let detached = stream
+                .state
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                    (state & (STREAM_FAILED | STREAM_REMOTE_CLOSED) == 0)
+                        .then_some(state | STREAM_DETACHED)
+                })
+                .is_ok();
+            if detached {
+                core.streams.remove(&id);
+            } else {
+                self.detached_unary.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn append_packed_bytes(core: &mut H2WriterCore, id: StreamId, packed: PackedUnary) {
+        let _time = core.timeline.scope(Step::WriteFrameEncode);
         #[cfg(feature = "profile")]
         let terminal_stream = core.timeline.sampled(id.as_u32()).then_some(id.as_u32());
         if let Some(events) = profile::events() {
@@ -2032,26 +2082,37 @@ impl H2Connection {
         if let Some(stream) = terminal_stream {
             core.timeline.point(stream, "encoded");
         }
-        drop(time);
-        self.mark_direct_headers(core, stream, unary_open);
-        self.mark_local_end(core, stream);
-        stream.write_ready.store(false, Ordering::Release);
-        if unary_open {
-            // Reserve the slot before publishing reader ownership.
-            self.detached_unary.fetch_add(1, Ordering::SeqCst);
-            let detached = stream
-                .state
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                    (state & (STREAM_FAILED | STREAM_REMOTE_CLOSED) == 0)
-                        .then_some(state | STREAM_DETACHED)
-                })
-                .is_ok();
-            if detached {
-                core.streams.remove(&id);
-            } else {
-                self.detached_unary.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn drain_packed_response(
+        &self,
+        core: &mut H2WriterCore,
+        stream: Resource<H2StreamShared>,
+        packed: PackedUnary,
+    ) -> Result<(), ()> {
+        let id = stream.id;
+        if stream.state.load(Ordering::Acquire) & STREAM_FAILED == 0 {
+            let owner = unsafe { &mut *stream.send.get() };
+            if packed.fits(core, owner.send_window) && core.streams.remove(&id).is_some() {
+                core.timeline.point(id.as_u32(), "drain");
+                core.connection_send_window -= packed.data_len as i64;
+                Self::append_packed_bytes(core, id, packed);
+                let _ = stream.state.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                    Some((state & !STREAM_DIRECT_SEND_PENDING) | STREAM_LOCAL_CLOSED)
+                });
+                stream.wake_sender();
+                core.packed_retired.push(id);
+                return Ok(());
+            }
+            if core.streams.contains_key(&id) {
+                owner.progress = SendProgress::Initial(H2DirectSend::packed(packed));
+                stream.write_ready.store(true, Ordering::Release);
+                return self.drain_stream(core, stream);
             }
         }
+        stream.state.fetch_and(!STREAM_DIRECT_SEND_PENDING, Ordering::AcqRel);
+        stream.wake_sender();
+        Ok(())
     }
 
     fn drain_stream(
@@ -2113,12 +2174,7 @@ impl H2Connection {
                         },
                         true,
                     ),
-                    DirectSend::Packed(packed)
-                        if packed.data_len <= window
-                            && packed.wire.len() <= MAX_PACKED_BYTES
-                            && packed.wire.is_contiguous()
-                            && !core.hpack_encoder.has_pending_update() =>
-                    {
+                    DirectSend::Packed(packed) if packed.fits(core, owner.send_window) => {
                         self.append_packed(core, &stream, packed, unary_open);
                         return Ok(());
                     }
@@ -2350,6 +2406,8 @@ impl H2Connection {
         }
         core.streams.clear();
         core.ready_streams.clear();
+        core.ready_packed.clear();
+        core.packed_retired.clear();
         core.terminal_streams.clear();
         core.control_frames.clear();
         core.batch = WriteBatch::default();

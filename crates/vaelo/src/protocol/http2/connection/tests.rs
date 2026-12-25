@@ -396,6 +396,8 @@ fn window_update_core(role: ConnectionRole) -> H2WriterCore {
         last_local_stream_id: 0,
         streams: HashMap::new(),
         ready_streams: VecDeque::new(),
+        ready_packed: VecDeque::new(),
+        packed_retired: smallvec::SmallVec::new(),
         terminal_streams: VecDeque::new(),
         pending_opens: VecDeque::new(),
         pending_peer_batch: None,
