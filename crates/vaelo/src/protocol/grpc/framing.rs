@@ -46,6 +46,10 @@ impl MessageStreamDecoder {
         }
     }
 
+    pub(crate) fn is_single_message(&self, data: &[u8]) -> bool {
+        is_single_message(data, self.max_message_size)
+    }
+
     #[cfg(test)]
     fn push(&mut self, data: IoBuf, end_stream: bool) -> Result<StreamDecodeProgress, Status> {
         let mut messages = Vec::new();
@@ -143,6 +147,12 @@ impl MessageStreamDecoder {
 
         Ok(())
     }
+}
+
+pub(crate) fn is_single_message(data: &[u8], max_message_size: usize) -> bool {
+    let Some(&[0, a, b, c, d]) = data.first_chunk() else { return false };
+    let len = u32::from_be_bytes([a, b, c, d]) as usize;
+    len == data.len() - MESSAGE_PREFIX_LEN && len <= max_message_size
 }
 
 #[cfg(test)]

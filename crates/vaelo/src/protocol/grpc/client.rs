@@ -854,6 +854,30 @@ impl UnaryReceiver {
         self.receive_with(true, |state| state.finish_success().map(Some))
     }
 
+    pub(crate) fn accepts_packed_message(&mut self, data: &[u8]) -> bool {
+        // SAFETY: the receiver is the sole owner of the published unary state.
+        let GrpcExchangeState::Unary(state) = (unsafe { &*self.0.state.get() }) else {
+            return false;
+        };
+        self.is_active() && state.decoder.is_single_message(data)
+    }
+
+    pub(crate) fn receive_packed_success(&mut self, message: IoBuf) -> H2StreamDisposition {
+        let _receive_time = TIMELINE.scope(Step::ReadGrpcReceive);
+        let _complete_time = TIMELINE.scope(Step::ReadComplete);
+        let context = &self.0.context;
+        let sample = context.sample();
+        let start = sample.start();
+        let completed = context.complete_from_protocol(
+            message,
+            None,
+            crate::MetadataMap::new(),
+            crate::MetadataMap::new(),
+        );
+        sample.record_elapsed(ProfileStage::ClientCompleteContext, start);
+        if completed { H2StreamDisposition::Complete } else { H2StreamDisposition::Cancel }
+    }
+
     fn receive_with(
         &mut self,
         end_stream: bool,

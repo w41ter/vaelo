@@ -7,9 +7,11 @@ use std::time::Instant;
 use slab::Slab;
 
 use super::*;
-use crate::protocol::grpc::server::{PendingRequest, ReadyRequest};
+use crate::protocol::grpc::framing::MESSAGE_PREFIX_LEN;
+use crate::protocol::grpc::server::{PendingRequest, ReadyRequest, UnaryRequestContext};
 use crate::protocol::http2::server::{ServerSession, is_grpc};
 use crate::runtime::TimeScheduler;
+use crate::server::MethodId;
 
 struct RecvStreamState {
     shared: Resource<H2StreamShared>,
@@ -80,6 +82,7 @@ struct RequestDispatch {
     requests: Slab<PendingRequest>,
     deadlines: BTreeSet<(Instant, StreamId)>,
     ready: Vec<ReadyRequest>,
+    packed_route: Option<(HeaderBlock, MethodId)>,
 }
 
 struct HeaderReception<'a> {
@@ -815,6 +818,22 @@ impl H2Reader {
 
     fn decode_frames(&mut self, frames: &mut usize) -> Result<(), RecvStreamError> {
         loop {
+            if self.role == ConnectionRole::Client
+                && self.continuation.is_none()
+                && self.grpc_ok_trailers.is_some()
+                && self.try_handle_packed_unary()
+            {
+                *frames += 3;
+                continue;
+            }
+            if self.role == ConnectionRole::Server
+                && self.peer_settings_received
+                && self.continuation.is_none()
+                && self.try_handle_packed_request()
+            {
+                *frames += 2;
+                continue;
+            }
             let decode_time = self.timeline.scope(Step::ReadFrameDecode);
             let decoded = frame::decode(&mut self.input, self.local_max_frame_size)
                 .map_err(|_| RecvStreamError::ProtocolError)?;
@@ -847,6 +866,127 @@ impl H2Reader {
             }
         }
         Ok(())
+    }
+
+    fn try_handle_packed_unary(&mut self) -> bool {
+        let initial = crate::protocol::grpc::server::ok_headers_bytes();
+        let Some((id, data_offset, data, end)) = packed_unary_frames(
+            self.input.chunk(),
+            initial,
+            crate::protocol::grpc::server::ok_trailers_bytes(),
+            self.local_max_frame_size,
+        ) else {
+            return false;
+        };
+        let bytes = data.len();
+        if self.connection_recv_window < bytes as i64
+            || !self.hpack_decoder.has_cached_block(initial)
+        {
+            return false;
+        }
+        let Some(recv) = self.streams.get_mut(&id) else { return false };
+        if recv.headers_received
+            || recv.remote_closed
+            || recv.failed
+            || recv.recv_window < bytes as i64
+            || recv.shared.state.load(Ordering::Acquire) & STREAM_DETACHED == 0
+        {
+            return false;
+        }
+        let ReceiveTarget::ClientUnary(receiver) = &mut recv.target else { return false };
+        if !receiver.accepts_packed_message(data) {
+            return false;
+        }
+
+        let _time = self.timeline.scope(Step::ReadFrameHandle);
+        let payload = self
+            .input
+            .split_after_prefix(data_offset + MESSAGE_PREFIX_LEN, bytes - MESSAGE_PREFIX_LEN);
+        self.input.consume(end - data_offset - bytes);
+        self.connection_recv_window -= bytes as i64;
+        recv.recv_window -= bytes as i64;
+        recv.headers_received = true;
+        recv.remote_closed = true;
+        recv.shared.state.fetch_or(STREAM_REMOTE_CLOSED, Ordering::AcqRel);
+        #[cfg(feature = "profile")]
+        if let Some(at) = self.read_at {
+            self.timeline.point_at(id.as_u32(), "socket_read", at);
+        }
+        self.timeline.point(id.as_u32(), "decoded");
+        let disposition = receiver.receive_packed_success(payload);
+        if Self::finish_client_delivery(&self.connection, recv, disposition, true) {
+            self.streams.remove(&id);
+        }
+        self.return_unary_credit(id, bytes, false);
+        true
+    }
+
+    fn try_handle_packed_request(&mut self) -> bool {
+        use frame::FRAME_HEADER_LEN;
+
+        let Some(session) = self.dispatch.session.as_ref() else { return false };
+        let Some((first, headers, rest)) =
+            contiguous_frame(self.input.chunk(), self.local_max_frame_size)
+        else {
+            return false;
+        };
+        let id = first.stream_id;
+        if first.kind != FrameKind::Headers
+            || first.flags.bits() != FrameFlags::END_HEADERS
+            || !id.is_client_initiated()
+            || id.as_u32() <= self.last_peer_stream_id
+        {
+            return false;
+        }
+        let Some((second, data, _)) = contiguous_frame(rest, self.local_max_frame_size) else {
+            return false;
+        };
+        let bytes = data.len();
+        if second.kind != FrameKind::Data
+            || second.flags.bits() != FrameFlags::END_STREAM
+            || second.stream_id != id
+            || bytes > self.stream_window_size as usize
+            || self.connection_recv_window < bytes as i64
+            || !session.accepts_packed_unary(data)
+        {
+            return false;
+        }
+        let Some(headers) = self.hpack_decoder.cached_wire(headers) else { return false };
+        let route = if let Some((previous, method)) = &self.dispatch.packed_route
+            && headers.shares_storage(previous)
+        {
+            (*method, UnaryRequestContext::without_deadline())
+        } else {
+            let Some(route) = session.resolve_unary(&headers) else { return false };
+            if route.1.has_deadline() {
+                return false;
+            }
+            self.dispatch.packed_route = Some((headers.clone(), route.0));
+            route
+        };
+        let Some(mut recv) = self.open_peer_stream(id) else { return false };
+
+        let _time = self.timeline.scope(Step::ReadFrameHandle);
+        let message = self.input.split_after_prefix(
+            2 * FRAME_HEADER_LEN + first.length as usize + MESSAGE_PREFIX_LEN,
+            bytes - MESSAGE_PREFIX_LEN,
+        );
+        self.connection_recv_window -= bytes as i64;
+        recv.recv_window -= bytes as i64;
+        recv.target = ReceiveTarget::ServerUnary(None);
+        recv.headers_received = true;
+        recv.remote_closed = true;
+        recv.shared.state.fetch_or(STREAM_REMOTE_CLOSED, Ordering::AcqRel);
+        let stream = H2Stream::new(recv.shared.clone(), self.connection.clone());
+        self.streams.insert(id, recv);
+        #[cfg(feature = "profile")]
+        if let Some(at) = self.read_at {
+            self.timeline.point_at(id.as_u32(), "socket_read", at);
+        }
+        self.timeline.point(id.as_u32(), "decoded");
+        self.dispatch.queue_unary(ReadyRequest::from_packed(stream, headers, route, message));
+        self.return_unary_credit(id, bytes, false);
+        true
     }
 
     fn handle_inbound_frame(&mut self, frame: Frame) -> Result<(), RecvStreamError> {
@@ -1125,7 +1265,6 @@ impl H2Reader {
     }
 
     fn open_peer_stream(&mut self, id: StreamId) -> Option<RecvStreamState> {
-        self.last_peer_stream_id = id.as_u32();
         if self.max_peer_streams.is_some_and(|limit| {
             let limit = limit as usize;
             self.streams.len() >= limit
@@ -1145,6 +1284,7 @@ impl H2Reader {
             return None;
         }
         let shared = self.connection.new_stream_shared(id, INITIAL_WINDOW_SIZE as u32).ok()?;
+        self.last_peer_stream_id = id.as_u32();
         shared.state.fetch_or(STREAM_WIRE_OPEN, Ordering::Release);
         self.publish(WriterMeta::PeerOpen(shared.clone()));
         Some(RecvStreamState::new(shared, None, self.stream_window_size))
@@ -1200,6 +1340,65 @@ impl H2Reader {
     }
 }
 
+// Recognize one complete response without consuming any bytes on a miss.
+// The normal reader still processes fragmented, interleaved and non-OK frames.
+fn contiguous_frame(input: &[u8], max_frame_size: u32) -> Option<(FrameHeader, &[u8], &[u8])> {
+    let header = FrameHeader::parse(input.first_chunk()?);
+    if header.length > max_frame_size {
+        return None;
+    }
+    let (payload, rest) =
+        input.get(frame::FRAME_HEADER_LEN..)?.split_at_checked(header.length as usize)?;
+    Some((header, payload, rest))
+}
+
+fn packed_unary_frames<'a>(
+    input: &'a [u8],
+    initial: &[u8],
+    trailers: &[u8],
+    max_frame_size: u32,
+) -> Option<(StreamId, usize, &'a [u8], usize)> {
+    use frame::FRAME_HEADER_LEN;
+
+    let first = FrameHeader::parse(input.first_chunk()?);
+    if first.kind != FrameKind::Headers
+        || first.flags.bits() != FrameFlags::END_HEADERS
+        || first.length as usize != initial.len()
+    {
+        return None;
+    }
+    let (header_block, rest) = input.get(FRAME_HEADER_LEN..)?.split_at_checked(initial.len())?;
+    if header_block != initial {
+        return None;
+    }
+    let data_header = FrameHeader::parse(rest.first_chunk()?);
+    if data_header.kind != FrameKind::Data
+        || data_header.flags.bits() != 0
+        || data_header.stream_id != first.stream_id
+        || data_header.length > max_frame_size
+    {
+        return None;
+    }
+    let (data, rest) =
+        rest.get(FRAME_HEADER_LEN..)?.split_at_checked(data_header.length as usize)?;
+    let trailer = FrameHeader::parse(rest.first_chunk()?);
+    if trailer.kind != FrameKind::Headers
+        || trailer.flags.bits() != FrameFlags::END_HEADERS | FrameFlags::END_STREAM
+        || trailer.stream_id != first.stream_id
+        || trailer.length as usize != trailers.len()
+        || !rest.get(FRAME_HEADER_LEN..)?.starts_with(trailers)
+    {
+        return None;
+    }
+    let data_offset = 2 * FRAME_HEADER_LEN + initial.len();
+    Some((
+        first.stream_id,
+        data_offset,
+        data,
+        data_offset + data.len() + FRAME_HEADER_LEN + trailers.len(),
+    ))
+}
+
 impl H2Reader {
     fn handle_headers(&mut self, frame: Frame) -> Result<(), RecvStreamError> {
         let id = frame.header.stream_id;
@@ -1213,6 +1412,7 @@ impl H2Reader {
             && id.as_u32() > self.last_peer_stream_id
         {
             let Some(stream) = self.open_peer_stream(id) else {
+                self.last_peer_stream_id = id.as_u32();
                 self.discard_closed_headers(frame)?;
                 self.publish(WriterMeta::Outgoing(H2Connection::reset_frame(
                     id,

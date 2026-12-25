@@ -110,6 +110,13 @@ impl ServerSession {
         PendingRequest::resolve(&self.context.services, headers)
     }
 
+    pub(super) fn accepts_packed_unary(&self, data: &[u8]) -> bool {
+        crate::protocol::grpc::framing::is_single_message(
+            data,
+            self.context.grpc_options.limits.max_decoding_message_size,
+        )
+    }
+
     pub(super) fn accept_deferred_unary(
         &self,
         stream: H2Stream,

@@ -314,8 +314,35 @@ impl PendingRequest {
 }
 
 impl ReadyRequest {
+    pub(crate) fn from_packed(
+        stream: H2Stream,
+        headers: HeaderBlock,
+        (method, context): (MethodId, UnaryRequestContext),
+        message: IoBuf,
+    ) -> Self {
+        let send = stream.into_unary_send(&context.cancellation);
+        TIMELINE.point(send.trace_id(), "request_ready");
+        Self {
+            headers: UnaryHeaders::Decoded(headers),
+            method,
+            context,
+            send,
+            message: Ok(message),
+        }
+    }
+
     pub(crate) fn trace_id(&self) -> u32 {
         self.send.trace_id()
+    }
+}
+
+impl UnaryRequestContext {
+    pub(crate) fn without_deadline() -> Self {
+        Self { deadline: None, cancellation: CancellationToken::new() }
+    }
+
+    pub(crate) fn has_deadline(&self) -> bool {
+        self.deadline.is_some()
     }
 }
 
@@ -617,6 +644,10 @@ static OK_TRAILERS: LazyLock<Bytes> = LazyLock::new(|| {
 
 pub(crate) fn ok_trailers_bytes() -> &'static [u8] {
     &OK_TRAILERS
+}
+
+pub(crate) fn ok_headers_bytes() -> &'static [u8] {
+    &OK_HEADERS
 }
 
 pub(crate) fn pack_response(

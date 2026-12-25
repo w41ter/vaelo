@@ -94,6 +94,10 @@ impl HeaderBlock {
     pub fn fields(&self) -> impl Iterator<Item = &HeaderField> {
         self.fields.iter()
     }
+
+    pub(crate) fn shares_storage(&self, other: &Self) -> bool {
+        self.storage.id() == other.storage.id()
+    }
 }
 
 impl std::fmt::Debug for HeaderBlock {
@@ -215,9 +219,17 @@ impl HpackDecoder {
         self.config.max_header_block_size
     }
 
+    pub(crate) fn has_cached_block(&self, block: &[u8]) -> bool {
+        self.last.as_ref().is_some_and(|(wire, _)| wire.as_ref() == block)
+    }
+
     pub(crate) fn cached(&self, block: &IoBuf) -> Option<HeaderBlock> {
+        self.cached_wire(block.single_chunk()?)
+    }
+
+    pub(crate) fn cached_wire(&self, block: &[u8]) -> Option<HeaderBlock> {
         let (wire, headers) = self.last.as_ref()?;
-        if block.len() != wire.len() || block.chunk() != wire.as_ref() {
+        if block != wire.as_ref() {
             return None;
         }
         if let Some(events) = profile::events() {
