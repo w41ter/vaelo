@@ -119,6 +119,7 @@ pub(crate) struct H2Reader {
     #[cfg(feature = "profile")]
     read_at: Option<std::time::Instant>,
     streams: HashMap<StreamId, RecvStreamState>,
+    packed_receivers: hashbrown::HashMap<StreamId, (Resource<H2StreamShared>, UnaryReceiver)>,
     packed_peers: HashSet<StreamId>,
     dispatch: RequestDispatch,
     hpack_decoder: HpackDecoder,
@@ -159,6 +160,7 @@ impl H2Reader {
             read_at: None,
             input,
             streams: HashMap::new(),
+            packed_receivers: hashbrown::HashMap::new(),
             packed_peers: HashSet::new(),
             dispatch: RequestDispatch::default(),
             hpack_decoder: HpackDecoder::new(config),
@@ -263,6 +265,11 @@ impl H2Reader {
     }
 
     fn fail_all(&mut self, error: RecvStreamError) {
+        for (_, (shared, receiver)) in self.packed_receivers.drain() {
+            shared.fail_receiver(error);
+            self.connection.release_detached(&shared);
+            receiver.fail(error);
+        }
         self.packed_peers.clear();
         for stream in self.streams.values_mut() {
             stream.shared.fail_receiver(error);
@@ -446,9 +453,14 @@ impl H2Reader {
                 }
                 ReaderCommand::RegisterPackedBatch(registrations) => {
                     for (shared, receiver) in registrations {
-                        self.last_local_stream_id =
-                            self.last_local_stream_id.max(shared.id.as_u32());
-                        self.register_stream(shared, Some(receiver));
+                        let id = shared.id;
+                        self.last_local_stream_id = self.last_local_stream_id.max(id.as_u32());
+                        self.packed_receivers.insert(id, (shared, receiver));
+                        if let Some((last, code)) = self.peer_goaway
+                            && id.as_u32() > last.as_u32()
+                        {
+                            self.fail(id, RecvStreamError::UnprocessedByPeer(code));
+                        }
                     }
                 }
                 ReaderCommand::LocalOpened(id) => {
@@ -484,7 +496,15 @@ impl H2Reader {
         }
     }
 
+    fn materialize_receiver(&mut self, id: StreamId) {
+        if let Some((shared, receiver)) = self.packed_receivers.remove(&id) {
+            self.streams
+                .insert(id, RecvStreamState::new(shared, Some(receiver), self.stream_window_size));
+        }
+    }
+
     fn retire_stream(&mut self, id: StreamId) {
+        self.materialize_receiver(id);
         if self.packed_peers.remove(&id) {
             return;
         }
@@ -972,21 +992,37 @@ impl H2Reader {
         {
             return false;
         }
-        let Entry::Occupied(mut entry) = self.streams.entry(id) else { return false };
-        let recv = entry.get_mut();
-        if recv.headers_received
-            || recv.remote_closed
-            || recv.failed
-            || recv.recv_window < bytes as i64
-            || recv.shared.state.load(Ordering::Acquire) & STREAM_DETACHED == 0
+        let (shared, mut receiver) = if let hashbrown::hash_map::Entry::Occupied(mut entry) =
+            self.packed_receivers.entry(id)
         {
-            return false;
-        }
-        let ReceiveTarget::ClientUnary(receiver) = &mut recv.target else { return false };
-        if !receiver.accepts_packed_message(data) {
-            return false;
-        }
-        let mut recv = entry.remove();
+            let (shared, receiver) = entry.get_mut();
+            if bytes > self.stream_window_size as usize
+                || shared.state.load(Ordering::Acquire) & (STREAM_DETACHED | STREAM_FAILED)
+                    != STREAM_DETACHED
+                || !receiver.accepts_packed_message(data)
+            {
+                return false;
+            }
+            entry.remove()
+        } else {
+            let Entry::Occupied(mut entry) = self.streams.entry(id) else { return false };
+            let recv = entry.get_mut();
+            if recv.headers_received
+                || recv.remote_closed
+                || recv.failed
+                || recv.recv_window < bytes as i64
+                || recv.shared.state.load(Ordering::Acquire) & STREAM_DETACHED == 0
+            {
+                return false;
+            }
+            let ReceiveTarget::ClientUnary(receiver) = &mut recv.target else { return false };
+            if !receiver.accepts_packed_message(data) {
+                return false;
+            }
+            let mut recv = entry.remove();
+            let receiver = recv.take_receiver().unwrap();
+            (recv.shared, receiver)
+        };
 
         let _time = self.timeline.scope(Step::ReadFrameHandle);
         let payload = self.input.split_after_prefix_discarding_tail(
@@ -995,7 +1031,7 @@ impl H2Reader {
             end - data_offset - bytes,
         );
         self.connection_recv_window -= bytes as i64;
-        let _ = recv.shared.state.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+        let _ = shared.state.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
             Some((state | STREAM_REMOTE_CLOSED) & !STREAM_DETACHED)
         });
         self.released_packed_slots += 1;
@@ -1004,8 +1040,7 @@ impl H2Reader {
             self.timeline.point_at(id.as_u32(), "socket_read", at);
         }
         self.timeline.point(id.as_u32(), "decoded");
-        let mut receiver = recv.take_receiver().unwrap();
-        let retired = RetiredH2Stream { _stream: recv.shared };
+        let retired = RetiredH2Stream { _stream: shared };
         if matches!(
             receiver.receive_packed_success(payload, retired),
             H2StreamDisposition::Complete
@@ -1140,6 +1175,7 @@ impl H2Reader {
                 if id.is_connection() {
                     return Err(RecvStreamError::ProtocolError);
                 }
+                self.materialize_receiver(id);
                 let Some(recv) = self.streams.get_mut(&id) else {
                     let local = id.is_client_initiated() == (self.role == ConnectionRole::Client);
                     let last =
@@ -1230,6 +1266,7 @@ impl H2Reader {
                 }
                 let id = frame.header.stream_id;
                 if !id.is_connection() {
+                    self.materialize_receiver(id);
                     if let Some(stream) = self.streams.get(&id) {
                         if stream.failed {
                             return Ok(());
@@ -1275,6 +1312,7 @@ impl H2Reader {
     }
 
     fn fail(&mut self, id: StreamId, error: RecvStreamError) {
+        self.materialize_receiver(id);
         if self.packed_peers.remove(&id) {
             return;
         }
@@ -1312,6 +1350,7 @@ impl H2Reader {
             return Err(RecvStreamError::ProtocolError);
         }
         let id = frame.header.stream_id;
+        self.materialize_receiver(id);
         if self.packed_peers.contains(&id) {
             self.connection.packed_resets.get_or_init(Default::default).lock().unwrap().insert(id);
             self.publish(WriterMeta::CancelPackedPeer(id));
@@ -1372,6 +1411,7 @@ impl H2Reader {
         let failed: Vec<_> = self
             .streams
             .keys()
+            .chain(self.packed_receivers.keys())
             .copied()
             .filter(|id| {
                 id.is_client_initiated() == (self.role == ConnectionRole::Client)
@@ -1524,6 +1564,7 @@ impl H2Reader {
         if id.is_connection() {
             return Err(RecvStreamError::ProtocolError);
         }
+        self.materialize_receiver(id);
         if self.packed_peers.contains(&id) {
             return Err(RecvStreamError::ProtocolError);
         }
