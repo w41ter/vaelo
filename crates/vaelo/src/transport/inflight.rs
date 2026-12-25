@@ -231,24 +231,21 @@ impl CallContext {
         mut headers: CallHeaders,
         notify_protocol: bool,
     ) -> bool {
-        if self
-            .state
-            .compare_exchange(ACTIVE, COMPLETING, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            log::debug!("call completion ignored: call already completed");
-            return false;
-        }
         #[cfg(feature = "profile")]
         let trace_id;
         let (waker, notifier, connection_activity, detached_variables, status_code) = {
             let mut inner = self.inner.lock().expect("call context mutex poisoned");
+            if self.state.load(Ordering::Relaxed) != ACTIVE {
+                log::debug!("call completion ignored: call already completed");
+                return false;
+            }
             // A detached or never-polled call still needs a complete protocol
             // result. HPACK never runs under the CallContext mutex.
             if headers.deferred.is_some()
                 && inner.waiter.is_none()
                 && let Some(mut deferred) = headers.deferred.take()
             {
+                self.state.store(COMPLETING, Ordering::Release);
                 drop(inner);
                 status = deferred.decode(&mut headers.metadata, &mut headers.trailers).err();
                 inner = self.inner.lock().expect("call context mutex poisoned");
