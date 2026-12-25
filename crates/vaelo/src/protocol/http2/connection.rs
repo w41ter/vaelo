@@ -474,6 +474,7 @@ pub(crate) struct PackedUnary {
     headers_len: usize,
     pub(crate) data_len: usize,
     trailers: Option<usize>,
+    wire_stream_id: StreamId,
 }
 
 impl PackedUnary {
@@ -481,7 +482,7 @@ impl PackedUnary {
         let window = stream_window.min(core.connection_send_window).max(0) as usize;
         self.data_len <= window
             && self.wire.len() <= MAX_PACKED_BYTES
-            && self.wire.is_contiguous()
+            && (!self.wire_stream_id.is_connection() || self.wire.is_contiguous())
             && !core.hpack_encoder.has_pending_update()
     }
 
@@ -516,6 +517,7 @@ impl PackedUnary {
             headers_len: headers.len(),
             data_len,
             trailers: trailers.map(<[u8]>::len),
+            wire_stream_id: StreamId::CONNECTION,
         }))
     }
 
@@ -539,7 +541,7 @@ impl PackedUnary {
         DirectParts { headers, payload, trailers }
     }
 
-    fn finish(mut self, id: StreamId) -> IoBuf {
+    fn stamp(&mut self, id: StreamId) {
         let mut offset = 0;
         let wire = self.wire.contiguous_bytes_mut();
         let mut patch = |length: usize, kind, flags| {
@@ -562,6 +564,14 @@ impl PackedUnary {
         if let Some(trailers) = self.trailers {
             patch(trailers, FrameKind::Headers, FrameFlags::END_HEADERS | FrameFlags::END_STREAM);
         }
+        self.wire_stream_id = id;
+    }
+
+    fn finish(mut self, id: StreamId) -> IoBuf {
+        if self.wire_stream_id.is_connection() {
+            self.stamp(id);
+        }
+        debug_assert_eq!(self.wire_stream_id, id);
         self.wire.into_iobuf()
     }
 }
@@ -2781,6 +2791,13 @@ impl H2SendStream {
         trailers: Option<IoBuf>,
     ) -> Result<(), SendBatchError> {
         self.send_direct(H2DirectSend::encoded(headers, payload, trailers))
+    }
+
+    pub(crate) fn send_packed(&mut self, mut packed: PackedUnary) -> Result<(), SendBatchError> {
+        if packed.wire.is_contiguous() {
+            packed.stamp(self.shared.id);
+        }
+        self.send_direct(H2DirectSend::packed(packed))
     }
 
     pub(crate) fn send_direct(&mut self, direct: H2DirectSend) -> Result<(), SendBatchError> {

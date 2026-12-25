@@ -21,8 +21,8 @@ use super::metadata::{
 use super::{GrpcOptions, GrpcServerOptions, status_from_h2_reset};
 use crate::protocol::http2::H2Error;
 use crate::protocol::http2::connection::{
-    AcceptedStream, FlowCredit, H2DirectSend, H2RecvStream, H2SendStream, H2Stream, PackedUnary,
-    ReceivedEvent, RecvStreamError, SendHeaders, SendHeadersError,
+    AcceptedStream, FlowCredit, H2RecvStream, H2SendStream, H2Stream, PackedUnary, ReceivedEvent,
+    RecvStreamError, SendHeaders, SendHeadersError,
 };
 use crate::protocol::http2::hpack::{
     DeferredHeaders, HeaderBlock, HeaderField, HeaderIndexing, HpackEncoder,
@@ -832,8 +832,7 @@ fn check_response_size(encoded_len: usize, config: GrpcOptions) -> Result<(), St
 
 fn send_packed_response(send: &mut H2SendStream, packed: PackedUnary) -> Result<(), Status> {
     let _time = TIMELINE.scope(Step::WriteGrpcResponse);
-    send.send_direct(H2DirectSend::packed(packed))
-        .map_err(|_| Status::unavailable("failed to send gRPC response"))
+    send.send_packed(packed).map_err(|_| Status::unavailable("failed to send gRPC response"))
 }
 
 fn send_response<'a>(
