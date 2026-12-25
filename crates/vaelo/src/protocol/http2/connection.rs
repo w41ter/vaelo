@@ -232,6 +232,7 @@ enum WriteClass {
 struct WriteSegment {
     header: Option<WriteHeader>,
     payload: IoBuf,
+    _retired_stream: Option<Resource<H2StreamShared>>,
     #[cfg(any(test, feature = "profile"))]
     class: WriteClass,
     #[cfg(feature = "profile")]
@@ -960,6 +961,7 @@ impl H2Connection {
             let payload = builder.finish();
             write_bytes = payload.len();
             write_segments.push_back(WriteSegment {
+                _retired_stream: None,
                 header: None,
                 payload,
                 #[cfg(any(test, feature = "profile"))]
@@ -2061,6 +2063,7 @@ impl H2Connection {
         }
         core.batch.bytes += encoded_len;
         core.batch.segments.push_back(WriteSegment {
+            _retired_stream: None,
             header: Some(WriteHeader { bytes: header, pos: 0 }),
             payload: frame.payload,
             #[cfg(any(test, feature = "profile"))]
@@ -2173,6 +2176,7 @@ impl H2Connection {
         let payload = packed.finish(id);
         core.batch.bytes += payload.len();
         core.batch.segments.push_back(WriteSegment {
+            _retired_stream: None,
             header: None,
             payload,
             #[cfg(any(test, feature = "profile"))]
@@ -2196,10 +2200,15 @@ impl H2Connection {
         if stream.state.load(Ordering::Acquire) & STREAM_FAILED == 0 {
             let owner = unsafe { &mut *stream.send.get() };
             owner.remote_closed = true;
-            if packed.fits(core, owner.send_window) && core.streams.remove(&id).is_some() {
+            if packed.fits(core, owner.send_window)
+                && let Some(retired_stream) = core.streams.remove(&id)
+            {
                 core.timeline.point(id.as_u32(), "drain");
                 core.connection_send_window -= packed.data_len as i64;
                 Self::append_packed_bytes(core, id, packed);
+                // The socket owner releases the last stream reference with
+                // the packet, outside the protocol writer's ownership turn.
+                core.batch.segments.back_mut().unwrap()._retired_stream = Some(retired_stream);
                 let _ = stream.state.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                     Some((state & !STREAM_DIRECT_SEND_PENDING) | STREAM_LOCAL_CLOSED)
                 });

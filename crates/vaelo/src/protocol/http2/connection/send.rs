@@ -229,6 +229,7 @@ mod tests {
         WriteSegment {
             header: Some(WriteHeader { bytes: [header; 9], pos: 0 }),
             payload: body.finish(),
+            _retired_stream: None,
             class: WriteClass::Application,
             #[cfg(feature = "profile")]
             terminal_stream: None,
