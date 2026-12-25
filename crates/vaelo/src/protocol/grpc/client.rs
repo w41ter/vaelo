@@ -66,7 +66,7 @@ struct GrpcUnaryExchange {
     next: AtomicU64,
     #[cfg(feature = "profile")]
     submitted_at: Option<Instant>,
-    context: Resource<CallContext>,
+    context: UnsafeCell<Option<Resource<CallContext>>>,
     cancel: OnceLock<H2StreamCancel>,
     state: UnsafeCell<GrpcExchangeState>,
 }
@@ -187,8 +187,8 @@ impl Drop for DeferredHeaderBlocks {
     }
 }
 
-// Stream-open initialization precedes publication; the H2 reader owns all
-// subsequent access to `state`. Cancellation uses its separate handle.
+// Stream-open initialization precedes publication. The H2 reader then owns
+// unary access to state and context. Cancellation reads its separate handle.
 unsafe impl Sync for GrpcUnaryExchange {}
 
 #[derive(vaelo_derive::StaticResource)]
@@ -254,7 +254,7 @@ pub(crate) fn submit_unary(
             next: AtomicU64::new(UNCONNECTED_ID),
             #[cfg(feature = "profile")]
             submitted_at: TIMELINE.now(),
-            context,
+            context: UnsafeCell::new(Some(context)),
             cancel: OnceLock::new(),
             state: UnsafeCell::new(GrpcExchangeState::Opening {
                 max_message_size: config.max_decoding_message_size,
@@ -310,7 +310,7 @@ pub(crate) fn submit_streaming(
             next: AtomicU64::new(UNCONNECTED_ID),
             #[cfg(feature = "profile")]
             submitted_at: TIMELINE.now(),
-            context,
+            context: UnsafeCell::new(Some(context)),
             cancel: OnceLock::new(),
             state: UnsafeCell::new(GrpcExchangeState::Streaming(call.clone())),
         })
@@ -412,7 +412,7 @@ impl GrpcConnection {
             && let Some(h2) = connection.current_h2()
             && h2.is_accepting_streams()
         {
-            if exchange.context.is_active() {
+            if exchange.context().is_active() {
                 match h2.publish_open(GrpcUnaryExchange::into_pending_open(exchange, send)) {
                     Ok(()) => h2.drive_published(),
                     Err(error) => {
@@ -596,7 +596,7 @@ impl GrpcConnection {
         loop {
             let current_id = cursor.exchange.id().as_u64();
             let next = cursor.exchange.take_next();
-            let unavailable = if cursor.exchange.context.is_active() {
+            let unavailable = if cursor.exchange.context().is_active() {
                 let open = GrpcUnaryExchange::into_pending_open(cursor.exchange, None);
                 match h2.publish_open(open) {
                     Ok(()) => {
@@ -714,6 +714,12 @@ impl SubmitCursor {
 }
 
 impl GrpcUnaryExchange {
+    fn context(&self) -> &Resource<CallContext> {
+        // SAFETY: only the submit owner, the unary receiver, or the streaming
+        // handoff reads this field. The receiver takes it on packed completion.
+        unsafe { &*self.context.get() }.as_ref().expect("active exchange has a context")
+    }
+
     fn into_pending_open(exchange: Resource<Self>, send: Option<H2UnaryRequest>) -> PendingOpen {
         // SAFETY: the submitter owns the exchange until publication.
         let state = unsafe { &mut *exchange.state.get() };
@@ -780,7 +786,7 @@ impl GrpcUnaryExchange {
     }
 
     fn handoff_active(token: u64) -> bool {
-        Self::get(token).is_some_and(|exchange| exchange.context.is_active())
+        Self::get(token).is_some_and(|exchange| exchange.context().is_active())
     }
 
     fn handoff_opened(token: u64, stream: H2Stream) {
@@ -812,9 +818,14 @@ impl GrpcUnaryExchange {
 /// No raw reference transfer or per-frame pool lookup is needed.
 pub(crate) struct UnaryReceiver(Resource<GrpcUnaryExchange>);
 
+pub(crate) struct RetiredUnaryExchange {
+    _stream: Option<RetiredH2Stream>,
+    _exchange: Resource<GrpcUnaryExchange>,
+}
+
 impl UnaryReceiver {
     pub(crate) fn is_active(&self) -> bool {
-        self.0.context.is_active()
+        self.0.context().is_active()
     }
 
     pub(crate) fn bind(&mut self, cancel: H2StreamCancel) -> bool {
@@ -827,7 +838,7 @@ impl UnaryReceiver {
                 if let Some(at) = exchange.submitted_at {
                     TIMELINE.point_at(id, "submitted", at);
                 }
-                exchange.context.set_h2_trace_id(id);
+                exchange.context().set_h2_trace_id(id);
             }
             // SAFETY: bind runs once before the receiver is handed to the reader.
             let GrpcExchangeState::Unary(state) = (unsafe { &*exchange.state.get() }) else {
@@ -840,7 +851,7 @@ impl UnaryReceiver {
         // The call context invokes this hook at most once. The cancellation
         // handle contains IDs only and can live until the exchange is dropped.
         assert!(exchange.cancel.set(cancel).is_ok());
-        exchange.context.set_completion_notifier(token, GrpcUnaryExchange::cancel)
+        exchange.context().set_completion_notifier(token, GrpcUnaryExchange::cancel)
     }
 
     pub(crate) fn receive(
@@ -864,15 +875,18 @@ impl UnaryReceiver {
     }
 
     pub(crate) fn receive_packed_success(
-        &mut self,
+        self,
         message: IoBuf,
         retired: Option<RetiredH2Stream>,
     ) -> (bool, Option<ClientActivityGuard>) {
         let _receive_time = TIMELINE.scope(Step::ReadGrpcReceive);
         let _complete_time = TIMELINE.scope(Step::ReadComplete);
-        let context = &self.0.context;
+        // SAFETY: the consumed receiver exclusively owns unary access. Take
+        // the context before storing the exchange in its result to avoid a cycle.
+        let context = unsafe { &mut *self.0.context.get() }.take().unwrap();
         let sample = context.sample();
         let start = sample.start();
+        let retired = RetiredUnaryExchange { _stream: retired, _exchange: self.0 };
         let completed = context.complete_packed_success(message, retired);
         sample.record_elapsed(ProfileStage::ClientCompleteContext, start);
         completed
@@ -889,7 +903,7 @@ impl UnaryReceiver {
         let GrpcExchangeState::Unary(state) = (unsafe { &mut *exchange.state.get() }) else {
             return H2StreamDisposition::Cancel;
         };
-        if !exchange.context.is_active() {
+        if !exchange.context().is_active() {
             drop(state.deferred.take());
             return H2StreamDisposition::Cancel;
         }
@@ -932,7 +946,7 @@ impl UnaryReceiver {
             pending.initial = Some(block);
             state.response_headers_seen = true;
         }
-        if !exchange.context.is_active() {
+        if !exchange.context().is_active() {
             drop(state.deferred.take());
             return H2StreamDisposition::Cancel;
         }
@@ -984,7 +998,7 @@ impl UnaryReceiver {
     #[cfg(test)]
     pub(crate) fn for_test_with_token() -> (Self, crate::transport::inflight::CallToken) {
         let exchange = tests::test_exchange();
-        let token = crate::transport::inflight::CallToken::new(exchange.context.clone());
+        let token = crate::transport::inflight::CallToken::new(exchange.context().clone());
         (Self(exchange), token)
     }
 }
@@ -1021,11 +1035,12 @@ impl GrpcUnaryExchange {
             call.fail(status);
             return;
         }
-        let sample = self.context.sample();
+        let context = self.context();
+        let sample = context.sample();
         let complete_start = sample.start();
         match result {
             Ok(output) => {
-                self.context.complete_with_headers(
+                context.complete_with_headers(
                     output.payload,
                     None,
                     output.metadata,
@@ -1034,7 +1049,7 @@ impl GrpcUnaryExchange {
                 );
             }
             Err(status) => {
-                let _ = self.context.complete_from_protocol(
+                let _ = context.complete_from_protocol(
                     IoBuf::new(),
                     Some(status),
                     crate::MetadataMap::new(),
@@ -1882,11 +1897,41 @@ mod tests {
                 next: AtomicU64::new(UNCONNECTED_ID),
                 #[cfg(feature = "profile")]
                 submitted_at: TIMELINE.now(),
-                context,
+                context: UnsafeCell::new(Some(context)),
                 cancel: OnceLock::new(),
                 state: UnsafeCell::new(GrpcExchangeState::Unary(GrpcUnaryState::new(1024))),
             })
             .unwrap()
+    }
+
+    #[test]
+    fn packed_completion_releases_the_exchange_with_or_without_a_waiter() {
+        use std::task::{Context, Poll, Waker};
+
+        use crate::transport::inflight::CallToken;
+
+        for waiting in [false, true] {
+            let exchange = test_exchange();
+            let exchange_id = exchange.id();
+            let context_id = exchange.context().id();
+            let token = waiting.then(|| CallToken::new(exchange.context().clone()));
+            let mut cx = Context::from_waker(Waker::noop());
+            if let Some(token) = &token {
+                assert!(token.poll(&mut cx).is_pending());
+            }
+
+            let receiver = UnaryReceiver(exchange);
+            assert!(receiver.receive_packed_success(IoBuf::new(), None).0);
+            if let Some(token) = token {
+                assert!(GrpcUnaryExchange::resource_pool().get(exchange_id).is_some());
+                let Poll::Ready(output) = token.poll(&mut cx) else {
+                    panic!("packed response must be ready");
+                };
+                drop(output);
+            }
+            assert!(GrpcUnaryExchange::resource_pool().get(exchange_id).is_none());
+            assert!(CallContext::resource_pool().get(context_id).is_none());
+        }
     }
 
     #[test]
@@ -1898,7 +1943,7 @@ mod tests {
 
         for waiting in [false, true] {
             let exchange = test_exchange();
-            let token = CallToken::new(exchange.context.clone());
+            let token = CallToken::new(exchange.context().clone());
             let mut receiver = UnaryReceiver(exchange);
             let mut cx = Context::from_waker(Waker::noop());
             if waiting {

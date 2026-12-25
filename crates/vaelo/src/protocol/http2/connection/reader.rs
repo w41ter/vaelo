@@ -1026,7 +1026,7 @@ impl H2Reader {
         {
             return false;
         }
-        let (shared, mut receiver) = if let hashbrown::hash_map::Entry::Occupied(mut entry) =
+        let (shared, receiver) = if let hashbrown::hash_map::Entry::Occupied(mut entry) =
             self.packed_receivers.entry(id)
         {
             if bytes > self.stream_window_size as usize

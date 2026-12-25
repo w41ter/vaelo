@@ -7,8 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::client::recycler::ClientActivityGuard;
 use crate::foundation::intrusive_forward_list::IntrusiveForwardListLink;
-use crate::protocol::grpc::client::DeferredResponseHeaders;
-use crate::protocol::http2::connection::RetiredH2Stream;
+use crate::protocol::grpc::client::{DeferredResponseHeaders, RetiredUnaryExchange};
 use crate::runtime::profile::Sample;
 use crate::runtime::rpc_variables::RpcCallGuard;
 use crate::{IoBuf, MetadataMap, Resource, ResourceId, StaticResource, Status, StatusCode};
@@ -32,7 +31,7 @@ pub(crate) struct CallOutput {
     #[cfg(feature = "profile")]
     pub(crate) h2_trace_id: Option<u32>,
     deferred_headers: Option<DeferredResponseHeaders>,
-    _retired_h2: Option<RetiredH2Stream>,
+    _retired_unary: Option<RetiredUnaryExchange>,
 }
 
 impl CallOutput {
@@ -83,7 +82,7 @@ enum CallCompletion {
     Full(CallOutput),
     Packed {
         payload: IoBuf,
-        retired: Option<RetiredH2Stream>,
+        retired: RetiredUnaryExchange,
         latency: Duration,
         #[cfg(feature = "profile")]
         h2_trace_id: Option<u32>,
@@ -111,7 +110,7 @@ impl CallCompletion {
                 #[cfg(feature = "profile")]
                 h2_trace_id,
                 deferred_headers: None,
-                _retired_h2: retired,
+                _retired_unary: Some(retired),
             },
         }
     }
@@ -253,7 +252,7 @@ impl CallContext {
     pub(crate) fn complete_packed_success(
         &self,
         payload: IoBuf,
-        retired: Option<RetiredH2Stream>,
+        retired: RetiredUnaryExchange,
     ) -> (bool, Option<ClientActivityGuard>) {
         #[cfg(feature = "profile")]
         let trace_id;
@@ -333,7 +332,7 @@ impl CallContext {
                 #[cfg(feature = "profile")]
                 h2_trace_id: trace_id,
                 deferred_headers: headers.deferred,
-                _retired_h2: None,
+                _retired_unary: None,
             }));
             self.state.store(COMPLETED, Ordering::Release);
             (
