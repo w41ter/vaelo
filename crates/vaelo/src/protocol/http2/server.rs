@@ -143,6 +143,18 @@ impl ServerSession {
         let remote_addr = *self.connection.remote_addr();
         let trace_id = request.trace_id();
         timeline.point(trace_id, "handler_published");
+        if request.is_packed() {
+            spawn_service(
+                crate::protocol::grpc::server::PackedUnaryTask::new(
+                    self.context.services.clone(),
+                    request,
+                    remote_addr,
+                    self.context.grpc_options,
+                ),
+                remote_addr,
+            );
+            return;
+        }
         let session = self.clone();
         spawn_service(
             async move {

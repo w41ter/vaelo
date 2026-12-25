@@ -317,6 +317,10 @@ impl PendingRequest {
 }
 
 impl ReadyRequest {
+    pub(crate) fn is_packed(&self) -> bool {
+        matches!(self.stream, ReadyStream::Packed(_))
+    }
+
     pub(crate) fn from_packed(
         stream: H2Stream,
         headers: HeaderBlock,
@@ -410,7 +414,7 @@ pub(crate) async fn handle_grpc_request(
         };
         Ok(call)
     };
-    handle_call(send, prepare_call, kind, deadline, cancellation, config).await
+    handle_call(send, prepare_call, None, kind, deadline, cancellation, config).await
 }
 
 fn prepare_unary_request(request: ReadyRequest) -> Result<PreparedUnaryRequest, Status> {
@@ -452,59 +456,197 @@ pub(crate) fn handle_unary_request(
 ) -> impl Future<Output = Result<(), Status>> + Send + '_ {
     // The service task calls this on its first poll. Release the header
     // storage before constructing the future that can suspend in the handler.
-    let request = prepare_unary_request(request);
-    async move {
-        let PreparedUnaryRequest { mut send, method, context, metadata, message } = request?;
-        let UnaryRequestContext { deadline, cancellation } = context;
-        let message = match message {
-            Ok(message) => message,
-            Err(status) => {
-                if cancellation.is_cancelled() {
-                    return Ok(());
-                }
-                if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
-                    return send_deadline_exceeded(&mut send);
-                }
-                send_response(&mut send, ServerResponse::failed(status), config.limits)
-                    .finish()
-                    .await?;
-                // Let the writer take the error headers before endpoint cleanup can
-                // reset an unfinished request body.
-                return poll_fn(|cx| send.poll_flush(cx))
-                    .await
-                    .map_err(|_| Status::unavailable("failed to send gRPC error response"));
+    handle_prepared_unary_request(services, prepare_unary_request(request), remote_addr, config)
+}
+
+async fn handle_prepared_unary_request(
+    services: &ServiceRegistry,
+    request: Result<PreparedUnaryRequest, Status>,
+    remote_addr: SocketAddr,
+    config: GrpcServerOptions,
+) -> Result<(), Status> {
+    let PreparedUnaryRequest { mut send, method, context, metadata, message } = request?;
+    let UnaryRequestContext { deadline, cancellation } = context;
+    let message = match message {
+        Ok(message) => message,
+        Err(status) => {
+            if cancellation.is_cancelled() {
+                return Ok(());
             }
+            if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                return send_deadline_exceeded(&mut send);
+            }
+            send_response(&mut send, ServerResponse::failed(status), config.limits)
+                .finish()
+                .await?;
+            // Let the writer take the error headers before endpoint cleanup can
+            // reset an unfinished request body.
+            return poll_fn(|cx| send.poll_flush(cx))
+                .await
+                .map_err(|_| Status::unavailable("failed to send gRPC error response"));
+        }
+    };
+    let handler_cancellation = cancellation.clone();
+    let prepare_call = async move {
+        let context = grpc_context(remote_addr, deadline, handler_cancellation, metadata);
+        Ok(services.start_resolved(method, context, message))
+    };
+    handle_call(send, prepare_call, None, MethodKind::Unary, deadline, cancellation, config).await
+}
+
+pub(crate) struct PackedUnaryTask {
+    state: PackedTaskState,
+    remote_addr: SocketAddr,
+    config: GrpcServerOptions,
+}
+
+enum PackedTaskState {
+    Request(ServiceRegistry, ReadyRequest),
+    Pending(Pin<Box<dyn Future<Output = Result<(), Status>> + Send>>),
+    Done,
+}
+
+impl PackedUnaryTask {
+    pub(crate) fn new(
+        services: ServiceRegistry,
+        request: ReadyRequest,
+        remote_addr: SocketAddr,
+        config: GrpcServerOptions,
+    ) -> Self {
+        Self { state: PackedTaskState::Request(services, request), remote_addr, config }
+    }
+
+    fn complete(&self, result: Result<(), Status>) -> Poll<()> {
+        if let Err(error) = result {
+            let remote = self.remote_addr;
+            log::warn!("HTTP/2 gRPC stream failed: remote={remote}, error={error}");
+        }
+        Poll::Ready(())
+    }
+
+    fn poll_slow(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut future: Pin<Box<dyn Future<Output = Result<(), Status>> + Send>>,
+    ) -> Poll<()> {
+        match future.as_mut().poll(cx) {
+            Poll::Ready(result) => self.complete(result),
+            Poll::Pending => {
+                self.state = PackedTaskState::Pending(future);
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl Future for PackedUnaryTask {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let task = self.get_mut();
+        let (services, request) = match std::mem::replace(&mut task.state, PackedTaskState::Done) {
+            PackedTaskState::Request(services, request) => (services, request),
+            PackedTaskState::Pending(future) => return task.poll_slow(cx, future),
+            PackedTaskState::Done => unreachable!("completed unary service task polled again"),
         };
-        let handler_cancellation = cancellation.clone();
-        let prepare_call = async move {
-            let context = grpc_context(remote_addr, deadline, handler_cancellation, metadata);
-            Ok(services.start_resolved(method, context, message))
+        let remote = task.remote_addr;
+        let config = task.config;
+        let trace_id = request.trace_id();
+        TIMELINE.point(trace_id, "handler_started");
+        let prepared = prepare_unary_request(request);
+        let Ok(PreparedUnaryRequest { mut send, method, context, metadata, message: Ok(message) }) =
+            prepared
+        else {
+            return task.poll_slow(
+                cx,
+                Box::pin(async move {
+                    handle_prepared_unary_request(&services, prepared, remote, config).await
+                }),
+            );
         };
-        handle_call(send, prepare_call, MethodKind::Unary, deadline, cancellation, config).await
+        let UnaryRequestContext { cancellation, deadline } = context;
+        debug_assert!(deadline.is_none());
+        if cancellation.is_cancelled() {
+            return Poll::Ready(());
+        }
+        let execute = TIMELINE.scope(Step::ServiceExecute);
+        let context = grpc_context(remote, None, cancellation.clone(), metadata);
+        let mut call = services.start_resolved(method, context, message);
+        let reply = call.poll_reply(cx);
+        drop(execute);
+        let Poll::Ready(reply) = reply else {
+            // The method future is already pinned inside ServerCall. Its
+            // first poll registered this task's waker before we move the handle.
+            return task.poll_slow(
+                cx,
+                Box::pin(handle_call(
+                    send,
+                    std::future::pending(),
+                    Some(call),
+                    MethodKind::Unary,
+                    None,
+                    cancellation,
+                    config,
+                )),
+            );
+        };
+        drop(call);
+        TIMELINE.point(trace_id, "response_ready");
+        let response = match reply {
+            ServerReply::PackedGrpc(packed) => {
+                match check_response_size(packed.data_len, config.limits) {
+                    Ok(()) => return task.complete(send_packed_response(&mut send, packed)),
+                    Err(status) => ServerResponse::failed(status),
+                }
+            }
+            ServerReply::Response(response) => response,
+        };
+        task.poll_slow(
+            cx,
+            Box::pin(async move {
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => Ok(()),
+                    result = send_response(&mut send, response, config.limits).finish() => result,
+                }
+            }),
+        )
     }
 }
 
 async fn handle_call(
     mut send: H2SendStream,
     prepare_call: impl Future<Output = Result<ServerCall, Status>> + Send,
+    mut started: Option<ServerCall>,
     kind: MethodKind,
     deadline: Option<Instant>,
     cancellation: CancellationToken,
     config: GrpcServerOptions,
 ) -> Result<(), Status> {
     let trace_id = send.trace_id();
-    let mut started = None;
+    let mut already_polled = started.is_some();
     let work = async {
         let execute_time = TIMELINE.scope(Step::ServiceExecute);
-        let response = match prepare_call.await {
-            Ok(call) => {
-                let call = started.insert(call);
-                let response = poll_fn(|cx| call.poll_reply(cx)).await;
-                drop(started.take());
-                response
+        let response = if let Some(call) = &mut started {
+            poll_fn(|cx| {
+                if std::mem::take(&mut already_polled) {
+                    Poll::Pending
+                } else {
+                    call.poll_reply(cx)
+                }
+            })
+            .await
+        } else {
+            match prepare_call.await {
+                Ok(call) => {
+                    let call = started.insert(call);
+                    let response = poll_fn(|cx| call.poll_reply(cx)).await;
+                    response
+                }
+                Err(status) => ServerReply::Response(ServerResponse::failed(status)),
             }
-            Err(status) => ServerReply::Response(ServerResponse::failed(status)),
         };
+        drop(started.take());
         drop(execute_time);
         TIMELINE.point(trace_id, "response_ready");
         let response = match response {
@@ -513,10 +655,7 @@ async fn handle_call(
                 if let Err(status) = check_response_size(packed.data_len, config.limits) {
                     ServerResponse::failed(status)
                 } else {
-                    let _time = TIMELINE.scope(Step::WriteGrpcResponse);
-                    return send
-                        .send_direct(H2DirectSend::packed(packed))
-                        .map_err(|_| Status::unavailable("failed to send gRPC response"));
+                    return send_packed_response(&mut send, packed);
                 }
             }
         };
@@ -689,6 +828,12 @@ fn check_response_size(encoded_len: usize, config: GrpcOptions) -> Result<(), St
         )));
     }
     Ok(())
+}
+
+fn send_packed_response(send: &mut H2SendStream, packed: PackedUnary) -> Result<(), Status> {
+    let _time = TIMELINE.scope(Step::WriteGrpcResponse);
+    send.send_direct(H2DirectSend::packed(packed))
+        .map_err(|_| Status::unavailable("failed to send gRPC response"))
 }
 
 fn send_response<'a>(
