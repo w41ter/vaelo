@@ -15,16 +15,17 @@ use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Response};
+use http::{HeaderMap, Response};
 use tokio::net::TcpStream;
 
 use super::connection::{
-    ConnectionRole, H2Connection, H2RecvStream, H2SendStream, H2Stream, H2StreamCancel,
-    H2StreamHandoff, OpenStreamError, PendingOpen, ReceivedEvent, RecvStreamError,
+    ConnectionRole, H2Connection, H2RecvStream, H2Stream, H2StreamCancel, H2StreamHandoff,
+    OpenStreamError, PendingOpen, ReceivedEvent, RecvStreamError,
 };
-use super::hpack::{HeaderBlock, HeaderField, HeaderIndexing};
+use super::hpack::HeaderBlock;
+use super::message::Message;
 use crate::foundation::cow_hash_map::CowHashMap;
-use crate::http::{ErasedBody, Frame, Incoming, SizeHint};
+use crate::http::{BoxBody, Incoming, SizeHint};
 use crate::runtime::TimeScheduler;
 use crate::transport::connection::ConnectionKey;
 use crate::transport::inflight::{CallContext, CallToken};
@@ -59,7 +60,7 @@ pub(crate) struct Http2ClientSession {
 
 pub(crate) enum RequestBody {
     Buffered(Option<IoBuf>),
-    Streaming(Pin<Box<dyn ErasedBody + Send>>),
+    Streaming(BoxBody),
 }
 
 pub(crate) struct Http2Call {
@@ -550,7 +551,10 @@ impl Http2Open {
             drop(stream);
             return;
         }
-        let request = self.inner.lock().unwrap().request.take();
+        let (request, remote) = {
+            let mut inner = self.inner.lock().unwrap();
+            (inner.request.take(), inner.remote)
+        };
         let Some((parts, body)) = request else {
             drop(stream);
             return;
@@ -567,34 +571,32 @@ impl Http2Open {
             }
             return;
         }
-        let result =
-            encode_request_headers(&parts, self.inner.lock().unwrap().remote).and_then(|headers| {
-                match body {
-                    RequestBody::Buffered(body) => {
-                        let payload = body.unwrap_or_default();
-                        if payload.is_empty() {
-                            send.send_headers(headers, true).map_err(|_| {
-                                Error::Channel("failed to publish empty HTTP/2 request".into())
-                            })
-                        } else {
-                            send.send_complete_one(headers, payload).map_err(|error| {
-                                Error::Channel(
-                                    format!("failed to publish HTTP/2 request: {error:?}").into(),
-                                )
-                            })
-                        }
-                    }
-                    RequestBody::Streaming(body) => {
-                        let task_cancel = send.cancel_handle();
-                        tokio::spawn(async move {
-                            if drive_streaming_request(send, headers, body).await.is_err() {
-                                task_cancel.cancel();
-                            }
-                        });
-                        Ok(())
-                    }
+        let headers = encode_request_headers(&parts, remote);
+        let result = match body {
+            RequestBody::Buffered(body) => {
+                let payload = body.unwrap_or_default();
+                if payload.is_empty() {
+                    send.send_headers(headers, true).map_err(|_| {
+                        Error::Channel("failed to publish empty HTTP/2 request".into())
+                    })
+                } else {
+                    send.send_complete_one(headers, payload).map_err(|error| {
+                        Error::Channel(
+                            format!("failed to publish HTTP/2 request: {error:?}").into(),
+                        )
+                    })
                 }
-            });
+            }
+            RequestBody::Streaming(body) => {
+                let task_cancel = send.cancel_handle();
+                tokio::spawn(async move {
+                    if Message::Request.stream(&mut send, headers, body).await.is_err() {
+                        task_cancel.cancel();
+                    }
+                });
+                Ok(())
+            }
+        };
         match result {
             Ok(()) => {
                 self.complete(Ok(Http2Opened { recv, cancel, context: self.context.clone() }))
@@ -801,11 +803,8 @@ fn error_status(error: &Error) -> Option<String> {
     Some(error.to_string())
 }
 
-fn encode_request_headers(
-    parts: &http::request::Parts,
-    remote: SocketAddr,
-) -> crate::Result<HeaderBlock> {
-    let mut block = HeaderBlock::new();
+fn encode_request_headers(parts: &http::request::Parts, remote: SocketAddr) -> HeaderBlock {
+    let mut block = Message::Request.fields(&parts.headers);
     block.pseudo.method = Some(Bytes::copy_from_slice(parts.method.as_str().as_bytes()));
     block.pseudo.scheme = Some(Bytes::from_static(b"http"));
     block.pseudo.path = Some(Bytes::copy_from_slice(
@@ -824,40 +823,7 @@ fn encode_request_headers(
         })
         .unwrap_or_else(|| remote.to_string());
     block.pseudo.authority = Some(Bytes::from(authority));
-    append_headers(&mut block, &parts.headers)?;
-    Ok(block)
-}
-
-fn encode_trailers(headers: HeaderMap) -> crate::Result<HeaderBlock> {
-    let mut block = HeaderBlock::new();
-    append_headers(&mut block, &headers)?;
-    Ok(block)
-}
-
-fn append_headers(block: &mut HeaderBlock, headers: &HeaderMap) -> crate::Result<()> {
-    for (name, value) in headers {
-        if matches!(
-            name.as_str(),
-            "connection"
-                | "proxy-connection"
-                | "keep-alive"
-                | "transfer-encoding"
-                | "upgrade"
-                | "host"
-        ) {
-            continue;
-        }
-        block.push(HeaderField {
-            name: Bytes::copy_from_slice(name.as_str().as_bytes()),
-            value: Bytes::copy_from_slice(value.as_bytes()),
-            indexing: if matches!(name.as_str(), "authorization" | "cookie") {
-                HeaderIndexing::NeverIndexed
-            } else {
-                HeaderIndexing::WithoutIndexing
-            },
-        });
-    }
-    Ok(())
+    block
 }
 
 fn decode_response_headers(
@@ -868,56 +834,12 @@ fn decode_response_headers(
         .status
         .and_then(|status| http::StatusCode::from_u16(status).ok())
         .ok_or_else(|| Error::Protocol("HTTP/2 response is missing :status".into()))?;
-    let mut headers = HeaderMap::new();
-    for field in block.fields() {
-        let name = HeaderName::from_bytes(field.name.as_ref())
-            .map_err(|_| Error::Protocol("invalid HTTP/2 response header name".into()))?;
-        let value = HeaderValue::from_bytes(field.value.as_ref())
-            .map_err(|_| Error::Protocol("invalid HTTP/2 response header value".into()))?;
-        headers.append(name, value);
-    }
-    let hint = headers
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse().ok())
-        .map_or_else(SizeHint::unknown, SizeHint::exact);
+    let (headers, hint) = Message::Response.decode(&block)?;
     Ok((status, headers, hint))
 }
 
 fn recv_error(error: RecvStreamError) -> Error {
     Error::Channel(format!("HTTP/2 response stream failed: {error:?}").into())
-}
-
-async fn drive_streaming_request(
-    mut send: H2SendStream,
-    headers: HeaderBlock,
-    mut body: Pin<Box<dyn ErasedBody + Send>>,
-) -> crate::Result<()> {
-    let mut headers = Some(headers.into());
-    std::future::poll_fn(|cx| send.poll_send_headers(cx, &mut headers, false))
-        .await
-        .map_err(|_| Error::Channel("failed to send HTTP/2 request headers".into()))?;
-    while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
-        match frame.map_err(|error| Error::Encode(error.to_string().into()))? {
-            Frame::Data(data) => {
-                let mut data = Some(data);
-                std::future::poll_fn(|cx| send.poll_send_data(cx, &mut data, false))
-                    .await
-                    .map_err(|_| Error::Channel("failed to send HTTP/2 request body".into()))?;
-            }
-            Frame::Trailers(trailers) => {
-                let mut trailers = Some(encode_trailers(trailers)?.into());
-                std::future::poll_fn(|cx| send.poll_send_headers(cx, &mut trailers, true))
-                    .await
-                    .map_err(|_| Error::Channel("failed to send HTTP/2 request trailers".into()))?;
-                return Ok(());
-            }
-        }
-    }
-    let mut end = Some(IoBuf::new());
-    std::future::poll_fn(|cx| send.poll_send_data(cx, &mut end, true))
-        .await
-        .map_err(|_| Error::Channel("failed to finish HTTP/2 request body".into()))
 }
 
 fn h2_id(raw: u64) -> ResourceId<H2Connection> {

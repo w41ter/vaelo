@@ -5,4 +5,4 @@
 mod iobuf;
 
 pub(crate) use iobuf::UnpublishedIoBuf;
-pub use iobuf::{IoBuf, IoBufBuilder, IoBufChunks, IoBufMut};
+pub use iobuf::{IoBuf, IoBufBuilder, IoBufChunks, IoBufCursor, IoBufMut};

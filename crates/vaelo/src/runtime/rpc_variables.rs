@@ -7,6 +7,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::runtime::variables::internal::{
+    expose_balance, expose_counter, expose_counter_per_second, expose_counter_window,
+    expose_latency, expose_latency_window, push_sanitized,
+};
 use crate::runtime::variables::{self, Balance, Counter, LatencyRecorder, VariableSnapshot};
 use crate::{MethodDescriptor, StatusCode};
 
@@ -45,27 +49,11 @@ impl RpcMethodVariables {
         expose_counter(format!("{prefix}_errors"), self.errors);
         expose_balance(format!("{prefix}_concurrency"), self.concurrency);
         expose_latency(format!("{prefix}_latency"), self.latency);
-        expose_counter_window(
-            format!("{prefix}_requests_window"),
-            self.requests,
-            variables::DEFAULT_WINDOW,
-        );
-        expose_counter_window(
-            format!("{prefix}_errors_window"),
-            self.errors,
-            variables::DEFAULT_WINDOW,
-        );
-        expose_counter_per_second(
-            format!("{prefix}_qps"),
-            self.requests,
-            variables::DEFAULT_WINDOW,
-        );
-        expose_counter_per_second(format!("{prefix}_eps"), self.errors, variables::DEFAULT_WINDOW);
-        expose_latency_window(
-            format!("{prefix}_latency_window"),
-            self.latency,
-            variables::DEFAULT_WINDOW,
-        );
+        expose_counter_window(format!("{prefix}_requests_window"), self.requests);
+        expose_counter_window(format!("{prefix}_errors_window"), self.errors);
+        expose_counter_per_second(format!("{prefix}_qps"), self.requests);
+        expose_counter_per_second(format!("{prefix}_eps"), self.errors);
+        expose_latency_window(format!("{prefix}_latency_window"), self.latency);
     }
 
     #[inline]
@@ -159,46 +147,14 @@ impl TransportVariables {
         expose_counter("transport_write_would_block", self.write_would_block);
         expose_counter("transport_write_zero", self.write_zero);
         expose_counter("transport_write_errors", self.write_errors);
-        expose_counter_per_second(
-            "transport_write_submitted_per_second",
-            self.write_submitted,
-            variables::DEFAULT_WINDOW,
-        );
-        expose_counter_window(
-            "transport_write_submitted_window",
-            self.write_submitted,
-            variables::DEFAULT_WINDOW,
-        );
-        expose_counter_per_second(
-            "transport_write_calls_per_second",
-            self.write_calls,
-            variables::DEFAULT_WINDOW,
-        );
-        expose_counter_window(
-            "transport_write_calls_window",
-            self.write_calls,
-            variables::DEFAULT_WINDOW,
-        );
-        expose_counter_per_second(
-            "transport_write_bytes_per_second",
-            self.write_bytes,
-            variables::DEFAULT_WINDOW,
-        );
-        expose_counter_window(
-            "transport_write_bytes_window",
-            self.write_bytes,
-            variables::DEFAULT_WINDOW,
-        );
-        expose_counter_per_second(
-            "transport_write_would_block_per_second",
-            self.write_would_block,
-            variables::DEFAULT_WINDOW,
-        );
-        expose_counter_per_second(
-            "transport_write_errors_per_second",
-            self.write_errors,
-            variables::DEFAULT_WINDOW,
-        );
+        expose_counter_per_second("transport_write_submitted_per_second", self.write_submitted);
+        expose_counter_window("transport_write_submitted_window", self.write_submitted);
+        expose_counter_per_second("transport_write_calls_per_second", self.write_calls);
+        expose_counter_window("transport_write_calls_window", self.write_calls);
+        expose_counter_per_second("transport_write_bytes_per_second", self.write_bytes);
+        expose_counter_window("transport_write_bytes_window", self.write_bytes);
+        expose_counter_per_second("transport_write_would_block_per_second", self.write_would_block);
+        expose_counter_per_second("transport_write_errors_per_second", self.write_errors);
     }
 
     #[inline]
@@ -278,42 +234,6 @@ fn method_variables(
         .clone()
 }
 
-fn expose_counter(name: impl Into<String>, counter: Counter) {
-    if let Err(error) = variables::expose_counter(name, counter) {
-        log::error!("failed to expose internal metric: {error}");
-    }
-}
-
-fn expose_balance(name: impl Into<String>, balance: Balance) {
-    if let Err(error) = variables::expose_balance(name, balance) {
-        log::error!("failed to expose internal metric: {error}");
-    }
-}
-
-fn expose_latency(name: impl Into<String>, latency: LatencyRecorder) {
-    if let Err(error) = variables::expose_latency(name, latency) {
-        log::error!("failed to expose internal metric: {error}");
-    }
-}
-
-fn expose_counter_per_second(name: impl Into<String>, counter: Counter, window: Duration) {
-    if let Err(error) = variables::expose_counter_per_second(name, counter, window) {
-        log::error!("failed to expose internal metric: {error}");
-    }
-}
-
-fn expose_counter_window(name: impl Into<String>, counter: Counter, window: Duration) {
-    if let Err(error) = variables::expose_counter_window(name, counter, window) {
-        log::error!("failed to expose internal metric: {error}");
-    }
-}
-
-fn expose_latency_window(name: impl Into<String>, latency: LatencyRecorder, window: Duration) {
-    if let Err(error) = variables::expose_latency_window(name, latency, window) {
-        log::error!("failed to expose internal metric: {error}");
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum RpcSide {
     Client,
@@ -337,7 +257,7 @@ struct MethodVariableKey {
 }
 
 fn variable_name(parts: &[&str]) -> String {
-    let mut name = String::new();
+    let mut name = String::with_capacity(parts.iter().map(|part| part.len() + 1).sum());
     for part in parts {
         if !name.is_empty() {
             name.push('_');
@@ -345,29 +265,6 @@ fn variable_name(parts: &[&str]) -> String {
         push_sanitized(&mut name, part);
     }
     name
-}
-
-fn push_sanitized(output: &mut String, input: &str) {
-    let mut previous_underscore = output.ends_with('_');
-    for byte in input.bytes() {
-        let normalized = match byte {
-            b'a'..=b'z' | b'0'..=b'9' => byte as char,
-            b'A'..=b'Z' => byte.to_ascii_lowercase() as char,
-            _ => '_',
-        };
-        if normalized == '_' {
-            if !previous_underscore {
-                output.push('_');
-                previous_underscore = true;
-            }
-        } else {
-            output.push(normalized);
-            previous_underscore = false;
-        }
-    }
-    if output.ends_with('_') {
-        output.pop();
-    }
 }
 
 #[cfg(test)]

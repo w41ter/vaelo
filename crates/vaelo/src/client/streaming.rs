@@ -70,9 +70,9 @@ impl RawStreaming {
         }
     }
 
-    fn trailers(&self) -> Option<&MetadataMap> {
-        match &self.inner {
-            RawStreamingInner::Client(receiver) => receiver.trailers(),
+    fn take_trailers(&mut self) -> Option<MetadataMap> {
+        match &mut self.inner {
+            RawStreamingInner::Client(receiver) => receiver.take_trailers(),
             RawStreamingInner::Server(_) => None,
         }
     }
@@ -82,7 +82,7 @@ impl<T, E> Unpin for Streaming<T, E> {}
 
 impl<T, E> Streaming<T, E> {
     /// Creates the receive side of an active transport stream.
-    pub(crate) fn active_with(
+    pub(crate) fn from_raw(
         receiver: RawStreaming,
         map_status: fn(Status) -> E,
         map_decode: fn(Error) -> E,
@@ -94,24 +94,12 @@ impl<T, E> Streaming<T, E> {
         }
     }
 
-    pub(crate) fn from_raw(
-        receiver: RawStreaming,
-        map_status: fn(Status) -> E,
-        map_decode: fn(Error) -> E,
-    ) -> Self {
-        Self::active_with(receiver, map_status, map_decode)
-    }
-
     /// Receives one message without requiring StreamExt.
     pub async fn message(&mut self) -> Result<Option<T>, E>
     where
         T: Decode + Default,
     {
-        match std::future::poll_fn(|context| Pin::new(&mut *self).poll_next(context)).await {
-            Some(Ok(message)) => Ok(Some(message)),
-            Some(Err(error)) => Err(error),
-            None => Ok(None),
-        }
+        std::future::poll_fn(|context| Pin::new(&mut *self).poll_next(context)).await.transpose()
     }
 
     /// Finishes the receive side and returns final trailing metadata.
@@ -158,8 +146,7 @@ where
                         ))
                     }
                     Poll::Ready(Ok(None)) => {
-                        this.trailers =
-                            Some(receiver.trailers().cloned().unwrap_or_else(MetadataMap::new));
+                        this.trailers = Some(receiver.take_trailers().unwrap_or_default());
                         this.state = StreamingState::Finished;
                         Poll::Ready(None)
                     }
@@ -316,19 +303,9 @@ impl<RequestMessage, ResponseMessage> ClientStreamingCall<RequestMessage, Respon
             )
             .into());
         }
-        let (send, recv) = super::grpc::start_streaming_owned(
-            &self.channel,
-            self.method,
-            self.request,
-            connection_tag,
-            None,
-        )?;
-        let mut send = send.expect("client-streaming call must have a request sender");
-        send.open().await?;
-        Ok(ClientStreaming {
-            sender: SendStream::active(send),
-            response: CallHandle::from_streaming(self.method, recv),
-        })
+        let (sender, recv) =
+            open_request_stream(&self.channel, self.method, self.request, connection_tag).await?;
+        Ok(ClientStreaming { sender, response: CallHandle::from_streaming(self.method, recv) })
     }
 }
 
@@ -377,20 +354,22 @@ impl<RequestMessage, ResponseMessage> BidiStreamingCall<RequestMessage, Response
             )
             .into());
         }
-        let (send, recv) = super::grpc::start_streaming_owned(
-            &self.channel,
-            self.method,
-            self.request,
-            connection_tag,
-            None,
-        )?;
-        let mut send = send.expect("bidirectional call must have a request sender");
-        send.open().await?;
-        Ok(BidiStreaming {
-            sender: SendStream::active(send),
-            response: StreamingCallHandle::active(recv),
-        })
+        let (sender, recv) =
+            open_request_stream(&self.channel, self.method, self.request, connection_tag).await?;
+        Ok(BidiStreaming { sender, response: StreamingCallHandle::active(recv) })
     }
+}
+
+async fn open_request_stream<T>(
+    channel: &RpcChannel,
+    method: &'static MethodDescriptor,
+    request: Request<()>,
+    tag: Option<ConnectionTag>,
+) -> Result<(SendStream<T>, GrpcClientRecvStream), Error> {
+    let (send, recv) = super::grpc::start_streaming_owned(channel, method, request, tag, None)?;
+    let mut send = send.expect("streaming request requires a sender");
+    send.open().await?;
+    Ok((SendStream::active(send), recv))
 }
 
 /// Writable request half of a client- or bidirectional-streaming RPC.
@@ -548,27 +527,21 @@ impl<RequestMessage, ResponseMessage> BidiStreaming<RequestMessage, ResponseMess
 
 /// Active server- or bidirectional-streaming call.
 pub struct StreamingCallHandle<T> {
-    state: StreamingHandleState,
+    state: Option<Result<GrpcClientRecvStream, Status>>,
     _message: PhantomData<fn() -> T>,
-}
-
-enum StreamingHandleState {
-    Active(GrpcClientRecvStream),
-    Failed(Option<Status>),
-    Finished,
 }
 
 impl<T> StreamingCallHandle<T> {
     fn active(recv: GrpcClientRecvStream) -> Self {
-        Self { state: StreamingHandleState::Active(recv), _message: PhantomData }
+        Self { state: Some(Ok(recv)), _message: PhantomData }
     }
 
     fn failed(status: Status) -> Self {
-        Self { state: StreamingHandleState::Failed(Some(status)), _message: PhantomData }
+        Self { state: Some(Err(status)), _message: PhantomData }
     }
 
     pub fn cancel(&self) {
-        if let StreamingHandleState::Active(recv) = &self.state {
+        if let Some(Ok(recv)) = &self.state {
             recv.cancel();
         }
     }
@@ -584,35 +557,23 @@ where
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        match &mut this.state {
-            StreamingHandleState::Active(recv) => {
-                let metadata = match recv.poll_response_headers(context) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Ok(metadata)) => metadata,
-                    Poll::Ready(Err(status)) => {
-                        this.state = StreamingHandleState::Finished;
-                        return Poll::Ready(Err(status.into()));
-                    }
-                };
-                let StreamingHandleState::Active(recv) =
-                    std::mem::replace(&mut this.state, StreamingHandleState::Finished)
-                else {
-                    unreachable!()
-                };
-                let mut response = Response::new(Streaming::active_with(
-                    RawStreaming::client(recv),
-                    Error::from,
-                    |error| error,
-                ));
-                *response.metadata_mut() = metadata;
-                Poll::Ready(Ok(response))
+        // Leave the receiver in place on Pending. Take it once for either
+        // terminal path, including a failure before stream admission.
+        let mut metadata = MetadataMap::new();
+        if let Some(Ok(recv)) = &mut this.state {
+            match std::task::ready!(recv.poll_response_headers(context)) {
+                Ok(headers) => metadata = headers,
+                Err(status) => this.state = Some(Err(status)),
             }
-            StreamingHandleState::Failed(status) => Poll::Ready(Err(status
-                .take()
-                .expect("streaming handle polled after completion")
-                .into())),
-            StreamingHandleState::Finished => panic!("streaming handle polled after completion"),
         }
+        let recv = this.state.take().expect("streaming handle polled after completion")?;
+        let mut response = Response::new(Streaming::from_raw(
+            RawStreaming::client(recv),
+            Error::from,
+            std::convert::identity,
+        ));
+        *response.metadata_mut() = metadata;
+        Poll::Ready(Ok(response))
     }
 }
 

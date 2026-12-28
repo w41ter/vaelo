@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::BTreeMap;
-use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Semaphore;
 
+use super::outbound::{BodyEncoder, Direction};
 use super::{BodyDecodeEvent, Http1Protocol};
 use crate::error::{Error, Result};
 use crate::server::ServerSessionContext;
@@ -257,57 +257,18 @@ impl ServerSession {
             return Ok(());
         };
 
-        let hint = body.as_ref().get_ref().size_hint();
-        let exact = (hint.upper() == Some(hint.lower())).then_some(hint.lower());
+        let exact = body.exact_length();
         let head = self.protocol.encode_streaming_response_head(&mut response, exact, close);
         TcpConnection::write_frame(self.connection.clone(), head, false).await?;
-        let mut remaining = exact;
-        let mut trailers = None;
-        while let Some(frame) = poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
-            match frame.map_err(|error| {
-                crate::Status::new(crate::StatusCode::Internal, error.to_string())
-            })? {
-                crate::http::Frame::Data(data) if data.is_empty() => {}
-                crate::http::Frame::Data(data) => {
-                    if let Some(left) = &mut remaining {
-                        let length = data.len() as u64;
-                        if length > *left {
-                            return Err(crate::Status::new(
-                                crate::StatusCode::Internal,
-                                "HTTP response body exceeds Content-Length",
-                            ));
-                        }
-                        *left -= length;
-                        TcpConnection::write_frame(self.connection.clone(), data, false).await?;
-                    } else {
-                        let frame = self.protocol.encode_chunk(data);
-                        TcpConnection::write_frame(self.connection.clone(), frame, false).await?;
-                    }
-                }
-                crate::http::Frame::Trailers(value) => {
-                    if exact.is_some() {
-                        return Err(crate::Status::new(
-                            crate::StatusCode::Internal,
-                            "HTTP trailers require chunked transfer encoding",
-                        ));
-                    }
-                    trailers = Some(value);
-                }
+        let mut encoder = BodyEncoder::new(exact, Direction::Response);
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|error| crate::Status::internal(error.to_string()))?;
+            if let Some(data) = encoder.encode(frame)? {
+                TcpConnection::write_frame(self.connection.clone(), data, false).await?;
             }
         }
-        if remaining.is_some_and(|remaining| remaining != 0) {
-            return Err(crate::Status::new(
-                crate::StatusCode::Internal,
-                "HTTP response body ended before Content-Length",
-            ));
-        }
-        if exact.is_none() {
-            TcpConnection::write_frame(
-                self.connection.clone(),
-                self.protocol.encode_last_chunk(trailers),
-                close,
-            )
-            .await?;
+        if let Some(last) = encoder.finish()? {
+            TcpConnection::write_frame(self.connection.clone(), last, close).await?;
         } else if close {
             self.connection.close();
         }

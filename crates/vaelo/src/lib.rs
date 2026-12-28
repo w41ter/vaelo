@@ -33,7 +33,7 @@ pub mod runtime;
 mod server;
 mod transport;
 
-pub use buffer::{IoBuf, IoBufBuilder, IoBufChunks, IoBufMut};
+pub use buffer::{IoBuf, IoBufBuilder, IoBufChunks, IoBufCursor, IoBufMut};
 #[doc(hidden)]
 pub use client::RawStreaming;
 pub use client::{

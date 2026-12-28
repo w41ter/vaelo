@@ -69,13 +69,19 @@ impl ServerResponse {
         }
     }
 
+    pub(super) fn with_metadata(
+        mut self,
+        attachment: IoBuf,
+        metadata: MetadataMap,
+        trailers: MetadataMap,
+    ) -> Self {
+        self.attachment = attachment;
+        self.metadata = metadata;
+        self.trailing_metadata = trailers;
+        self
+    }
+
     pub fn failed(status: Status) -> Self {
-        Self {
-            body: ServerResponseBody::unary(IoBuf::new()),
-            attachment: IoBuf::new(),
-            status: Some(status),
-            metadata: MetadataMap::new(),
-            trailing_metadata: MetadataMap::new(),
-        }
+        Self { status: Some(status), ..Self::success(IoBuf::new()) }
     }
 }

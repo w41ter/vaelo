@@ -10,7 +10,6 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use http::{HeaderMap, Method, StatusCode as HttpStatusCode};
 
@@ -35,7 +34,7 @@ pub struct HttpResponse {
     pub status: HttpStatusCode,
     pub headers: HeaderMap,
     pub body: IoBuf,
-    pub(crate) streaming: Option<Pin<Box<dyn ErasedResponseBody + Send>>>,
+    pub(crate) streaming: Option<crate::http::BoxBody>,
 }
 
 impl HttpResponse {
@@ -55,41 +54,8 @@ impl HttpResponse {
             status,
             headers,
             body: IoBuf::new(),
-            streaming: Some(Box::pin(ResponseBodyAdapter(body))),
+            streaming: Some(crate::http::BoxBody::new(body)),
         }
-    }
-}
-
-pub(crate) trait ErasedResponseBody {
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-    ) -> Poll<Option<Result<crate::http::Frame, crate::http::Error>>>;
-    fn size_hint(&self) -> crate::http::SizeHint;
-}
-
-struct ResponseBodyAdapter<B>(B);
-
-impl<B> ErasedResponseBody for ResponseBodyAdapter<B>
-where
-    B: crate::http::Body,
-{
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-    ) -> Poll<Option<Result<crate::http::Frame, crate::http::Error>>> {
-        // SAFETY: the adapter and its body are pinned together and never moved.
-        let body = unsafe { self.map_unchecked_mut(|adapter| &mut adapter.0) };
-        match body.poll_frame(context) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error.into()))),
-        }
-    }
-
-    fn size_hint(&self) -> crate::http::SizeHint {
-        self.0.size_hint()
     }
 }
 

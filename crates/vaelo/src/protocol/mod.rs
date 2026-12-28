@@ -47,6 +47,22 @@ pub(crate) struct ResponseEncodeContext<'a> {
     pub status: Option<&'a Status>,
 }
 
+/// Match a protocol signature incrementally without joining input blocks.
+fn probe_signature(input: &IoBuf, signature: &[u8]) -> ProbeResult {
+    let mut remaining = signature;
+    for chunk in input.chunks() {
+        let n = chunk.len().min(remaining.len());
+        if chunk[..n] != remaining[..n] {
+            return ProbeResult::NoMatch;
+        }
+        remaining = &remaining[n..];
+        if remaining.is_empty() {
+            return ProbeResult::Match;
+        }
+    }
+    ProbeResult::NeedMoreData
+}
+
 pub(crate) trait ProtocolProbe: Send + Sync + 'static {
     fn probe(&self, input: &IoBuf) -> ProbeResult;
 }

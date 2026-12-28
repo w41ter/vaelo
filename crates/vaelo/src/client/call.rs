@@ -35,24 +35,26 @@ enum RpcCallState {
 /// allocation-free. The relative timeout is deliberately converted to an
 /// absolute deadline only when `start` is called.
 pub(crate) struct CallOptions {
-    timeout: Option<Duration>,
-    deadline: Option<Instant>,
+    deadline: Option<CallDeadline>,
     connection_tag: Option<ConnectionTag>,
+}
+
+enum CallDeadline {
+    Relative(Duration),
+    Absolute(Instant),
 }
 
 impl CallOptions {
     pub(crate) const fn new() -> Self {
-        Self { timeout: None, deadline: None, connection_tag: None }
+        Self { deadline: None, connection_tag: None }
     }
 
     pub(crate) fn set_timeout(&mut self, timeout: Duration) {
-        self.timeout = Some(timeout);
-        self.deadline = None;
+        self.deadline = Some(CallDeadline::Relative(timeout));
     }
 
     pub(crate) fn set_deadline(&mut self, deadline: Instant) {
-        self.deadline = Some(deadline);
-        self.timeout = None;
+        self.deadline = Some(CallDeadline::Absolute(deadline));
     }
 
     pub(crate) fn set_connection_tag(&mut self, tag: ConnectionTag) {
@@ -60,8 +62,10 @@ impl CallOptions {
     }
 
     pub(crate) fn apply<T>(self, request: &mut Request<T>) -> Option<ConnectionTag> {
-        request.options.deadline =
-            self.deadline.or_else(|| self.timeout.map(|timeout| Instant::now() + timeout));
+        request.options.deadline = self.deadline.map(|deadline| match deadline {
+            CallDeadline::Relative(timeout) => Instant::now() + timeout,
+            CallDeadline::Absolute(instant) => instant,
+        });
         self.connection_tag
     }
 }
@@ -340,8 +344,8 @@ impl<ResponseMessage: Decode + Default> Future for CallHandle<ResponseMessage> {
                             message.decode_from(payload)?;
                             let mut response = Response::new(message);
                             *response.metadata_mut() = metadata.take().unwrap_or_default();
-                            if let Some(trailers) = recv.trailers() {
-                                *response.trailers_mut() = trailers.clone();
+                            if let Some(trailers) = recv.take_trailers() {
+                                *response.trailers_mut() = trailers;
                             }
                             break Ok(response);
                         }

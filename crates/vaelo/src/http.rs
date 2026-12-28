@@ -306,7 +306,7 @@ where
             )),
             Err(body) => HttpCallHandle::active(self.client.runtime.send_streaming(
                 parts,
-                erase_body(body),
+                BoxBody::new(body),
                 deadline,
                 self.connection_tag,
             )),
@@ -339,45 +339,44 @@ enum HttpCallState {
     Finished,
 }
 
-pub(crate) trait ErasedBody {
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame, Error>>>;
-    fn size_hint(&self) -> SizeHint;
+/// A pinned streaming body with its producer's error mapped to the HTTP API.
+pub(crate) struct BoxBody(Pin<Box<dyn Body<Error = Error> + Send>>);
+
+pin_project_lite::pin_project! {
+    struct MapBodyError<B> {
+        #[pin]
+        inner: B,
+    }
 }
 
-struct ErasedBodyImpl<B>(B);
+impl<B: Body> Body for MapBodyError<B> {
+    type Error = Error;
 
-impl<B> ErasedBody for ErasedBodyImpl<B>
-where
-    B: Body,
-{
     fn poll_frame(
         self: Pin<&mut Self>,
-        context: &mut Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame, Error>>> {
-        // SAFETY: `ErasedBodyImpl` is pinned together with B and B is never
-        // moved again before it is dropped.
-        let body = unsafe { self.map_unchecked_mut(|this| &mut this.0) };
-        match body.poll_frame(context) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error.into()))),
-        }
+        self.project().inner.poll_frame(cx).map_err(Into::into)
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.0.size_hint()
+        self.inner.size_hint()
     }
 }
 
-fn erase_body<B>(body: B) -> Pin<Box<dyn ErasedBody + Send>>
-where
-    B: Body + Send + 'static,
-{
-    Box::pin(ErasedBodyImpl(body))
+impl BoxBody {
+    pub(crate) fn new<B: Body + Send + 'static>(body: B) -> Self {
+        Self(Box::pin(MapBodyError { inner: body }))
+    }
+
+    pub(crate) fn exact_length(&self) -> Option<u64> {
+        let hint = self.0.size_hint();
+        hint.upper().filter(|&upper| upper == hint.lower())
+    }
+
+    pub(crate) async fn frame(&mut self) -> Option<Result<Frame, Error>> {
+        std::future::poll_fn(|cx| self.0.as_mut().poll_frame(cx)).await
+    }
 }
 
 impl HttpCallHandle {
@@ -403,20 +402,12 @@ impl Future for HttpCallHandle {
     type Output = Result<Response<Incoming>, Error>;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        match &mut self.state {
-            HttpCallState::Active(call) => match Pin::new(call).poll(context) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Ok(response)) => {
-                    self.state = HttpCallState::Finished;
-                    Poll::Ready(Ok(response))
-                }
-                Poll::Ready(Err(error)) => {
-                    self.state = HttpCallState::Finished;
-                    Poll::Ready(Err(map_runtime_error(error)))
-                }
-            },
-            HttpCallState::Finished => panic!("HttpCallHandle polled after completion"),
-        }
+        let HttpCallState::Active(call) = &mut self.state else {
+            panic!("HttpCallHandle polled after completion");
+        };
+        let result = std::task::ready!(Pin::new(call).poll(context));
+        self.state = HttpCallState::Finished;
+        Poll::Ready(result.map_err(map_runtime_error))
     }
 }
 

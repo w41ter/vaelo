@@ -954,6 +954,8 @@ async fn check_large_messages_bidirectional(
         actual.push(message.payload);
     }
     assert_eq!(actual, expanded_payloads(&payload));
+    // Exercise request streaming too. A unary request uses a separate decoder.
+    check_tonic_client_streaming_client_to_vaelo_server(vaelo_address, payload).await?;
     println!("messages larger than the initial H2 window interoperate both directions: ok");
     Ok(())
 }

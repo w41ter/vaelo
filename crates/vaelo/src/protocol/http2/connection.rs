@@ -1533,32 +1533,29 @@ impl H2Connection {
         Ok(())
     }
 
-    fn handle_reset(core: &mut H2WriterCore, frame: Frame) -> Result<(), RecvStreamError> {
-        if frame.header.stream_id.is_connection() || frame.payload.len() != 4 {
+    fn control_value(frame: &Frame) -> Result<u32, RecvStreamError> {
+        if frame.payload.len() != 4 {
             return Err(RecvStreamError::ProtocolError);
         }
-        let mut bytes = [0_u8; 4];
-        let mut copied = 0;
-        for chunk in frame.payload.chunks() {
-            let count = (bytes.len() - copied).min(chunk.len());
-            bytes[copied..copied + count].copy_from_slice(&chunk[..count]);
-            copied += count;
-            if copied == bytes.len() {
-                break;
-            }
+        Ok(u32::from_be_bytes(frame.payload.peek().unwrap()))
+    }
+
+    // Late control frames for retired or skipped streams are harmless. A
+    // reference beyond the initiator's last opened stream is a protocol error.
+    fn check_retired_stream(core: &H2WriterCore, id: StreamId) -> Result<(), RecvStreamError> {
+        let local = id.is_client_initiated() == (core.role == ConnectionRole::Client);
+        let last_opened = if local { core.last_local_stream_id } else { core.last_peer_stream_id };
+        if id.as_u32() <= last_opened { Ok(()) } else { Err(RecvStreamError::ProtocolError) }
+    }
+
+    fn handle_reset(core: &mut H2WriterCore, frame: Frame) -> Result<(), RecvStreamError> {
+        if frame.header.stream_id.is_connection() {
+            return Err(RecvStreamError::ProtocolError);
         }
+        let error_code = Self::control_value(&frame)?;
         let Some(stream) = core.streams.get(&frame.header.stream_id) else {
-            let local = frame.header.stream_id.is_client_initiated()
-                == (core.role == ConnectionRole::Client);
-            let last_opened =
-                if local { core.last_local_stream_id } else { core.last_peer_stream_id };
-            return if frame.header.stream_id.as_u32() <= last_opened {
-                Ok(())
-            } else {
-                Err(RecvStreamError::ProtocolError)
-            };
+            return Self::check_retired_stream(core, frame.header.stream_id);
         };
-        let error_code = u32::from_be_bytes(bytes);
         // DATA/HEADERS carrying END_STREAM may already be queued for the
         // application when a peer sends RST_STREAM solely to stop the opposite
         // request direction.  The completed receive direction wins: clearing
@@ -1583,20 +1580,7 @@ impl H2Connection {
     }
 
     fn handle_window_update(core: &mut H2WriterCore, frame: Frame) -> Result<(), RecvStreamError> {
-        if frame.payload.len() != 4 {
-            return Err(RecvStreamError::ProtocolError);
-        }
-        let mut bytes = [0_u8; 4];
-        let mut copied = 0;
-        for chunk in frame.payload.chunks() {
-            let count = (bytes.len() - copied).min(chunk.len());
-            bytes[copied..copied + count].copy_from_slice(&chunk[..count]);
-            copied += count;
-            if copied == bytes.len() {
-                break;
-            }
-        }
-        let increment = i64::from(u32::from_be_bytes(bytes) & 0x7fff_ffff);
+        let increment = i64::from(Self::control_value(&frame)? & 0x7fff_ffff);
         if increment == 0 {
             return Err(RecvStreamError::ProtocolError);
         }
@@ -1616,15 +1600,7 @@ impl H2Connection {
             // RFC 9113 sections 5.1 and 6.9: late WINDOW_UPDATE on a closed
             // stream is permitted. Distinguish retired/skipped IDs from idle
             // IDs without retaining every closed stream in the map.
-            let local = frame.header.stream_id.is_client_initiated()
-                == (core.role == ConnectionRole::Client);
-            let last_opened =
-                if local { core.last_local_stream_id } else { core.last_peer_stream_id };
-            return if frame.header.stream_id.as_u32() <= last_opened {
-                Ok(())
-            } else {
-                Err(RecvStreamError::ProtocolError)
-            };
+            return Self::check_retired_stream(core, frame.header.stream_id);
         };
         let state = stream.state.load(Ordering::Acquire);
         if state & (STREAM_LOCAL_CLOSED | STREAM_FAILED) != 0 {

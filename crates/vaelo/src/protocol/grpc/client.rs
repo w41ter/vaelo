@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cell::{RefCell, UnsafeCell};
-use std::collections::VecDeque;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::Instant;
 
 use bytes::Bytes;
 use tokio::net::TcpStream;
 
 use super::framing::{MessageDirection, MessageStreamDecoder};
+use super::inbound::InboundMessages;
 use super::metadata::{
     append_metadata, decode_grpc_message, decode_status_details, metadata_from_headers,
 };
@@ -21,7 +21,7 @@ use super::{GrpcOptions, status_from_h2_reset};
 use crate::client::recycler::{ClientActivityGuard, ClientConnectionState};
 use crate::foundation::cow_hash_map::CowHashMap;
 use crate::protocol::http2::connection::{
-    ConnectionRole, FlowCredit, H2Connection, H2RecvStream, H2SendStream, H2Stream, H2StreamCancel,
+    ConnectionRole, H2Connection, H2RecvStream, H2SendStream, H2Stream, H2StreamCancel,
     H2StreamDisposition, H2StreamHandoff, H2UnaryOpen, H2UnaryRequest, OpenStreamError,
     PackedUnary, PendingOpen, ReceivedEvent, RecvStreamError, RetiredH2Stream, SendHeaders,
     SendStreamError,
@@ -196,16 +196,44 @@ pub(crate) struct GrpcStreamingCall {
     context: Resource<CallContext>,
     open: Mutex<GrpcStreamingOpen>,
     cancel: Mutex<Option<H2StreamCancel>>,
-    initial_headers: Mutex<Option<IoBuf>>,
-    initial_payload: Mutex<Option<IoBuf>>,
-    request_streaming: bool,
+    initial: Mutex<Option<InitialRequest>>,
+}
+
+struct InitialRequest {
+    headers: IoBuf,
+    payload: Option<IoBuf>,
 }
 
 struct GrpcStreamingOpen {
-    send: Option<Result<H2SendStream, Status>>,
-    recv: Option<Result<H2RecvStream, Status>>,
-    send_waker: Option<Waker>,
-    recv_waker: Option<Waker>,
+    send: OpeningHalf<H2SendStream>,
+    recv: OpeningHalf<H2RecvStream>,
+}
+
+/// Each half has one consumer. Publication and waker registration happen
+/// under the call's open lock. Wake the consumer only after unlocking.
+struct OpeningHalf<T> {
+    result: Option<Result<T, Status>>,
+    waker: Option<Waker>,
+}
+
+impl GrpcStreamingOpen {
+    fn take_wakers(&mut self) -> [Option<Waker>; 2] {
+        [self.send.waker.take(), self.recv.waker.take()]
+    }
+}
+
+impl<T> OpeningHalf<T> {
+    fn new() -> Self {
+        Self { result: None, waker: None }
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, Status>> {
+        if let Some(result) = self.result.take() {
+            return Poll::Ready(result);
+        }
+        crate::runtime::sched::register_waker(&mut self.waker, cx.waker());
+        Poll::Pending
+    }
 }
 
 pub(crate) struct GrpcClientSendStream {
@@ -218,10 +246,7 @@ pub(crate) struct GrpcClientSendStream {
 pub(crate) struct GrpcClientRecvStream {
     call: Resource<GrpcStreamingCall>,
     h2: Option<H2RecvStream>,
-    decoder: MessageStreamDecoder,
-    messages: VecDeque<IoBuf>,
-    credits: Vec<FlowCredit>,
-    release_credits_when_empty: bool,
+    messages: InboundMessages,
     response_headers_seen: bool,
     trailers: Option<crate::MetadataMap>,
     terminal: bool,
@@ -234,89 +259,76 @@ pub(crate) fn close_cached(key: &ConnectionKey) {
     GRPC_CONNECTIONS.remove(key);
 }
 
+pub(crate) struct GrpcTarget {
+    pub key: ConnectionKey,
+    pub short_connection: bool,
+    pub config: GrpcOptions,
+    pub http2_options: Http2Options,
+}
+
+impl GrpcTarget {
+    fn acquire(&self, context: &CallContext) -> Result<Resource<GrpcConnection>, Status> {
+        let (connection, activity) =
+            connection_for(self.key, self.short_connection, self.http2_options)?;
+        if let Some(activity) = activity {
+            context.set_connection_activity(activity);
+        }
+        Ok(connection)
+    }
+}
+
 pub(crate) fn submit_unary(
-    key: ConnectionKey,
-    short_connection: bool,
+    target: GrpcTarget,
     send: H2UnaryRequest,
-    config: GrpcOptions,
-    http2_options: Http2Options,
     context: Resource<CallContext>,
 ) -> Result<(), Status> {
     let lookup_time = TIMELINE.scope(Step::WriteConnectionLookup);
-    let (connection, activity) = connection_for(key, short_connection, http2_options)?;
+    let connection = target.acquire(&context)?;
     drop(lookup_time);
-    if let Some(activity) = activity {
-        context.set_connection_activity(activity);
-    }
     let alloc_time = TIMELINE.scope(Step::WriteExchangeAlloc);
-    let exchange = GrpcUnaryExchange::resource_pool()
-        .acquire_with_init(|| GrpcUnaryExchange {
-            next: AtomicU64::new(UNCONNECTED_ID),
-            #[cfg(feature = "profile")]
-            submitted_at: TIMELINE.now(),
-            context: UnsafeCell::new(Some(context)),
-            cancel: OnceLock::new(),
-            state: UnsafeCell::new(GrpcExchangeState::Opening {
-                max_message_size: config.max_decoding_message_size,
-                queued_request: None,
-            }),
-        })
-        .map_err(|_| Status::new(StatusCode::ResourceExhausted, "gRPC call resources exhausted"))?;
+    let exchange = GrpcUnaryExchange::allocate(context, || GrpcExchangeState::Opening {
+        max_message_size: target.config.max_decoding_message_size,
+        queued_request: None,
+    })?;
+
     drop(alloc_time);
     GrpcConnection::submit(connection, exchange, Some(send));
     Ok(())
 }
 
 pub(crate) fn submit_streaming(
-    key: ConnectionKey,
-    short_connection: bool,
+    target: GrpcTarget,
     method: &'static MethodDescriptor,
     options: RequestOptions,
-    config: GrpcOptions,
-    http2_options: Http2Options,
     context: Resource<CallContext>,
     initial_payload: Option<IoBuf>,
 ) -> Result<(Option<GrpcClientSendStream>, GrpcClientRecvStream), Status> {
-    let prefix = request_header_prefix(key.remote, method)?;
+    let prefix = request_header_prefix(target.key.remote, method)?;
     let headers = encode_request_headers(&prefix, &options)?;
-    let (connection, activity) = connection_for(key, short_connection, http2_options)?;
-    if let Some(activity) = activity {
-        context.set_connection_activity(activity);
-    }
+    let connection = target.acquire(&context)?;
+    let config = target.config;
+    let request_streaming = initial_payload.is_none();
     let call = GrpcStreamingCall::resource_pool()
         .acquire_with_init(|| GrpcStreamingCall {
             context: context.clone(),
             open: Mutex::new(GrpcStreamingOpen {
-                send: None,
-                recv: None,
-                send_waker: None,
-                recv_waker: None,
+                send: OpeningHalf::new(),
+                recv: OpeningHalf::new(),
             }),
             cancel: Mutex::new(None),
-            initial_headers: Mutex::new(Some(headers)),
-            request_streaming: initial_payload.is_none(),
-            initial_payload: Mutex::new(initial_payload),
+            initial: Mutex::new(Some(InitialRequest { headers, payload: initial_payload })),
         })
         .map_err(|_| {
             Status::new(StatusCode::ResourceExhausted, "gRPC streaming resources exhausted")
         })?;
     if !context.set_completion_notifier(call.id().as_u64(), GrpcStreamingCall::context_completed) {
-        return Err(context
-            .completed_status()
-            .unwrap_or_else(|| Status::new(StatusCode::Canceled, "gRPC streaming call canceled")));
+        return Err(context.completed_status().unwrap_or_else(stream_canceled));
     }
-    let exchange = GrpcUnaryExchange::resource_pool()
-        .acquire_with_init(|| GrpcUnaryExchange {
-            next: AtomicU64::new(UNCONNECTED_ID),
-            #[cfg(feature = "profile")]
-            submitted_at: TIMELINE.now(),
-            context: UnsafeCell::new(Some(context)),
-            cancel: OnceLock::new(),
-            state: UnsafeCell::new(GrpcExchangeState::Streaming(call.clone())),
-        })
-        .map_err(|_| Status::new(StatusCode::ResourceExhausted, "gRPC call resources exhausted"))?;
+    let exchange =
+        GrpcUnaryExchange::allocate(context, || GrpcExchangeState::Streaming(call.clone()))?;
+
     GrpcConnection::submit(connection, exchange, None);
-    let sender = call.request_streaming.then(|| GrpcClientSendStream {
+    let sender = request_streaming.then(|| GrpcClientSendStream {
         call: call.clone(),
         h2: None,
         finished: false,
@@ -327,13 +339,10 @@ pub(crate) fn submit_streaming(
         GrpcClientRecvStream {
             call,
             h2: None,
-            decoder: MessageStreamDecoder::new(
+            messages: InboundMessages::new(
                 config.max_decoding_message_size,
                 MessageDirection::Response,
             ),
-            messages: VecDeque::new(),
-            credits: Vec::new(),
-            release_credits_when_empty: false,
             response_headers_seen: false,
             trailers: None,
             terminal: false,
@@ -714,6 +723,25 @@ impl SubmitCursor {
 }
 
 impl GrpcUnaryExchange {
+    #[inline]
+    fn allocate(
+        context: Resource<CallContext>,
+        state: impl FnOnce() -> GrpcExchangeState,
+    ) -> Result<Resource<Self>, Status> {
+        Self::resource_pool()
+            .acquire_with_init(|| Self {
+                next: AtomicU64::new(UNCONNECTED_ID),
+                #[cfg(feature = "profile")]
+                submitted_at: TIMELINE.now(),
+                context: UnsafeCell::new(Some(context)),
+                cancel: OnceLock::new(),
+                state: UnsafeCell::new(state()),
+            })
+            .map_err(|_| {
+                Status::new(StatusCode::ResourceExhausted, "gRPC call resources exhausted")
+            })
+    }
+
     fn context(&self) -> &Resource<CallContext> {
         // SAFETY: only the submit owner, the unary receiver, or the streaming
         // handoff reads this field. The receiver takes it on packed completion.
@@ -919,7 +947,7 @@ impl UnaryReceiver {
         if trailers {
             return pseudo.status.is_none() && header_value(headers, b"grpc-status") == Some(b"0");
         }
-        pseudo.status == Some(200) && validate_grpc_content_type(headers).is_ok()
+        pseudo.status == Some(200) && has_grpc_content_type(headers)
     }
 
     pub(crate) fn receive_deferred(
@@ -1061,6 +1089,10 @@ impl GrpcUnaryExchange {
     }
 }
 
+fn stream_canceled() -> Status {
+    Status::new(StatusCode::Canceled, "gRPC streaming call canceled")
+}
+
 impl GrpcStreamingCall {
     fn opened(self: Resource<Self>, stream: H2Stream) {
         if !self.context.is_active() {
@@ -1068,7 +1100,7 @@ impl GrpcStreamingCall {
             return;
         }
         let (mut send, recv) = stream.split();
-        let Some(headers) = self.initial_headers.lock().unwrap().take() else {
+        let Some(InitialRequest { headers, payload }) = self.initial.lock().unwrap().take() else {
             drop(send);
             drop(recv);
             return;
@@ -1080,7 +1112,8 @@ impl GrpcStreamingCall {
             self.fail(Status::new(StatusCode::Unavailable, "failed to send gRPC request headers"));
             return;
         }
-        if let Some(payload) = self.initial_payload.lock().unwrap().take()
+        let request_streaming = payload.is_none();
+        if let Some(payload) = payload
             && send.send_data(payload, true).is_err()
         {
             self.fail(Status::new(StatusCode::Unavailable, "failed to send gRPC request message"));
@@ -1088,27 +1121,22 @@ impl GrpcStreamingCall {
         }
         let cancel = send.cancel_handle();
         *self.cancel.lock().unwrap() = Some(cancel);
-        let (send_waker, recv_waker) = {
+        let wakers = {
             let mut open = self.open.lock().unwrap();
-            if open.send.is_some() || open.recv.is_some() {
+            if open.send.result.is_some() || open.recv.result.is_some() {
                 drop(open);
-                if let Some(cancel) = self.cancel.lock().unwrap().take() {
-                    cancel.cancel();
-                }
+                self.cancel_transport();
                 return;
             }
-            if self.request_streaming {
-                open.send = Some(Ok(send));
+            if request_streaming {
+                open.send.result = Some(Ok(send));
             } else {
                 drop(send);
             }
-            open.recv = Some(Ok(recv));
-            (open.send_waker.take(), open.recv_waker.take())
+            open.recv.result = Some(Ok(recv));
+            open.take_wakers()
         };
-        if let Some(waker) = send_waker {
-            waker.wake();
-        }
-        if let Some(waker) = recv_waker {
+        for waker in wakers.into_iter().flatten() {
             waker.wake();
         }
     }
@@ -1117,60 +1145,39 @@ impl GrpcStreamingCall {
         let Some(call) = Self::resource_pool().get(resource_id_for::<Self>(token)) else {
             return;
         };
-        if let Some(cancel) = call.cancel.lock().unwrap().take() {
-            cancel.cancel();
-        }
-        let status = call
-            .context
-            .completed_status()
-            .unwrap_or_else(|| Status::new(StatusCode::Canceled, "gRPC streaming call canceled"));
+        call.cancel_transport();
+        let status = call.context.completed_status().unwrap_or_else(stream_canceled);
         call.publish_failure(status);
     }
 
     fn fail(&self, status: Status) {
         self.context.clear_completion_notifier();
         let _ = self.context.complete(IoBuf::new(), IoBuf::new(), Some(status.clone()));
-        if let Some(cancel) = self.cancel.lock().unwrap().take() {
-            cancel.cancel();
-        }
+        self.cancel_transport();
         self.publish_failure(status);
     }
 
+    fn cancel_transport(&self) {
+        let cancel = self.cancel.lock().unwrap().take();
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+        }
+    }
+
     fn publish_failure(&self, status: Status) {
-        let (send_waker, recv_waker) = {
+        let wakers = {
             let mut open = self.open.lock().unwrap();
-            if open.send.is_none() {
-                open.send = Some(Err(status.clone()));
+            if open.send.result.is_none() {
+                open.send.result = Some(Err(status.clone()));
             }
-            if open.recv.is_none() {
-                open.recv = Some(Err(status));
+            if open.recv.result.is_none() {
+                open.recv.result = Some(Err(status));
             }
-            (open.send_waker.take(), open.recv_waker.take())
+            open.take_wakers()
         };
-        if let Some(waker) = send_waker {
+        for waker in wakers.into_iter().flatten() {
             waker.wake();
         }
-        if let Some(waker) = recv_waker {
-            waker.wake();
-        }
-    }
-
-    fn poll_send(&self, context: &mut Context<'_>) -> Poll<Result<H2SendStream, Status>> {
-        let mut open = self.open.lock().unwrap();
-        if let Some(result) = open.send.take() {
-            return Poll::Ready(result);
-        }
-        crate::runtime::sched::register_waker(&mut open.send_waker, context.waker());
-        Poll::Pending
-    }
-
-    fn poll_recv(&self, context: &mut Context<'_>) -> Poll<Result<H2RecvStream, Status>> {
-        let mut open = self.open.lock().unwrap();
-        if let Some(result) = open.recv.take() {
-            return Poll::Ready(result);
-        }
-        crate::runtime::sched::register_waker(&mut open.recv_waker, context.waker());
-        Poll::Pending
     }
 
     fn complete_ok(&self) {
@@ -1180,11 +1187,7 @@ impl GrpcStreamingCall {
     }
 
     pub(crate) fn cancel(&self) {
-        let _ = self.context.complete(
-            IoBuf::new(),
-            IoBuf::new(),
-            Some(Status::new(StatusCode::Canceled, "gRPC streaming call canceled")),
-        );
+        let _ = self.context.complete(IoBuf::new(), IoBuf::new(), Some(stream_canceled()));
     }
 }
 
@@ -1193,18 +1196,11 @@ impl GrpcClientSendStream {
         self.max_encoding_message_size
     }
 
-    fn poll_open(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Status>> {
-        if self.h2.is_some() {
-            return Poll::Ready(Ok(()));
+    fn poll_open(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Status>> {
+        if self.h2.is_none() {
+            self.h2 = Some(ready!(self.call.open.lock().unwrap().send.poll(cx))?);
         }
-        match self.call.poll_send(context) {
-            Poll::Ready(Ok(send)) => {
-                self.h2 = Some(send);
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(status)) => Poll::Ready(Err(status)),
-            Poll::Pending => Poll::Pending,
-        }
+        Poll::Ready(Ok(()))
     }
 
     pub(crate) fn poll_send(
@@ -1212,22 +1208,18 @@ impl GrpcClientSendStream {
         context: &mut Context<'_>,
         payload: &mut Option<IoBuf>,
     ) -> Poll<Result<(), Status>> {
-        if self.finished {
-            return Poll::Ready(Err(Status::new(
-                StatusCode::FailedPrecondition,
-                "gRPC request stream is already finished",
-            )));
-        }
-        match self.poll_open(context) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(status)) => return Poll::Ready(Err(status)),
-            Poll::Pending => return Poll::Pending,
-        }
-        match self.h2.as_mut().unwrap().poll_send_data(context, payload, false) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(error)) => Poll::Ready(Err(send_stream_status(error))),
-            Poll::Pending => Poll::Pending,
-        }
+        self.ensure_writable()?;
+        self.poll_data(context, payload, false)
+    }
+
+    fn poll_data(
+        &mut self,
+        context: &mut Context<'_>,
+        payload: &mut Option<IoBuf>,
+        end: bool,
+    ) -> Poll<Result<(), Status>> {
+        ready!(self.poll_open(context))?;
+        self.h2.as_mut().unwrap().poll_send_data(context, payload, end).map_err(send_stream_status)
     }
 
     /// Waits until the H2 stream is established.
@@ -1235,15 +1227,20 @@ impl GrpcClientSendStream {
         std::future::poll_fn(|context| self.poll_open(context)).await
     }
 
-    /// Queues one message without waking the connection owner. Fails with
-    /// `ResourceExhausted` when the queue is full; flush and retry.
-    pub(crate) fn push(&mut self, payload: IoBuf) -> Result<(), Status> {
+    fn ensure_writable(&self) -> Result<(), Status> {
         if self.finished {
             return Err(Status::new(
                 StatusCode::FailedPrecondition,
                 "gRPC request stream is already finished",
             ));
         }
+        Ok(())
+    }
+
+    /// Queues one message without waking the connection owner. Fails with
+    /// `ResourceExhausted` when the queue is full; flush and retry.
+    pub(crate) fn push(&mut self, payload: IoBuf) -> Result<(), Status> {
+        self.ensure_writable()?;
         self.h2
             .as_mut()
             .expect("request stream is opened before it is handed out")
@@ -1252,16 +1249,8 @@ impl GrpcClientSendStream {
     }
 
     pub(crate) fn poll_flush(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Status>> {
-        match self.poll_open(context) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(status)) => return Poll::Ready(Err(status)),
-            Poll::Pending => return Poll::Pending,
-        }
-        match self.h2.as_mut().unwrap().poll_flush(context) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(error)) => Poll::Ready(Err(send_stream_status(error))),
-            Poll::Pending => Poll::Pending,
-        }
+        ready!(self.poll_open(context))?;
+        self.h2.as_mut().unwrap().poll_flush(context).map_err(send_stream_status)
     }
 
     pub(crate) fn poll_finish(
@@ -1272,19 +1261,9 @@ impl GrpcClientSendStream {
         if self.finished {
             return Poll::Ready(Ok(()));
         }
-        match self.poll_open(context) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(status)) => return Poll::Ready(Err(status)),
-            Poll::Pending => return Poll::Pending,
-        }
-        match self.h2.as_mut().unwrap().poll_send_data(context, payload, true) {
-            Poll::Ready(Ok(())) => {
-                self.finished = true;
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(send_stream_status(error))),
-            Poll::Pending => Poll::Pending,
-        }
+        ready!(self.poll_data(context, payload, true))?;
+        self.finished = true;
+        Poll::Ready(Ok(()))
     }
 
     pub(crate) fn cancel(&self) {
@@ -1301,29 +1280,18 @@ impl Drop for GrpcClientSendStream {
 }
 
 impl GrpcClientRecvStream {
-    fn poll_open(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Status>> {
-        if self.h2.is_some() {
-            return Poll::Ready(Ok(()));
+    fn poll_open(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Status>> {
+        if self.h2.is_none() {
+            self.h2 = Some(ready!(self.call.open.lock().unwrap().recv.poll(cx))?);
         }
-        match self.call.poll_recv(context) {
-            Poll::Ready(Ok(recv)) => {
-                self.h2 = Some(recv);
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(status)) => Poll::Ready(Err(status)),
-            Poll::Pending => Poll::Pending,
-        }
+        Poll::Ready(Ok(()))
     }
 
     pub(crate) fn poll_response_headers(
         &mut self,
         context: &mut Context<'_>,
     ) -> Poll<Result<crate::MetadataMap, Status>> {
-        match self.poll_open(context) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(status)) => return Poll::Ready(Err(status)),
-            Poll::Pending => return Poll::Pending,
-        }
+        ready!(self.poll_open(context))?;
         match std::pin::pin!(self.h2.as_mut().unwrap().recv()).poll(context) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(Err(recv_status(error))),
@@ -1342,27 +1310,14 @@ impl GrpcClientRecvStream {
                         "gRPC response started with trailers",
                     )));
                 }
-                if headers.pseudo.status != Some(200) {
-                    return Poll::Ready(Err(Status::new(
-                        StatusCode::Unavailable,
-                        format!("gRPC HTTP status {:?}", headers.pseudo.status),
-                    )));
-                }
-                validate_grpc_content_type(&headers)?;
+                validate_response_headers(&headers)?;
                 if end_stream {
                     let status = grpc_status_from_headers(&headers)?.ok_or_else(|| {
                         Status::new(StatusCode::Unknown, "gRPC response ended without grpc-status")
                     })?;
                     self.response_headers_seen = true;
-                    self.trailers = Some(status.metadata().clone());
-                    self.terminal = true;
-                    self.credits.clear();
-                    if status.code() == StatusCode::Ok {
-                        self.call.complete_ok();
-                        return Poll::Ready(Ok(crate::MetadataMap::new()));
-                    }
-                    self.call.fail(status.clone());
-                    return Poll::Ready(Err(status));
+                    self.complete_response(status)?;
+                    return Poll::Ready(Ok(crate::MetadataMap::new()));
                 }
                 self.response_headers_seen = true;
                 Poll::Ready(metadata_from_headers(&headers))
@@ -1374,20 +1329,19 @@ impl GrpcClientRecvStream {
         &mut self,
         context: &mut Context<'_>,
     ) -> Poll<Result<Option<IoBuf>, Status>> {
-        if let Some(message) = self.messages.pop_front() {
-            self.release_credits_if_possible();
-            return Poll::Ready(Ok(Some(message)));
-        }
-        if self.terminal {
-            return Poll::Ready(Ok(None));
-        }
-        if !self.response_headers_seen {
-            return Poll::Ready(Err(Status::new(
-                StatusCode::Internal,
-                "gRPC response metadata has not been consumed",
-            )));
-        }
         loop {
+            if let Some(message) = self.messages.pop() {
+                return Poll::Ready(Ok(Some(message)));
+            }
+            if self.terminal {
+                return Poll::Ready(Ok(None));
+            }
+            if !self.response_headers_seen {
+                return Poll::Ready(Err(Status::new(
+                    StatusCode::Internal,
+                    "gRPC response metadata has not been consumed",
+                )));
+            }
             match std::pin::pin!(self.h2.as_mut().unwrap().recv()).poll(context) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(recv_status(error))),
@@ -1398,27 +1352,13 @@ impl GrpcClientRecvStream {
                     )));
                 }
                 Poll::Ready(Ok(Some(ReceivedEvent::Data(data)))) => {
-                    let (payload, end_stream, credit) = data.into_parts_with_credit();
-                    self.credits.extend(credit);
-                    let messages = &mut self.messages;
-                    self.decoder.push_each(payload, end_stream, |message| {
-                        messages.push_back(message);
-                        Ok(())
-                    })?;
-                    // Once the bounded decoder owns the bytes, retaining H2
-                    // credit until a whole gRPC message arrives would
-                    // deadlock responses larger than the initial H2 window.
-                    self.release_credits_when_empty = true;
-                    self.release_credits_if_possible();
+                    let end_stream = data.end_stream;
+                    self.messages.push(data)?;
                     if end_stream {
                         return Poll::Ready(Err(Status::new(
                             StatusCode::Unknown,
                             "gRPC response DATA ended without grpc-status",
                         )));
-                    }
-                    if let Some(message) = self.messages.pop_front() {
-                        self.release_credits_if_possible();
-                        return Poll::Ready(Ok(Some(message)));
                     }
                 }
                 Poll::Ready(Ok(Some(ReceivedEvent::Headers { headers, end_stream, trailers }))) => {
@@ -1428,33 +1368,32 @@ impl GrpcClientRecvStream {
                             "invalid gRPC response trailers",
                         )));
                     }
-                    self.decoder.finish()?;
+                    self.messages.finish()?;
                     let status = grpc_status_from_headers(&headers)?.ok_or_else(|| {
                         Status::new(StatusCode::Unknown, "gRPC response missing grpc-status")
                     })?;
-                    self.trailers = Some(metadata_from_headers(&headers)?);
-                    self.terminal = true;
-                    self.credits.clear();
-                    if status.code() == StatusCode::Ok {
-                        self.call.complete_ok();
-                        return Poll::Ready(Ok(None));
-                    }
-                    self.call.fail(status.clone());
-                    return Poll::Ready(Err(status));
+                    self.complete_response(status)?;
+                    return Poll::Ready(Ok(None));
                 }
             }
         }
     }
 
-    fn release_credits_if_possible(&mut self) {
-        if self.messages.is_empty() && self.release_credits_when_empty {
-            self.credits.clear();
-            self.release_credits_when_empty = false;
+    fn complete_response(&mut self, mut status: Status) -> Result<(), Status> {
+        self.terminal = true;
+        if status.code() == StatusCode::Ok {
+            self.trailers = Some(std::mem::take(status.metadata_mut()));
+            self.call.complete_ok();
+            Ok(())
+        } else {
+            self.trailers = Some(status.metadata().clone());
+            self.call.fail(status.clone());
+            Err(status)
         }
     }
 
-    pub(crate) fn trailers(&self) -> Option<&crate::MetadataMap> {
-        self.trailers.as_ref()
+    pub(crate) fn take_trailers(&mut self) -> Option<crate::MetadataMap> {
+        self.trailers.take()
     }
 
     pub(crate) fn cancel(&self) {
@@ -1503,13 +1442,7 @@ impl GrpcUnaryState {
         let status = match event {
             ReceivedEvent::Headers { headers, trailers, .. } => {
                 if !trailers {
-                    if headers.pseudo.status != Some(200) {
-                        return Err(Status::new(
-                            StatusCode::Unavailable,
-                            format!("gRPC HTTP status {:?}", headers.pseudo.status),
-                        ));
-                    }
-                    validate_grpc_content_type(&headers)?;
+                    validate_response_headers(&headers)?;
                     self.response_headers_seen = true;
                     self.metadata = metadata_from_headers(&headers)?;
                 }
@@ -1794,7 +1727,7 @@ fn grpc_timeout_value(deadline: Instant) -> Bytes {
         .checked_duration_since(Instant::now())
         .map_or(1, |duration| duration.as_nanos().max(1));
     for (scale, suffix) in UNITS {
-        let value = (nanos + scale - 1) / scale;
+        let value = nanos.div_ceil(scale);
         if value <= MAX_VALUE {
             let mut value = value as u32;
             let mut wire = [0; 9];
@@ -1846,14 +1779,23 @@ fn grpc_status_from_headers(headers: &HeaderBlock) -> Result<Option<Status>, Sta
     Ok(Some(status))
 }
 
-fn validate_grpc_content_type(headers: &HeaderBlock) -> Result<(), Status> {
-    if header_value(headers, b"content-type")
-        .is_some_and(|value| value.starts_with(b"application/grpc"))
-    {
+fn validate_response_headers(headers: &HeaderBlock) -> Result<(), Status> {
+    if headers.pseudo.status != Some(200) {
+        return Err(Status::new(
+            StatusCode::Unavailable,
+            format!("gRPC HTTP status {:?}", headers.pseudo.status),
+        ));
+    }
+    if has_grpc_content_type(headers) {
         Ok(())
     } else {
         Err(Status::new(StatusCode::Internal, "invalid gRPC response content-type"))
     }
+}
+
+fn has_grpc_content_type(headers: &HeaderBlock) -> bool {
+    header_value(headers, b"content-type")
+        .is_some_and(|value| value.starts_with(b"application/grpc"))
 }
 
 fn header_value<'a>(headers: &'a HeaderBlock, name: &[u8]) -> Option<&'a [u8]> {
@@ -1892,15 +1834,7 @@ mod tests {
         let context = CallContext::resource_pool()
             .acquire_with_init(|| CallContext::new(None, false))
             .unwrap();
-        GrpcUnaryExchange::resource_pool()
-            .acquire_with_init(|| GrpcUnaryExchange {
-                next: AtomicU64::new(UNCONNECTED_ID),
-                #[cfg(feature = "profile")]
-                submitted_at: TIMELINE.now(),
-                context: UnsafeCell::new(Some(context)),
-                cancel: OnceLock::new(),
-                state: UnsafeCell::new(GrpcExchangeState::Unary(GrpcUnaryState::new(1024))),
-            })
+        GrpcUnaryExchange::allocate(context, || GrpcExchangeState::Unary(GrpcUnaryState::new(1024)))
             .unwrap()
     }
 

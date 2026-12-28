@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{Buf, BufMut};
 use prost::Message;
+use prost::encoding::{WireType, encode_key, encode_varint, encoded_len_varint, key_len};
 
 use super::{
     InboundRequest, InboundResponse, ProbeResult, ProtocolProbe, RequestEncodeContext,
@@ -12,13 +13,8 @@ use super::{
 use crate::runtime::coalesce_small_frames_enabled;
 use crate::{Error, IoBuf, IoBufBuilder, Protocol, Result, Status, StatusCode};
 
-pub(crate) static BRPC_PROTOCOL: BrpcProtocol = BrpcProtocol {
-    config: BrpcProtocolConfig {
-        max_body_size: 64 * 1024 * 1024,
-        max_meta_size: 1024 * 1024,
-        deliver_timeout: true,
-    },
-};
+pub(crate) static BRPC_PROTOCOL: BrpcProtocol =
+    BrpcProtocol { config: BrpcProtocolConfig::DEFAULT };
 
 pub(crate) mod client;
 mod server;
@@ -34,9 +30,14 @@ pub(crate) struct BrpcProtocolConfig {
     deliver_timeout: bool,
 }
 
+impl BrpcProtocolConfig {
+    const DEFAULT: Self =
+        Self { max_body_size: 64 * 1024 * 1024, max_meta_size: 1024 * 1024, deliver_timeout: true };
+}
+
 impl Default for BrpcProtocolConfig {
     fn default() -> Self {
-        Self { max_body_size: 64 * 1024 * 1024, max_meta_size: 1024 * 1024, deliver_timeout: true }
+        Self::DEFAULT
     }
 }
 
@@ -51,20 +52,27 @@ struct BrpcFrame {
     body: IoBuf,
 }
 
+struct DecodedFrame {
+    meta: BrpcRpcMeta,
+    correlation_id: u64,
+    payload: IoBuf,
+    attachment: IoBuf,
+}
+
 impl BrpcFrame {
-    fn decode(self) -> Result<(BrpcRpcMeta, IoBuf)> {
+    fn decode(self) -> Result<DecodedFrame> {
         let mut body = self.body;
         let meta = BrpcRpcMeta::decode(body.split_to(self.meta_size))
             .map_err(|error| Error::Protocol(error.to_string().into()))?;
-        Ok((meta, body))
-    }
-
-    fn decode_request(self, received: Instant) -> Result<InboundRequest> {
-        let (meta, mut body) = self.decode()?;
         BrpcCompression::from_wire_optional(meta.compress_type)?;
         let correlation_id = required_correlation_id(&meta)?;
         let attachment_size = attachment_size(&meta, body.len())?;
         let payload = body.split_to(body.len() - attachment_size);
+        Ok(DecodedFrame { meta, correlation_id, payload, attachment: body })
+    }
+
+    fn decode_request(self, received: Instant) -> Result<InboundRequest> {
+        let DecodedFrame { meta, correlation_id, payload, attachment } = self.decode()?;
         let request = meta.request.ok_or_else(|| Error::Protocol("missing request meta".into()))?;
         let deadline = request
             .timeout_ms
@@ -79,14 +87,34 @@ impl BrpcFrame {
             request_id: request.request_id,
             deadline,
             payload,
-            attachment: body,
+            attachment,
         })
     }
 }
 
 impl BrpcProtocol {
+    fn encode_frame(
+        &self,
+        meta_len: usize,
+        payload: IoBuf,
+        attachment: IoBuf,
+        write_meta: impl FnOnce(&mut IoBufBuilder) -> Result<()>,
+    ) -> Result<IoBuf> {
+        if meta_len > self.config.max_meta_size {
+            return Err(Error::Protocol("bRPC meta exceeds configured limit".into()));
+        }
+        let body_size = checked_body_size(meta_len, payload.len(), attachment.len(), &self.config)?;
+        let mut builder = IoBufBuilder::new();
+        builder.put_slice(MAGIC);
+        builder.put_u32(body_size as u32);
+        builder.put_u32(meta_len as u32);
+        write_meta(&mut builder)?;
+        debug_assert_eq!(builder.len(), HEADER_LEN + meta_len);
+        Ok(finish_frame(builder.finish(), payload, attachment, body_size))
+    }
+
     fn cut_frame(&self, input: &mut IoBuf) -> Result<Option<BrpcFrame>> {
-        let Some(header) = peek_header(input) else {
+        let Some(header) = input.peek::<HEADER_LEN>() else {
             return Ok(None);
         };
         if &header[..4] != MAGIC {
@@ -113,19 +141,7 @@ impl BrpcProtocol {
 
 impl ProtocolProbe for BrpcProtocol {
     fn probe(&self, input: &IoBuf) -> ProbeResult {
-        let mut seen = 0;
-        for chunk in input.chunks() {
-            for byte in chunk {
-                if *byte != MAGIC[seen] {
-                    return ProbeResult::NoMatch;
-                }
-                seen += 1;
-                if seen == MAGIC.len() {
-                    return ProbeResult::Match;
-                }
-            }
-        }
-        ProbeResult::NeedMoreData
+        super::probe_signature(input, MAGIC)
     }
 }
 
@@ -175,17 +191,11 @@ impl BrpcProtocol {
             correlation_id: context.correlation_id,
             attachment_size,
         };
-        let meta_len = request_meta_len(&meta);
-        if meta_len > self.config.max_meta_size {
-            return Err(Error::Protocol("bRPC meta exceeds configured limit".into()));
-        }
-        let body_size = checked_body_size(meta_len, payload.len(), attachment.len(), &self.config)?;
-        let mut builder = IoBufBuilder::new();
-        builder.put_slice(MAGIC);
-        builder.put_u32(body_size as u32);
-        builder.put_u32(meta_len as u32);
-        encode_request_meta(&mut builder, &meta);
-        Ok(finish_frame(builder.finish(), payload, attachment, body_size))
+        let nested = meta.nested_len();
+        self.encode_frame(meta.encoded_len(nested), payload, attachment, |builder| {
+            meta.encode(builder, nested);
+            Ok(())
+        })
     }
 
     /// Returns `Ok(None)` without consuming input until a complete frame
@@ -194,19 +204,14 @@ impl BrpcProtocol {
         let Some(frame) = self.cut_frame(input)? else {
             return Ok(None);
         };
-        let (meta, mut body) = frame.decode()?;
-        BrpcCompression::from_wire_optional(meta.compress_type)?;
-        let correlation_id = required_correlation_id(&meta)?;
-        let attachment_size = attachment_size(&meta, body.len())?;
-        let payload_size = body.len() - attachment_size;
-        let payload = body.split_to(payload_size);
+        let DecodedFrame { meta, correlation_id, payload, attachment } = frame.decode()?;
         let status = meta.response.and_then(|response| {
             let error_code = BrpcErrorCode::from_wire(response.error_code);
             (!error_code.is_ok()).then(|| {
                 Status::new(error_code.status_code(), response.error_text.unwrap_or_default())
             })
         });
-        Ok(Some(InboundResponse { correlation_id, payload, attachment: body, status }))
+        Ok(Some(InboundResponse { correlation_id, payload, attachment, status }))
     }
 
     #[cfg(test)]
@@ -235,17 +240,9 @@ impl BrpcProtocol {
             correlation_id: Some(context.correlation_id as i64),
             attachment_size: (attachment_size > 0).then_some(attachment_size),
         };
-        let meta_len = meta.encoded_len();
-        if meta_len > self.config.max_meta_size {
-            return Err(Error::Protocol("bRPC meta exceeds configured limit".into()));
-        }
-        let body_size = checked_body_size(meta_len, payload.len(), attachment.len(), &self.config)?;
-        let mut builder = IoBufBuilder::new();
-        builder.put_slice(MAGIC);
-        builder.put_u32(body_size as u32);
-        builder.put_u32(meta_len as u32);
-        meta.encode(&mut builder).map_err(|error| Error::Protocol(error.to_string().into()))?;
-        Ok(finish_frame(builder.finish(), payload, attachment, body_size))
+        self.encode_frame(meta.encoded_len(), payload, attachment, |builder| {
+            meta.encode(builder).map_err(|error| Error::Protocol(error.to_string().into()))
+        })
     }
 }
 
@@ -406,23 +403,6 @@ impl BrpcErrorCode {
     }
 }
 
-fn peek_header(input: &IoBuf) -> Option<[u8; HEADER_LEN]> {
-    if input.len() < HEADER_LEN {
-        return None;
-    }
-    let mut header = [0; HEADER_LEN];
-    let mut copied = 0;
-    for chunk in input.chunks() {
-        let count = (HEADER_LEN - copied).min(chunk.len());
-        header[copied..copied + count].copy_from_slice(&chunk[..count]);
-        copied += count;
-        if copied == HEADER_LEN {
-            break;
-        }
-    }
-    Some(header)
-}
-
 fn attachment_size(meta: &BrpcRpcMeta, body_size: usize) -> Result<usize> {
     let size = meta.attachment_size.unwrap_or_default();
     if size < 0 || size as usize > body_size {
@@ -469,86 +449,62 @@ struct RequestMetaRef<'a> {
     attachment_size: i32,
 }
 
-fn request_meta_len(meta: &RequestMetaRef<'_>) -> usize {
-    let nested = string_field_len(1, meta.service)
-        + string_field_len(2, meta.method)
-        + meta.log_id.map_or(0, |value| key_len(3, 0) + varint_len(value))
-        + meta.request_id.map_or(0, |value| string_field_len(7, value))
-        + meta.timeout_ms.map_or(0, |value| key_len(8, 0) + varint_len(value as u64));
-    key_len(1, 2)
-        + varint_len(nested as u64)
-        + nested
-        + key_len(4, 0)
-        + varint_len(meta.correlation_id)
-        + if meta.attachment_size > 0 {
-            key_len(5, 0) + varint_len(meta.attachment_size as u64)
-        } else {
-            0
+impl RequestMetaRef<'_> {
+    fn nested_len(&self) -> usize {
+        string_field_len(1, self.service)
+            + string_field_len(2, self.method)
+            + self.log_id.map_or(0, |value| key_len(3) + encoded_len_varint(value))
+            + self.request_id.map_or(0, |value| string_field_len(7, value))
+            + self.timeout_ms.map_or(0, |value| key_len(8) + encoded_len_varint(value as u64))
+    }
+
+    fn encoded_len(&self, nested: usize) -> usize {
+        key_len(1)
+            + encoded_len_varint(nested as u64)
+            + nested
+            + key_len(4)
+            + encoded_len_varint(self.correlation_id)
+            + if self.attachment_size > 0 {
+                key_len(5) + encoded_len_varint(self.attachment_size as u64)
+            } else {
+                0
+            }
+    }
+
+    fn encode(&self, output: &mut impl BufMut, nested: usize) {
+        encode_key(1, WireType::LengthDelimited, output);
+        encode_varint(nested as u64, output);
+        put_string(output, 1, self.service);
+        put_string(output, 2, self.method);
+        if let Some(log_id) = self.log_id {
+            put_integer(output, 3, log_id);
         }
+        if let Some(request_id) = self.request_id {
+            put_string(output, 7, request_id);
+        }
+        if let Some(timeout_ms) = self.timeout_ms {
+            put_integer(output, 8, timeout_ms as u64);
+        }
+        put_integer(output, 4, self.correlation_id);
+        if self.attachment_size > 0 {
+            put_integer(output, 5, self.attachment_size as u64);
+        }
+    }
 }
 
-fn encode_request_meta(output: &mut impl BufMut, meta: &RequestMetaRef<'_>) {
-    let nested = string_field_len(1, meta.service)
-        + string_field_len(2, meta.method)
-        + meta.log_id.map_or(0, |value| key_len(3, 0) + varint_len(value))
-        + meta.request_id.map_or(0, |value| string_field_len(7, value))
-        + meta.timeout_ms.map_or(0, |value| key_len(8, 0) + varint_len(value as u64));
-    put_key(output, 1, 2);
-    put_varint(output, nested as u64);
-    put_string(output, 1, meta.service);
-    put_string(output, 2, meta.method);
-    if let Some(log_id) = meta.log_id {
-        put_key(output, 3, 0);
-        put_varint(output, log_id);
-    }
-    if let Some(request_id) = meta.request_id {
-        put_string(output, 7, request_id);
-    }
-    if let Some(timeout_ms) = meta.timeout_ms {
-        put_key(output, 8, 0);
-        put_varint(output, timeout_ms as u64);
-    }
-    put_key(output, 4, 0);
-    put_varint(output, meta.correlation_id);
-    if meta.attachment_size > 0 {
-        put_key(output, 5, 0);
-        put_varint(output, meta.attachment_size as u64);
-    }
+fn put_integer(output: &mut impl BufMut, field: u32, value: u64) {
+    encode_key(field, WireType::Varint, output);
+    encode_varint(value, output);
 }
 
 fn put_string(output: &mut impl BufMut, field: u32, value: &str) {
-    put_key(output, field, 2);
-    put_varint(output, value.len() as u64);
+    encode_key(field, WireType::LengthDelimited, output);
+    encode_varint(value.len() as u64, output);
     output.put_slice(value.as_bytes());
 }
 
 fn string_field_len(field: u32, value: &str) -> usize {
-    key_len(field, 2) + varint_len(value.len() as u64) + value.len()
-}
-
-fn key_len(field: u32, wire: u8) -> usize {
-    varint_len(((field << 3) | wire as u32) as u64)
-}
-
-fn put_key(output: &mut impl BufMut, field: u32, wire: u8) {
-    put_varint(output, ((field << 3) | wire as u32) as u64);
-}
-
-fn varint_len(mut value: u64) -> usize {
-    let mut len = 1;
-    while value >= 0x80 {
-        value >>= 7;
-        len += 1;
-    }
-    len
-}
-
-fn put_varint(output: &mut impl BufMut, mut value: u64) {
-    while value >= 0x80 {
-        output.put_u8((value as u8) | 0x80);
-        value >>= 7;
-    }
-    output.put_u8(value as u8);
+    key_len(field) + encoded_len_varint(value.len() as u64) + value.len()
 }
 
 #[cfg(test)]

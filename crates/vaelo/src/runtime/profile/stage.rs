@@ -8,7 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::types::{ProfileEvent, ProfileEventSnapshot, ProfileStage, ProfileStageSnapshot};
-use crate::runtime::variables::{self, Counter, Gauge, LatencyRecorder, MaxRecorder};
+use crate::runtime::variables::internal::{
+    expose_counter, expose_gauge, expose_latency, expose_latency_window, expose_max, push_sanitized,
+};
+use crate::runtime::variables::{Counter, Gauge, LatencyRecorder, MaxRecorder};
 
 const STAGE_COUNT: usize = 22;
 const EVENT_COUNT: usize = 40;
@@ -383,36 +386,6 @@ pub fn event_snapshot() -> Vec<ProfileEventSnapshot> {
         .collect()
 }
 
-fn expose_gauge(name: impl Into<String>, gauge: Gauge) {
-    if let Err(error) = variables::expose_gauge(name, gauge) {
-        log::error!("failed to expose internal metric: {error}");
-    }
-}
-
-fn expose_latency(name: impl Into<String>, latency: LatencyRecorder) {
-    if let Err(error) = variables::expose_latency(name, latency) {
-        log::error!("failed to expose internal metric: {error}");
-    }
-}
-
-fn expose_latency_window(name: impl Into<String>, latency: LatencyRecorder) {
-    if let Err(error) = variables::expose_latency_window(name, latency, variables::DEFAULT_WINDOW) {
-        log::error!("failed to expose internal metric: {error}");
-    }
-}
-
-fn expose_counter(name: impl Into<String>, counter: Counter) {
-    if let Err(error) = variables::expose_counter(name, counter) {
-        log::error!("failed to expose internal metric: {error}");
-    }
-}
-
-fn expose_max(name: impl Into<String>, max: MaxRecorder) {
-    if let Err(error) = variables::expose_max(name, max) {
-        log::error!("failed to expose internal metric: {error}");
-    }
-}
-
 fn variable_name(prefix: &str, name: &str, suffix: &str) -> String {
     let mut output = String::with_capacity(prefix.len() + name.len() + suffix.len() + 2);
     output.push_str(prefix);
@@ -421,27 +394,4 @@ fn variable_name(prefix: &str, name: &str, suffix: &str) -> String {
     output.push('_');
     output.push_str(suffix);
     output
-}
-
-fn push_sanitized(output: &mut String, input: &str) {
-    let mut previous_underscore = output.ends_with('_');
-    for byte in input.bytes() {
-        let normalized = match byte {
-            b'a'..=b'z' | b'0'..=b'9' => byte as char,
-            b'A'..=b'Z' => byte.to_ascii_lowercase() as char,
-            _ => '_',
-        };
-        if normalized == '_' {
-            if !previous_underscore {
-                output.push('_');
-                previous_underscore = true;
-            }
-        } else {
-            output.push(normalized);
-            previous_underscore = false;
-        }
-    }
-    if output.ends_with('_') {
-        output.pop();
-    }
 }

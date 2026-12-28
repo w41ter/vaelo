@@ -4,7 +4,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use bytes::BufMut;
+use bytes::{Buf, BufMut};
 use tokio_stream::StreamExt;
 
 use super::{RegisteredMethod, ServerCall, ServerReply};
@@ -34,9 +34,7 @@ impl<S, Req, Resp, Invoke> UnaryProstMethod<S, Req, Resp, Invoke> {
 
 /// Adapter for an incremental server-streaming prost method.
 ///
-/// The stable service contract returns a concrete `Stream`; the current
-/// `Vec`-based implementation below is transitional and must be replaced
-/// without changing the generated service signature.
+/// Each item is encoded on demand as the transport polls the response.
 pub struct ServerStreamingProstMethod<S, Req, Resp, Output, Invoke> {
     service: Arc<S>,
     invoke: Invoke,
@@ -73,8 +71,16 @@ impl<S, Req, Resp, Output, Invoke> BidiStreamingProstMethod<S, Req, Resp, Output
     }
 }
 
+fn decode_json_request<T: serde::de::DeserializeOwned>(payload: &IoBuf) -> Result<T, String> {
+    match payload.single_chunk() {
+        Some(bytes) => serde_json::from_slice(bytes),
+        None => serde_json::from_reader(payload.cursor().reader()),
+    }
+    .map_err(|error| error.to_string())
+}
+
 struct HttpMessageCodec<Req, Resp> {
-    decode_json: fn(&[u8]) -> std::result::Result<Req, String>,
+    decode_json: fn(&IoBuf) -> std::result::Result<Req, String>,
     decode_query: fn(serde_json::Value) -> std::result::Result<Req, String>,
     encode_json: fn(&Resp) -> std::result::Result<Vec<u8>, String>,
 }
@@ -88,7 +94,7 @@ where
     /// calls on the direct prost fast path.
     pub fn with_http_mapping(mut self) -> Self {
         self.http_codec = Some(HttpMessageCodec {
-            decode_json: |bytes| serde_json::from_slice(bytes).map_err(|error| error.to_string()),
+            decode_json: decode_json_request,
             decode_query: |value| serde_json::from_value(value).map_err(|error| error.to_string()),
             encode_json: |response| serde_json::to_vec(response).map_err(|error| error.to_string()),
         });
@@ -109,14 +115,9 @@ where
         let call = &self.invoke;
         let grpc = controller.protocol() == crate::RequestProtocol::Grpc;
         let decode_time = TIMELINE.scope(Step::ServiceProtobufDecode);
-        let request = match Req::decode(payload) {
+        let request = match decode_request::<Req>(payload) {
             Ok(request) => request,
-            Err(error) => {
-                return ServerCall::failed(Status::new(
-                    StatusCode::Internal,
-                    format!("invalid protobuf request: {error}"),
-                ));
-            }
+            Err(status) => return ServerCall::failed(status),
         };
         drop(decode_time);
         // Construct the concrete future before erasing it into ServerCall.
@@ -145,10 +146,7 @@ where
                 .http_codec
                 .as_ref()
                 .ok_or_else(|| "JSON mapping is not enabled for this method".to_owned())
-                .and_then(|codec| {
-                    let bytes = payload_to_vec(&payload);
-                    (codec.decode_json)(&bytes)
-                }),
+                .and_then(|codec| (codec.decode_json)(&payload)),
             RpcBodyEncoding::Query(value) => self
                 .http_codec
                 .as_ref()
@@ -172,7 +170,7 @@ where
                 Ok(response) => {
                     let (message, attachment, metadata, trailing_metadata, _) =
                         response.into_parts();
-                    let mut response = match response_encoding {
+                    let response = match response_encoding {
                         RpcResponseEncoding::Protobuf => encode_response(message, None),
                         RpcResponseEncoding::Json => match encode_json {
                             Some(encode) => match encode(&message) {
@@ -188,10 +186,7 @@ where
                             )),
                         },
                     };
-                    response.attachment = attachment;
-                    response.metadata = metadata;
-                    response.trailing_metadata = trailing_metadata;
-                    response
+                    response.with_metadata(attachment, metadata, trailing_metadata)
                 }
                 Err(status) => ServerResponse::failed(status),
             }
@@ -212,22 +207,12 @@ where
     fn start(&self, controller: ServerController, payload: IoBuf) -> ServerCall {
         let service = self.service.clone();
         let call = &self.invoke;
-        let request = match Req::decode(payload) {
+        let request = match decode_request::<Req>(payload) {
             Ok(request) => request,
-            Err(error) => {
-                return ServerCall::failed(Status::new(
-                    StatusCode::Internal,
-                    format!("invalid protobuf request: {error}"),
-                ));
-            }
+            Err(status) => return ServerCall::failed(status),
         };
         let future = call(service, controller.into_request(request));
-        ServerCall::new(async move {
-            match future.await {
-                Ok(response) => encode_rpc_stream(response),
-                Err(status) => ServerResponse::failed(status),
-            }
-        })
+        streaming_reply(future)
     }
 
     fn start_http(&self, _controller: ServerController, _request: HttpRpcRequest) -> ServerCall {
@@ -262,7 +247,7 @@ where
         let service = self.service.clone();
         let call = &self.invoke;
         let grpc = controller.protocol() == crate::RequestProtocol::Grpc;
-        let stream = Streaming::from_raw(request, |status| status, decode_error_status);
+        let stream = Streaming::from_raw(request, std::convert::identity, decode_error_status);
         let future = call(service, controller.into_request(stream));
         ServerCall::new_reply(async move {
             match future.await {
@@ -304,14 +289,9 @@ where
     ) -> ServerCall {
         let service = self.service.clone();
         let call = &self.invoke;
-        let stream = Streaming::from_raw(request, |status| status, decode_error_status);
+        let stream = Streaming::from_raw(request, std::convert::identity, decode_error_status);
         let future = call(service, controller.into_request(stream));
-        ServerCall::new(async move {
-            match future.await {
-                Ok(response) => encode_rpc_stream(response),
-                Err(status) => ServerResponse::failed(status),
-            }
-        })
+        streaming_reply(future)
     }
 
     fn start_http(&self, _controller: ServerController, _request: HttpRpcRequest) -> ServerCall {
@@ -320,6 +300,25 @@ where
             "bidirectional-streaming RPC is not available through HTTP mapping",
         ))
     }
+}
+
+fn decode_request<T: prost::Message + Default>(payload: IoBuf) -> Result<T, Status> {
+    T::decode(payload).map_err(decode_error_status)
+}
+
+fn streaming_reply<M, S>(
+    future: impl Future<Output = Result<Response<S>, Status>> + Send + 'static,
+) -> ServerCall
+where
+    M: prost::Message + Send + 'static,
+    S: tokio_stream::Stream<Item = Result<M, Status>> + Send + 'static,
+{
+    ServerCall::new(async move {
+        match future.await {
+            Ok(response) => encode_rpc_stream(response),
+            Err(status) => ServerResponse::failed(status),
+        }
+    })
 }
 
 fn encode_response(response: impl prost::Message, grpc_size: Option<usize>) -> ServerResponse {
@@ -369,11 +368,11 @@ fn encode_rpc_response(response: Response<impl prost::Message>, grpc: bool) -> S
             Err(status) => ServerReply::Response(ServerResponse::failed(status)),
         };
     }
-    let mut encoded = encode_response(message, grpc_size);
-    encoded.attachment = attachment;
-    encoded.metadata = metadata;
-    encoded.trailing_metadata = trailing_metadata;
-    ServerReply::Response(encoded)
+    ServerReply::Response(encode_response(message, grpc_size).with_metadata(
+        attachment,
+        metadata,
+        trailing_metadata,
+    ))
 }
 
 fn encode_rpc_stream<M, S>(response: Response<S>) -> ServerResponse
@@ -390,19 +389,11 @@ where
         })?;
         Ok(payload.finish())
     });
-    let mut encoded = ServerResponse::incremental(Box::pin(encoded_stream));
-    encoded.attachment = attachment;
-    encoded.metadata = metadata;
-    encoded.trailing_metadata = trailing_metadata;
-    encoded
-}
-
-fn payload_to_vec(payload: &IoBuf) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(payload.len());
-    for chunk in payload.chunks() {
-        bytes.extend_from_slice(chunk);
-    }
-    bytes
+    ServerResponse::incremental(Box::pin(encoded_stream)).with_metadata(
+        attachment,
+        metadata,
+        trailing_metadata,
+    )
 }
 
 fn vec_to_iobuf(bytes: &[u8]) -> IoBuf {
@@ -411,6 +402,27 @@ fn vec_to_iobuf(bytes: &[u8]) -> IoBuf {
     builder.finish()
 }
 
-fn decode_error_status(error: crate::Error) -> Status {
+fn decode_error_status(error: impl std::fmt::Display) -> Status {
     Status::new(StatusCode::Internal, format!("invalid protobuf request: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_request_decodes_across_utf8_and_escape_boundaries() {
+        let wire = r#"{"message":"你好\n\u0041","count":123}"#.as_bytes();
+        let expected: serde_json::Value = serde_json::from_slice(wire).unwrap();
+        for width in [1, 2, 7, wire.len()] {
+            let mut payload = IoBuf::new();
+            for part in wire.chunks(width) {
+                let mut builder = IoBufBuilder::new();
+                builder.put_slice(part);
+                payload.append_movable(&mut builder.finish());
+            }
+            assert_eq!(decode_json_request::<serde_json::Value>(&payload).unwrap(), expected);
+            assert_eq!(payload.len(), wire.len());
+        }
+    }
 }

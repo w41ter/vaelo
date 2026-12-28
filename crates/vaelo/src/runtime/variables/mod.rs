@@ -7,6 +7,7 @@
 //! bvar's split between hot-path storage and exposed variables.
 
 mod arena;
+pub(super) mod internal;
 mod primitive;
 mod registry;
 

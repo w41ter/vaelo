@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::VecDeque;
-use std::future::poll_fn;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use http::Request;
 
+use super::outbound::{BodyEncoder, Direction};
 use crate::protocol::http_call::{HttpCall, HttpCompletion};
 use crate::protocol::http1::BodyDecodeEvent;
 use crate::transport::inflight::{CallContext, CallToken};
@@ -41,23 +40,49 @@ struct Http1Pending {
     queue: VecDeque<Http1PendingCall>,
 }
 
+#[derive(Clone)]
 struct Http1PendingCall {
     context: Resource<CallContext>,
     completion: Arc<HttpCompletion>,
 }
 
-enum OutboundRequest {
-    Full {
-        request: Request<IoBuf>,
-        context: Resource<CallContext>,
-        completion: Arc<HttpCompletion>,
-    },
-    Streaming {
-        parts: http::request::Parts,
-        body: Pin<Box<dyn crate::http::ErasedBody + Send>>,
-        context: Resource<CallContext>,
-        completion: Arc<HttpCompletion>,
-    },
+enum RequestBody {
+    Full(Request<IoBuf>),
+    Streaming(http::request::Parts, crate::http::BoxBody),
+}
+
+struct OutboundRequest {
+    body: RequestBody,
+    call: Http1PendingCall,
+}
+
+/// After the head has been sent, a body failure leaves a partial request on
+/// the wire. Transport failures already have their own connection cleanup.
+enum WriteFailure {
+    Body(Status),
+    Transport(Status),
+}
+
+impl Http1PendingCall {
+    fn can_submit(&self) -> bool {
+        if !self.context.is_active() {
+            return false;
+        }
+        if self.context.deadline().is_some_and(|deadline| deadline <= Instant::now()) {
+            let _ = self.context.complete_deadline_exceeded();
+            return false;
+        }
+        true
+    }
+
+    fn encode_failed(self, error: Error) {
+        self.completion.complete(Err(error));
+        let _ = self.context.complete(
+            IoBuf::new(),
+            IoBuf::new(),
+            Some(Status::internal("HTTP request encode failed")),
+        );
+    }
 }
 
 impl Http1ClientSession {
@@ -103,24 +128,19 @@ impl Http1ClientSession {
         request: Request<IoBuf>,
         deadline: Option<Instant>,
     ) -> HttpCall {
-        let context = match CallContext::resource_pool()
-            .acquire_with_init(|| CallContext::new(deadline, false))
-        {
-            Ok(context) => context,
-            Err(_) => return HttpCall::ready(Err(Error::ResourceExhausted)),
-        };
-        let token = CallToken::new(context.clone());
-        let completion = HttpCompletion::new();
-        self.submit(OutboundRequest::Full { request, context, completion: completion.clone() });
-        HttpCall::pending(token, completion)
+        self.issue(RequestBody::Full(request), deadline)
     }
 
     pub(crate) fn issue_streaming_request(
         self: Resource<Self>,
         parts: http::request::Parts,
-        body: Pin<Box<dyn crate::http::ErasedBody + Send>>,
+        body: crate::http::BoxBody,
         deadline: Option<Instant>,
     ) -> HttpCall {
+        self.issue(RequestBody::Streaming(parts, body), deadline)
+    }
+
+    fn issue(self: Resource<Self>, body: RequestBody, deadline: Option<Instant>) -> HttpCall {
         let context = match CallContext::resource_pool()
             .acquire_with_init(|| CallContext::new(deadline, false))
         {
@@ -129,30 +149,23 @@ impl Http1ClientSession {
         };
         let token = CallToken::new(context.clone());
         let completion = HttpCompletion::new();
-        self.submit(OutboundRequest::Streaming {
-            parts,
-            body,
-            context,
-            completion: completion.clone(),
-        });
+        let call = Http1PendingCall { context, completion: completion.clone() };
+        self.submit(OutboundRequest { body, call });
         HttpCall::pending(token, completion)
     }
 
-    fn submit(self: Resource<Self>, request: OutboundRequest) {
-        if self
-            .request_owner
+    fn try_acquire_owner(&self) -> bool {
+        self.request_owner
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
-        {
+    }
+
+    fn submit(self: Resource<Self>, request: OutboundRequest) {
+        if self.try_acquire_owner() {
             self.drive_request_owner(request);
         } else {
             self.queued.lock().unwrap().push_back(request);
-            if !self.request_owner.load(Ordering::Acquire)
-                && self
-                    .request_owner
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
+            if !self.request_owner.load(Ordering::Acquire) && self.try_acquire_owner() {
                 let next = self.queued.lock().unwrap().pop_front();
                 if let Some(request) = next {
                     self.drive_request_owner(request);
@@ -165,11 +178,11 @@ impl Http1ClientSession {
 
     fn drive_request_owner(self: Resource<Self>, mut request: OutboundRequest) {
         loop {
-            match request {
-                OutboundRequest::Full { request, context, completion } => {
-                    self.submit_full(request, context, completion);
+            match request.body {
+                RequestBody::Full(body) => {
+                    self.submit_full(body, request.call);
                 }
-                OutboundRequest::Streaming { .. } => {
+                RequestBody::Streaming(..) => {
                     tokio::spawn(async move {
                         self.drive_streaming_owner(request).await;
                     });
@@ -187,66 +200,40 @@ impl Http1ClientSession {
         }
         self.request_owner.store(false, Ordering::Release);
         let has_request = !self.queued.lock().unwrap().is_empty();
-        if has_request
-            && self
-                .request_owner
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
+        if has_request && self.try_acquire_owner() {
             self.queued.lock().unwrap().pop_front()
         } else {
             None
         }
     }
 
-    fn submit_full(
-        &self,
-        request: Request<IoBuf>,
-        context: Resource<CallContext>,
-        completion: Arc<HttpCompletion>,
-    ) {
-        if !context.is_active()
-            || context.deadline().is_some_and(|deadline| deadline <= Instant::now())
-        {
-            if context.is_active() {
-                let _ = context.complete_deadline_exceeded();
-            }
+    fn submit_full(&self, request: Request<IoBuf>, call: Http1PendingCall) {
+        if !call.can_submit() {
             return;
         }
         let frame = match self.shared.protocol.encode_client_request(request) {
             Ok(frame) => frame,
-            Err(error) => {
-                completion.complete(Err(error));
-                let _ = context.complete(
-                    IoBuf::new(),
-                    IoBuf::new(),
-                    Some(Status::new(StatusCode::Internal, "HTTP request encode failed")),
-                );
-                return;
-            }
+            Err(error) => return call.encode_failed(error),
         };
         let mut pending = self.shared.pending.lock().unwrap();
-        pending.queue.push_back(Http1PendingCall {
-            context: context.clone(),
-            completion: completion.clone(),
-        });
+        pending.queue.push_back(call.clone());
         if let Err(error) = TcpConnection::submit_write(
             self.connection.clone(),
             frame,
-            WriteOptions::client(context),
+            WriteOptions::client(call.context),
         ) {
             pending.queue.pop_back();
-            completion.complete(Err(error));
+            call.completion.complete(Err(error));
         }
     }
 
     async fn drive_streaming_owner(self: Resource<Self>, mut request: OutboundRequest) {
         loop {
-            let OutboundRequest::Streaming { parts, body, context, completion } = request else {
+            let RequestBody::Streaming(parts, body) = request.body else {
                 self.drive_request_owner(request);
                 return;
             };
-            self.emit_streaming(parts, body, context, completion).await;
+            self.emit_streaming(parts, body, request.call).await;
             let Some(next) = self.take_next_request() else { return };
             request = next;
         }
@@ -255,184 +242,76 @@ impl Http1ClientSession {
     async fn emit_streaming(
         &self,
         parts: http::request::Parts,
-        mut body: Pin<Box<dyn crate::http::ErasedBody + Send>>,
-        context: Resource<CallContext>,
-        completion: Arc<HttpCompletion>,
+        body: crate::http::BoxBody,
+        call: Http1PendingCall,
     ) {
-        if !context.is_active() {
+        if !call.can_submit() {
             return;
         }
-        if context.deadline().is_some_and(|deadline| deadline <= Instant::now()) {
-            let _ = context.complete_deadline_exceeded();
-            return;
-        }
-        let deadline = context.deadline();
-        let hint = body.as_ref().get_ref().size_hint();
-        let exact = (hint.upper() == Some(hint.lower())).then_some(hint.lower());
+        let exact = body.exact_length();
         let head = match self.shared.protocol.encode_client_request_head(parts, exact) {
             Ok(head) => head,
-            Err(error) => {
-                completion.complete(Err(error));
-                let _ = context.complete(
-                    IoBuf::new(),
-                    IoBuf::new(),
-                    Some(Status::new(StatusCode::Internal, "HTTP request encode failed")),
-                );
-                return;
-            }
+            Err(error) => return call.encode_failed(error),
         };
-        {
-            let mut pending = self.shared.pending.lock().unwrap();
-            pending.queue.push_back(Http1PendingCall {
-                context: context.clone(),
-                completion: completion.clone(),
-            });
-        }
-
-        if exact == Some(0) {
-            if let Err(error) = TcpConnection::submit_write(
-                self.connection.clone(),
-                head,
-                WriteOptions::client(context.clone()),
-            ) {
-                self.fail_streaming(context, completion, Status::from(error), false);
-            }
-            return;
-        }
-        if let Err(status) = TcpConnection::write_frame(self.connection.clone(), head, false).await
-        {
-            self.fail_streaming(context, completion, status, false);
-            return;
-        }
-
-        let mut remaining = exact;
-        let mut delayed = None;
-        let mut trailers = None;
-        loop {
-            let next = if let Some(deadline) = deadline {
-                tokio::select! {
-                    frame = poll_fn(|cx| body.as_mut().poll_frame(cx)) => frame,
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                        self.fail_streaming(
-                            context,
-                            completion,
-                            Status::new(StatusCode::DeadlineExceeded, "deadline exceeded"),
-                            true,
-                        );
-                        return;
-                    }
-                }
-            } else {
-                poll_fn(|cx| body.as_mut().poll_frame(cx)).await
-            };
-            let Some(frame) = next else { break };
-            let frame = match frame {
-                Ok(frame) => frame,
-                Err(error) => {
-                    self.fail_streaming(
-                        context,
-                        completion,
-                        Status::new(StatusCode::Internal, error.to_string()),
-                        true,
-                    );
-                    return;
-                }
-            };
-            match frame {
-                crate::http::Frame::Data(data) if data.is_empty() => {}
-                crate::http::Frame::Data(data) => {
-                    if let Some(left) = &mut remaining {
-                        let length = data.len() as u64;
-                        if length > *left {
-                            self.fail_streaming(
-                                context,
-                                completion,
-                                Status::new(
-                                    StatusCode::Internal,
-                                    "HTTP request body exceeds Content-Length",
-                                ),
-                                true,
-                            );
-                            return;
-                        }
-                        *left -= length;
-                        if let Some(previous) = delayed.replace(data)
-                            && let Err(status) =
-                                TcpConnection::write_frame(self.connection.clone(), previous, false)
-                                    .await
-                        {
-                            self.fail_streaming(context, completion, status, false);
-                            return;
-                        }
-                    } else {
-                        let frame = self.shared.protocol.encode_chunk(data);
-                        if let Err(status) =
-                            TcpConnection::write_frame(self.connection.clone(), frame, false).await
-                        {
-                            self.fail_streaming(context, completion, status, false);
-                            return;
-                        }
-                    }
-                }
-                crate::http::Frame::Trailers(value) => {
-                    if exact.is_some() {
-                        self.fail_streaming(
-                            context,
-                            completion,
-                            Status::new(
-                                StatusCode::Internal,
-                                "HTTP request trailers require chunked transfer encoding",
-                            ),
-                            true,
-                        );
-                        return;
-                    }
-                    trailers = Some(value);
-                }
-            }
-        }
-
-        let final_frame = if let Some(remaining) = remaining {
-            if remaining != 0 {
-                self.fail_streaming(
-                    context,
-                    completion,
-                    Status::new(
-                        StatusCode::Internal,
-                        "HTTP request body ended before Content-Length",
-                    ),
-                    true,
-                );
-                return;
-            }
-            delayed.expect("non-empty fixed body must retain its final frame")
-        } else {
-            self.shared.protocol.encode_last_chunk(trailers)
-        };
-        if let Err(error) = TcpConnection::submit_write(
-            self.connection.clone(),
-            final_frame,
-            WriteOptions::client(context.clone()),
-        ) {
-            self.fail_streaming(context, completion, Status::from(error), false);
+        self.shared.pending.lock().unwrap().queue.push_back(call.clone());
+        if let Err(failure) = self.write_body(head, body, exact, &call.context).await {
+            self.fail_streaming(call, failure);
         }
     }
 
-    fn fail_streaming(
+    async fn write_body(
         &self,
-        context: Resource<CallContext>,
-        completion: Arc<HttpCompletion>,
-        status: Status,
-        close: bool,
-    ) {
+        head: IoBuf,
+        mut body: crate::http::BoxBody,
+        exact: Option<u64>,
+        context: &Resource<CallContext>,
+    ) -> Result<(), WriteFailure> {
+        let last = if exact == Some(0) {
+            head
+        } else {
+            self.write_partial(head).await?;
+            let mut encoder = BodyEncoder::new(exact, Direction::Request);
+            let deadline = context.deadline();
+            while let Some(frame) =
+                next_frame(&mut body, deadline).await.map_err(WriteFailure::Body)?
+            {
+                if let Some(data) = encoder.encode(frame).map_err(WriteFailure::Body)? {
+                    self.write_partial(data).await?;
+                }
+            }
+            encoder
+                .finish()
+                .map_err(WriteFailure::Body)?
+                .expect("non-empty request must retain its final frame")
+        };
+        TcpConnection::submit_write(
+            self.connection.clone(),
+            last,
+            WriteOptions::client(context.clone()),
+        )
+        .map_err(|error| WriteFailure::Transport(error.into()))
+    }
+
+    async fn write_partial(&self, frame: IoBuf) -> Result<(), WriteFailure> {
+        TcpConnection::write_frame(self.connection.clone(), frame, false)
+            .await
+            .map_err(WriteFailure::Transport)
+    }
+
+    fn fail_streaming(&self, call: Http1PendingCall, failure: WriteFailure) {
         {
             let mut pending = self.shared.pending.lock().unwrap();
-            if pending.queue.back().is_some_and(|pending| pending.context.id() == context.id()) {
+            if pending.queue.back().is_some_and(|pending| pending.context.id() == call.context.id())
+            {
                 pending.queue.pop_back();
             }
         }
-        completion.complete(Err(Error::Channel(status.to_string().into())));
-        let _ = context.complete(IoBuf::new(), IoBuf::new(), Some(status));
+        let close = matches!(failure, WriteFailure::Body(_));
+        let status = match failure {
+            WriteFailure::Body(status) | WriteFailure::Transport(status) => status,
+        };
+        call.completion.complete(Err(Error::Channel(status.to_string().into())));
+        let _ = call.context.complete(IoBuf::new(), IoBuf::new(), Some(status));
         if close {
             self.connection.close();
         }
@@ -448,6 +327,23 @@ impl Http1ClientSession {
             Err(error) => HttpCall::ready(Err(error)),
         }
     }
+}
+
+async fn next_frame(
+    body: &mut crate::http::BoxBody,
+    deadline: Option<Instant>,
+) -> Result<Option<crate::http::Frame>, Status> {
+    let next = if let Some(deadline) = deadline {
+        tokio::select! {
+            frame = body.frame() => frame,
+            _ = tokio::time::sleep_until(deadline.into()) => {
+                return Err(Status::new(StatusCode::DeadlineExceeded, "deadline exceeded"));
+            }
+        }
+    } else {
+        body.frame().await
+    };
+    next.transpose().map_err(|e| Status::internal(e.to_string()))
 }
 
 struct Http1OnConnected {

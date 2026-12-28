@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use std::{fmt, ptr, thread};
 
+use hashbrown::hash_map::RawEntryMut;
 use serde::Serialize;
 
 use super::arena::{Slot, SlotRange};
@@ -120,20 +122,30 @@ impl Variable {
 
 #[derive(Debug)]
 struct VariablesState {
-    variables: HashMap<String, Variable>,
+    variables: hashbrown::HashMap<String, Variable, RandomState>,
     samplers: SamplerRegistry,
 }
 
 impl VariablesState {
     fn new() -> Self {
-        Self { variables: HashMap::new(), samplers: SamplerRegistry::new() }
+        Self { variables: hashbrown::HashMap::default(), samplers: SamplerRegistry::new() }
     }
 
-    fn expose(&mut self, name: String, variable: Variable) -> Result<(), ExposeError> {
-        if self.variables.contains_key(&name) {
+    /// Construct sampled variables only after reserving their name. A duplicate
+    /// registration must never increment the sampler's reference count.
+    fn expose(
+        &mut self,
+        name: String,
+        make: impl FnOnce(&mut SamplerRegistry) -> Variable,
+    ) -> Result<(), ExposeError> {
+        // Borrow the name for lookup so either outcome can take ownership.
+        let hash = self.variables.hasher().hash_one(&name);
+        let RawEntryMut::Vacant(entry) =
+            self.variables.raw_entry_mut().from_key_hashed_nocheck(hash, &name)
+        else {
             return Err(ExposeError::AlreadyExposed(name));
-        }
-        self.variables.insert(name, variable);
+        };
+        entry.insert_hashed_nocheck(hash, name, make(&mut self.samplers));
         Ok(())
     }
 
@@ -193,14 +205,23 @@ impl SamplerRegistry {
     }
 
     fn counter_sampler(&mut self, source: Counter, window: Duration) -> SamplerId {
-        self.sampler(SamplerKey::Counter(source.slot), SamplerState::new_counter(source), window)
+        self.sampler(SamplerKey::Counter(source.slot), || SamplerState::new_counter(source), window)
     }
 
     fn latency_sampler(&mut self, source: LatencyRecorder, window: Duration) -> SamplerId {
-        self.sampler(SamplerKey::Latency(source.slots), SamplerState::new_latency(source), window)
+        self.sampler(
+            SamplerKey::Latency(source.slots),
+            || SamplerState::new_latency(source),
+            window,
+        )
     }
 
-    fn sampler(&mut self, key: SamplerKey, state: SamplerState, window: Duration) -> SamplerId {
+    fn sampler(
+        &mut self,
+        key: SamplerKey,
+        make: impl FnOnce() -> SamplerState,
+        window: Duration,
+    ) -> SamplerId {
         if let Some(id) = self.by_source.get(&key).copied() {
             if let Some(existing) = self.get_mut(id) {
                 existing.set_max_window(window);
@@ -211,6 +232,8 @@ impl SamplerRegistry {
             return id;
         }
 
+        let mut state = make();
+        state.set_max_window(window);
         let id = if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
             slot.generation = slot.generation.wrapping_add(1);
@@ -222,7 +245,6 @@ impl SamplerRegistry {
             self.slots.push(SamplerSlot { generation: 0, refs: 1, state: Some(state) });
             SamplerId { index, generation: 0 }
         };
-        self.get_mut(id).expect("new sampler must exist").set_max_window(window);
         self.by_source.insert(key, id);
         self.sampled.push(id);
         id
@@ -433,16 +455,10 @@ pub(crate) fn expose_counter_per_second(
     counter: Counter,
     window: Duration,
 ) -> Result<(), ExposeError> {
-    let name = name.into();
-    let mut state = VARIABLES_STATE.lock().expect("variables registry mutex poisoned");
-    if state.variables.contains_key(&name) {
-        return Err(ExposeError::AlreadyExposed(name));
-    }
-    let sampler = state.samplers.counter_sampler(counter, window);
-    let result = state.expose(name, Variable::PerSecondCounter { sampler, window });
-    drop(state);
-    ensure_sampler_started();
-    result
+    expose_sampled(name, |samplers| Variable::PerSecondCounter {
+        sampler: samplers.counter_sampler(counter, window),
+        window,
+    })
 }
 
 pub(crate) fn expose_counter_window(
@@ -450,16 +466,10 @@ pub(crate) fn expose_counter_window(
     counter: Counter,
     window: Duration,
 ) -> Result<(), ExposeError> {
-    let name = name.into();
-    let mut state = VARIABLES_STATE.lock().expect("variables registry mutex poisoned");
-    if state.variables.contains_key(&name) {
-        return Err(ExposeError::AlreadyExposed(name));
-    }
-    let sampler = state.samplers.counter_sampler(counter, window);
-    let result = state.expose(name, Variable::WindowCounter { sampler, window });
-    drop(state);
-    ensure_sampler_started();
-    result
+    expose_sampled(name, |samplers| Variable::WindowCounter {
+        sampler: samplers.counter_sampler(counter, window),
+        window,
+    })
 }
 
 pub(crate) fn expose_latency_window(
@@ -467,16 +477,10 @@ pub(crate) fn expose_latency_window(
     latency: LatencyRecorder,
     window: Duration,
 ) -> Result<(), ExposeError> {
-    let name = name.into();
-    let mut state = VARIABLES_STATE.lock().expect("variables registry mutex poisoned");
-    if state.variables.contains_key(&name) {
-        return Err(ExposeError::AlreadyExposed(name));
-    }
-    let sampler = state.samplers.latency_sampler(latency, window);
-    let result = state.expose(name, Variable::WindowLatency { sampler, window });
-    drop(state);
-    ensure_sampler_started();
-    result
+    expose_sampled(name, |samplers| Variable::WindowLatency {
+        sampler: samplers.latency_sampler(latency, window),
+        window,
+    })
 }
 
 pub fn hide(name: &str) -> bool {
@@ -488,11 +492,20 @@ pub fn dump() -> Vec<VariableSnapshot> {
 }
 
 fn expose(name: impl Into<String>, variable: Variable) -> Result<(), ExposeError> {
-    VARIABLES_STATE.lock().expect("variables registry mutex poisoned").expose(name.into(), variable)
+    VARIABLES_STATE
+        .lock()
+        .expect("variables registry mutex poisoned")
+        .expose(name.into(), |_| variable)
 }
 
-fn ensure_sampler_started() {
+fn expose_sampled(
+    name: impl Into<String>,
+    make: impl FnOnce(&mut SamplerRegistry) -> Variable,
+) -> Result<(), ExposeError> {
+    let name = name.into();
+    VARIABLES_STATE.lock().expect("variables registry mutex poisoned").expose(name, make)?;
     LazyLock::force(&SAMPLER_THREAD);
+    Ok(())
 }
 
 fn sample_once() {
@@ -522,6 +535,17 @@ mod tests {
         assert!(matches!(snapshot.value, VariableValue::Counter(3)));
         assert!(hide(name));
         assert!(dump().into_iter().all(|variable| variable.name != name));
+    }
+
+    #[test]
+    fn duplicate_names_return_original_string_without_creating_sampler() {
+        let mut state = VariablesState::new();
+        state.expose("existing".into(), |_| Variable::Counter(Counter::new())).unwrap();
+        let name = String::from("existing");
+        let original = name.as_ptr();
+        let result = state.expose(name, |_| panic!("sampler created for duplicate"));
+        let ExposeError::AlreadyExposed(returned) = result.unwrap_err();
+        assert_eq!(returned.as_ptr(), original);
     }
 
     #[test]

@@ -2,7 +2,6 @@
 
 //! gRPC server adapter over the HTTP/2 connection engine.
 
-use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -14,6 +13,7 @@ use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
 use super::framing::{MessageDirection, MessageStreamDecoder, encode_message};
+use super::inbound::InboundMessages;
 use super::metadata::{
     append_metadata, append_metadata_unchecked, encode_grpc_message, encode_status_details,
     metadata_from_headers, validate_metadata,
@@ -21,7 +21,7 @@ use super::metadata::{
 use super::{GrpcOptions, GrpcServerOptions, status_from_h2_reset};
 use crate::protocol::http2::H2Error;
 use crate::protocol::http2::connection::{
-    AcceptedStream, FlowCredit, H2RecvStream, H2SendStream, H2Stream, PackedUnary, ReceivedEvent,
+    AcceptedStream, H2RecvStream, H2SendStream, H2Stream, PackedUnary, ReceivedEvent,
     RecvStreamError, SendHeaders, SendHeadersError,
 };
 use crate::protocol::http2::hpack::{
@@ -39,10 +39,7 @@ const TIMELINE: Timeline = Timeline::server();
 
 pub(crate) struct GrpcServerRecvStream {
     h2: H2RecvStream,
-    decoder: MessageStreamDecoder,
-    messages: VecDeque<IoBuf>,
-    credits: Vec<FlowCredit>,
-    release_credits_when_empty: bool,
+    messages: InboundMessages,
     terminal: bool,
 }
 
@@ -50,10 +47,7 @@ impl GrpcServerRecvStream {
     fn new(h2: H2RecvStream, terminal: bool, max_message_size: usize) -> Self {
         Self {
             h2,
-            decoder: MessageStreamDecoder::new(max_message_size, MessageDirection::Request),
-            messages: VecDeque::new(),
-            credits: Vec::new(),
-            release_credits_when_empty: false,
+            messages: InboundMessages::new(max_message_size, MessageDirection::Request),
             terminal,
         }
     }
@@ -62,14 +56,13 @@ impl GrpcServerRecvStream {
         &mut self,
         context: &mut Context<'_>,
     ) -> Poll<Result<Option<IoBuf>, Status>> {
-        if let Some(message) = self.messages.pop_front() {
-            self.release_credits_if_possible();
-            return Poll::Ready(Ok(Some(message)));
-        }
-        if self.terminal {
-            return Poll::Ready(Ok(None));
-        }
         loop {
+            if let Some(message) = self.messages.pop() {
+                return Poll::Ready(Ok(Some(message)));
+            }
+            if self.terminal {
+                return Poll::Ready(Ok(None));
+            }
             match std::pin::pin!(self.h2.recv()).poll(context) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(server_recv_status(error))),
@@ -80,33 +73,9 @@ impl GrpcServerRecvStream {
                     )));
                 }
                 Poll::Ready(Ok(Some(ReceivedEvent::Data(data)))) => {
-                    let (payload, end_stream, credit) = data.into_parts_with_credit();
-                    self.credits.extend(credit);
-                    let messages = &mut self.messages;
-                    self.decoder.push_each(payload, end_stream, |message| {
-                        messages.push_back(message);
-                        Ok(())
-                    })?;
-                    // The decoder has taken ownership of this DATA payload and
-                    // bounds its partial-message buffer by the configured
-                    // maximum message size. H2 credit therefore no longer has
-                    // to wait for the complete gRPC message. Waiting until the
-                    // decoder becomes idle deadlocks every message larger than
-                    // the initial H2 window: the peer needs WINDOW_UPDATE to
-                    // send the remainder that would make the decoder idle.
-                    self.release_credits_when_empty = true;
-                    self.release_credits_if_possible();
-                    if end_stream {
-                        self.terminal = true;
-                    }
-                    if let Some(message) = self.messages.pop_front() {
-                        self.release_credits_if_possible();
-                        return Poll::Ready(Ok(Some(message)));
-                    }
-                    if self.terminal {
-                        self.credits.clear();
-                        return Poll::Ready(Ok(None));
-                    }
+                    let end_stream = data.end_stream;
+                    self.messages.push(data)?;
+                    self.terminal = end_stream;
                 }
                 Poll::Ready(Ok(Some(ReceivedEvent::Headers { headers, end_stream, trailers }))) => {
                     if !trailers || !end_stream {
@@ -116,19 +85,11 @@ impl GrpcServerRecvStream {
                         )));
                     }
                     validate_request_trailers(&headers)?;
-                    self.decoder.finish()?;
+                    self.messages.finish()?;
                     self.terminal = true;
-                    self.credits.clear();
                     return Poll::Ready(Ok(None));
                 }
             }
-        }
-    }
-
-    fn release_credits_if_possible(&mut self) {
-        if self.messages.is_empty() && self.release_credits_when_empty {
-            self.credits.clear();
-            self.release_credits_when_empty = false;
         }
     }
 }
@@ -640,8 +601,7 @@ async fn handle_call(
             match prepare_call.await {
                 Ok(call) => {
                     let call = started.insert(call);
-                    let response = poll_fn(|cx| call.poll_reply(cx)).await;
-                    response
+                    poll_fn(|cx| call.poll_reply(cx)).await
                 }
                 Err(status) => ServerReply::Response(ServerResponse::failed(status)),
             }

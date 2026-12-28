@@ -52,6 +52,10 @@ pub struct ServerCall {
 }
 
 impl ServerCall {
+    fn unknown_method() -> Self {
+        Self::failed(Status::new(StatusCode::Unimplemented, "unknown RPC method"))
+    }
+
     pub fn new(future: impl Future<Output = ServerResponse> + Send + 'static) -> Self {
         Self::new_reply(async move { ServerReply::Response(future.await) })
     }
@@ -133,26 +137,26 @@ impl MethodId {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct ServiceRegistry {
     inner: Arc<ServiceRegistryInner>,
 }
 
+#[derive(Default)]
 struct ServiceRegistryInner {
     routes: HashMap<(&'static str, &'static str), (MethodId, MethodKind)>,
     methods: Box<[MethodEntry]>,
     raw: Option<Arc<dyn RawService>>,
 }
 
-impl Default for ServiceRegistry {
-    fn default() -> Self {
-        Self {
-            inner: Arc::new(ServiceRegistryInner {
-                routes: HashMap::new(),
-                methods: Box::new([]),
-                raw: None,
-            }),
-        }
+impl MethodEntry {
+    fn dispatch(
+        &self,
+        context: ServerRequestContext,
+        start: impl FnOnce(&dyn RegisteredMethod, ServerController) -> ServerCall,
+    ) -> ServerCall {
+        let guard = self.variables.start_call();
+        start(self.method.as_ref(), ServerController::new(context)).recorded(guard)
     }
 }
 
@@ -177,9 +181,7 @@ impl ServiceRegistry {
                 ),
                 request.payload,
             ),
-            None => {
-                ServerCall::failed(Status::new(StatusCode::Unimplemented, "unknown RPC method"))
-            }
+            None => ServerCall::unknown_method(),
         }
     }
 
@@ -202,13 +204,9 @@ impl ServiceRegistry {
         payload: crate::IoBuf,
     ) -> ServerCall {
         let Some(entry) = self.inner.methods.get(method.index()) else {
-            return ServerCall::failed(Status::new(
-                StatusCode::Unimplemented,
-                "unknown RPC method",
-            ));
+            return ServerCall::unknown_method();
         };
-        let guard = entry.variables.start_call();
-        entry.method.start(ServerController::new(context), payload).recorded(guard)
+        entry.dispatch(context, |method, controller| method.start(controller, payload))
     }
 
     pub(crate) fn start_stream_resolved(
@@ -218,13 +216,9 @@ impl ServiceRegistry {
         request: crate::client::RawStreaming,
     ) -> ServerCall {
         let Some(entry) = self.inner.methods.get(method.index()) else {
-            return ServerCall::failed(Status::new(
-                StatusCode::Unimplemented,
-                "unknown RPC method",
-            ));
+            return ServerCall::unknown_method();
         };
-        let guard = entry.variables.start_call();
-        entry.method.start_stream(ServerController::new(context), request).recorded(guard)
+        entry.dispatch(context, |method, controller| method.start_stream(controller, request))
     }
 
     pub fn method_descriptors(&self) -> Vec<&'static MethodDescriptor> {
@@ -241,9 +235,8 @@ impl ServiceRegistry {
     {
         Self {
             inner: Arc::new(ServiceRegistryInner {
-                routes: HashMap::new(),
-                methods: Box::new([]),
                 raw: Some(Arc::new(handler)),
+                ..Default::default()
             }),
         }
     }
@@ -256,9 +249,9 @@ impl ServiceRegistry {
         request: HttpRpcRequest,
     ) -> Option<ServerCall> {
         let entry = self.inner.methods.get(self.resolve(service, method)?.index())?;
-        let controller = ServerController::new(ServerRequestContext::http(remote_addr));
-        let guard = entry.variables.start_call();
-        Some(entry.method.start_http(controller, request).recorded(guard))
+        Some(entry.dispatch(ServerRequestContext::http(remote_addr), |method, controller| {
+            method.start_http(controller, request)
+        }))
     }
 }
 

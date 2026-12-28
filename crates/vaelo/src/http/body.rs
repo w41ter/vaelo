@@ -281,21 +281,8 @@ impl Body for Incoming {
                                 "unexpected HTTP/2 informational headers".into(),
                             ))));
                         }
-                        let mut output = HeaderMap::new();
-                        for field in headers.fields() {
-                            let Ok(name) = http::HeaderName::from_bytes(field.name.as_ref()) else {
-                                return Poll::Ready(Some(Err(Error::Protocol(
-                                    "invalid HTTP/2 trailer name".into(),
-                                ))));
-                            };
-                            let Ok(value) = http::HeaderValue::from_bytes(field.value.as_ref())
-                            else {
-                                return Poll::Ready(Some(Err(Error::Protocol(
-                                    "invalid HTTP/2 trailer value".into(),
-                                ))));
-                            };
-                            output.append(name, value);
-                        }
+                        let output = crate::protocol::http2::message::decode_trailers(&headers)
+                            .map_err(super::map_runtime_error)?;
                         *terminal = end_stream;
                         Poll::Ready(Some(Ok(Frame::Trailers(output))))
                     }

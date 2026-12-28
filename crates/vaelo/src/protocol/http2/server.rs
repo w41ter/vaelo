@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::future::{Future, poll_fn};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use bytes::Bytes;
-
 use super::Http2Protocol;
 use super::connection::{
     AcceptedStream, H2Connection, H2RecvStream, H2SendStream, H2ServerLimits, H2Stream,
 };
-use super::hpack::{DeferredHeaders, HeaderBlock, HeaderField, HeaderIndexing};
+use super::hpack::{DeferredHeaders, HeaderBlock};
+use super::message::Message;
 use crate::error::{Error, Result};
-use crate::http::{Frame as HttpFrame, Incoming, SizeHint};
+use crate::http::Incoming;
 use crate::protocol::grpc::server::{PendingRequest, UnaryHeaders, UnaryRequestContext};
 use crate::runtime::profile::h2::{Step, Timeline};
 use crate::server::http::{HttpResponse, dispatch};
@@ -258,19 +257,7 @@ async fn handle_http_request(
         .map_err(|_| Error::Protocol("HTTP/2 request has invalid request target".into()))?;
     let path = uri.path().to_owned();
     let query = uri.query().map(str::to_owned);
-    let mut regular = http::HeaderMap::new();
-    for field in headers.fields() {
-        let name = http::HeaderName::from_bytes(field.name.as_ref())
-            .map_err(|_| Error::Protocol("HTTP/2 request has invalid header name".into()))?;
-        let value = http::HeaderValue::from_bytes(field.value.as_ref())
-            .map_err(|_| Error::Protocol("HTTP/2 request has invalid header value".into()))?;
-        regular.append(name, value);
-    }
-    let hint = regular
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse().ok())
-        .map_or_else(SizeHint::unknown, SizeHint::exact);
+    let (regular, hint) = Message::Request.decode(&headers)?;
     let request = crate::server::HttpRequest {
         method,
         version: http::Version::HTTP_2,
@@ -292,9 +279,18 @@ async fn handle_http_request(
     send_http_response(&mut send, response).await
 }
 
-async fn send_http_response(send: &mut H2SendStream, mut response: HttpResponse) -> Result<()> {
-    let headers = response_headers(response.status, &response.headers)?;
-    let Some(mut body) = response.streaming.take() else {
+fn send_http_response(
+    send: &mut H2SendStream,
+    response: HttpResponse,
+) -> impl Future<Output = Result<()>> {
+    // Convert headers before creating the future so a flow-controlled stream
+    // never retains the original header map across a wait.
+    let mut headers = Message::Response.fields(&response.headers);
+    headers.pseudo.status = Some(response.status.as_u16());
+    async move {
+        if let Some(body) = response.streaming {
+            return Message::Response.stream(send, headers, body).await;
+        }
         if response.body.is_empty() {
             send.send_headers(headers, true)
                 .map_err(|_| Error::Channel("failed to send HTTP/2 response headers".into()))?;
@@ -302,67 +298,6 @@ async fn send_http_response(send: &mut H2SendStream, mut response: HttpResponse)
             send.send_complete_one(headers, response.body)
                 .map_err(|_| Error::Channel("failed to publish HTTP/2 response".into()))?;
         }
-        return Ok(());
-    };
-    send_headers_wait(send, headers, false).await?;
-    while let Some(frame) = poll_fn(|cx| body.as_mut().poll_frame(cx))
-        .await
-        .transpose()
-        .map_err(|error| Error::Encode(error.to_string().into()))?
-    {
-        match frame {
-            HttpFrame::Data(data) => send_data_wait(send, data, false).await?,
-            HttpFrame::Trailers(trailers) => {
-                send_headers_wait(send, regular_headers(&trailers)?, true).await?;
-                return Ok(());
-            }
-        }
+        Ok(())
     }
-    send_data_wait(send, IoBuf::new(), true).await
-}
-
-fn response_headers(status: http::StatusCode, headers: &http::HeaderMap) -> Result<HeaderBlock> {
-    let mut block = regular_headers(headers)?;
-    block.pseudo.status = Some(status.as_u16());
-    Ok(block)
-}
-
-fn regular_headers(headers: &http::HeaderMap) -> Result<HeaderBlock> {
-    let mut block = HeaderBlock::new();
-    for (name, value) in headers {
-        if matches!(
-            name.as_str(),
-            "connection" | "proxy-connection" | "keep-alive" | "transfer-encoding" | "upgrade"
-        ) {
-            continue;
-        }
-        block.push(HeaderField {
-            name: Bytes::copy_from_slice(name.as_str().as_bytes()),
-            value: Bytes::copy_from_slice(value.as_bytes()),
-            indexing: if name == http::header::SET_COOKIE {
-                HeaderIndexing::NeverIndexed
-            } else {
-                HeaderIndexing::WithoutIndexing
-            },
-        });
-    }
-    Ok(block)
-}
-
-async fn send_data_wait(send: &mut H2SendStream, data: IoBuf, end_stream: bool) -> Result<()> {
-    let mut data = Some(data);
-    poll_fn(|cx| send.poll_send_data(cx, &mut data, end_stream))
-        .await
-        .map_err(|_| Error::Channel("failed to send HTTP/2 response DATA".into()))
-}
-
-async fn send_headers_wait(
-    send: &mut H2SendStream,
-    headers: HeaderBlock,
-    end_stream: bool,
-) -> Result<()> {
-    let mut headers = Some(headers.into());
-    poll_fn(|cx| send.poll_send_headers(cx, &mut headers, end_stream))
-        .await
-        .map_err(|_| Error::Channel("failed to send HTTP/2 response HEADERS".into()))
 }

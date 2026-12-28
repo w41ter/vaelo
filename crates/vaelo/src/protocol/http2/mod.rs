@@ -12,6 +12,7 @@ pub(crate) mod connection;
 pub(crate) mod error;
 pub(crate) mod frame;
 pub(crate) mod hpack;
+pub(crate) mod message;
 mod server;
 pub(crate) mod settings;
 pub(crate) use error::{ConnectionError, ErrorCode, H2Error};
@@ -28,19 +29,7 @@ pub(crate) const CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 impl ProtocolProbe for Http2Protocol {
     fn probe(&self, input: &IoBuf) -> ProbeResult {
-        let mut seen = 0;
-        for chunk in input.chunks() {
-            for byte in chunk {
-                if *byte != CLIENT_PREFACE[seen] {
-                    return ProbeResult::NoMatch;
-                }
-                seen += 1;
-                if seen == CLIENT_PREFACE.len() {
-                    return ProbeResult::Match;
-                }
-            }
-        }
-        ProbeResult::NeedMoreData
+        super::probe_signature(input, CLIENT_PREFACE)
     }
 }
 

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::pin::Pin;
 use std::sync::LazyLock;
 use std::time::Instant;
 
@@ -109,7 +108,7 @@ impl HttpClient {
     pub(crate) fn send_streaming(
         &self,
         parts: http::request::Parts,
-        body: Pin<Box<dyn crate::http::ErasedBody + Send>>,
+        body: crate::http::BoxBody,
         deadline: Option<Instant>,
         connection_tag: Option<super::ConnectionTag>,
     ) -> HttpCall {

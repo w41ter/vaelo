@@ -544,6 +544,35 @@ impl IoBuf {
         self.len = 0;
     }
 
+    /// Reads a fixed wire prefix without advancing, even across block
+    /// boundaries.
+    pub(crate) fn peek<const N: usize>(&self) -> Option<[u8; N]> {
+        if self.len < N {
+            return None;
+        }
+        if let Some(bytes) = self.chunk().first_chunk() {
+            return Some(*bytes);
+        }
+        let mut bytes = [0; N];
+        self.copy_prefix_into(&mut bytes);
+        Some(bytes)
+    }
+
+    /// Copies up to `dst.len()` bytes without consuming input or allocating.
+    /// Returns the number written. Any unused tail of `dst` is unchanged.
+    pub fn copy_prefix_into(&self, mut dst: &mut [u8]) -> usize {
+        let capacity = dst.len();
+        for chunk in self.chunks() {
+            let count = dst.len().min(chunk.len());
+            dst[..count].copy_from_slice(&chunk[..count]);
+            dst = &mut dst[count..];
+            if dst.is_empty() {
+                break;
+            }
+        }
+        capacity - dst.len()
+    }
+
     pub fn consume(&mut self, count: usize) {
         <Self as Buf>::advance(self, count);
     }
@@ -632,8 +661,36 @@ impl IoBuf {
         payload
     }
 
+    /// Reads through this buffer without consuming it. Creating or cloning a
+    /// cursor borrows the blocks without allocating or changing reference
+    /// counts.
+    ///
+    /// Use [`bytes::Buf`] for integer reads, skipping and copying. To commit a
+    /// successful parse, consume the number of bytes reported by the cursor.
+    ///
+    /// ```
+    /// use bytes::{Buf, BufMut};
+    /// use vaelo::IoBufBuilder;
+    ///
+    /// let mut builder = IoBufBuilder::new();
+    /// builder.put_slice(&[0, 0, 3, 42]);
+    /// let mut input = builder.finish();
+    /// let mut cursor = input.cursor();
+    /// assert_eq!(cursor.try_get_uint(3).unwrap(), 3);
+    /// assert_eq!(input.len(), 4);
+    /// let consumed = cursor.position();
+    /// input.consume(consumed);
+    /// assert_eq!(input.chunk(), &[42]);
+    /// ```
+    #[inline]
+    pub fn cursor(&self) -> IoBufCursor<'_> {
+        let mut chunks = self.chunks();
+        let current = chunks.next().unwrap_or_default();
+        IoBufCursor { chunks, current, remaining: self.len }
+    }
+
     pub fn chunks(&self) -> IoBufChunks<'_> {
-        IoBufChunks { refs: &self.refs, index: 0 }
+        IoBufChunks { buffer: self, index: 0 }
     }
 
     pub(crate) fn single_chunk(&self) -> Option<&[u8]> {
@@ -822,8 +879,67 @@ impl Buf for IoBuf {
     }
 }
 
+/// A read-only [`Buf`] with an independent position in a borrowed [`IoBuf`].
+/// Clone the cursor to try an alternative parse at the current position.
+#[derive(Clone)]
+pub struct IoBufCursor<'a> {
+    // The iterator points just past the block backing current.
+    chunks: IoBufChunks<'a>,
+    current: &'a [u8],
+    remaining: usize,
+}
+
+impl IoBufCursor<'_> {
+    /// Number of bytes read or skipped since the start of the buffer.
+    #[inline]
+    pub fn position(&self) -> usize {
+        self.chunks.buffer.len - self.remaining
+    }
+}
+
+impl Buf for IoBufCursor<'_> {
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    #[inline]
+    fn chunk(&self) -> &[u8] {
+        self.current
+    }
+
+    #[inline]
+    fn advance(&mut self, mut count: usize) {
+        assert!(count <= self.remaining);
+        self.remaining -= count;
+        if self.remaining == 0 {
+            self.current = &[];
+            return;
+        }
+        while count >= self.current.len() {
+            count -= self.current.len();
+            self.current = self.chunks.next().expect("missing IoBuf cursor block");
+        }
+        self.current = &self.current[count..];
+    }
+
+    fn chunks_vectored<'a>(&'a self, dst: &mut [IoSlice<'a>]) -> usize {
+        if self.remaining == 0 || dst.is_empty() {
+            return 0;
+        }
+        dst[0] = IoSlice::new(self.current);
+        let mut count = 1;
+        for (slot, bytes) in dst[1..].iter_mut().zip(self.chunks.clone()) {
+            *slot = IoSlice::new(bytes);
+            count += 1;
+        }
+        count
+    }
+}
+
+#[derive(Clone)]
 pub struct IoBufChunks<'a> {
-    refs: &'a BlockRefs,
+    buffer: &'a IoBuf,
     index: usize,
 }
 
@@ -831,7 +947,7 @@ impl<'a> Iterator for IoBufChunks<'a> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<Self::Item> {
-        let reference = match self.refs {
+        let reference = match &self.buffer.refs {
             BlockRefs::Empty => None,
             BlockRefs::One(first) => (self.index == 0).then_some(first),
             BlockRefs::Two(first, second) => match self.index {
@@ -1014,6 +1130,87 @@ mod tests {
         assert_eq!(std::mem::size_of::<IoBlock>(), std::mem::size_of::<AtomicU32>());
         assert_eq!(std::mem::size_of::<IoBlockRef>(), 16);
         assert_eq!(std::mem::size_of::<Option<IoBlockRef>>(), std::mem::size_of::<IoBlockRef>());
+    }
+
+    fn segmented(parts: &[&[u8]]) -> IoBuf {
+        let mut input = IoBuf::new();
+        for part in parts {
+            let mut builder = IoBufBuilder::new();
+            builder.put_slice(part);
+            input.append_movable(&mut builder.finish());
+        }
+        input
+    }
+
+    #[test]
+    fn cursor_reads_integer_fields_at_every_split() {
+        let bytes = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+        for split in 0..=bytes.len() {
+            let input = segmented(&[&bytes[..split], &bytes[split..]]);
+            let mut cursor = input.cursor();
+            assert_eq!(cursor.try_get_uint(3).unwrap(), 0x010203);
+            assert_eq!(cursor.position(), 3);
+            let mut checkpoint = cursor.clone();
+            assert_eq!(cursor.get_u32(), 0x04050607);
+            assert_eq!(checkpoint.get_u32_le(), 0x07060504);
+            assert_eq!(cursor.position(), bytes.len());
+            assert!(cursor.chunk().is_empty());
+            assert_eq!(collect(&input), bytes);
+        }
+    }
+
+    #[test]
+    fn cursor_skips_blocks_and_keeps_position_on_short_reads() {
+        let mut input = segmented(&[b"x", b"ab", b"c", b"def", b"gh"]);
+        input.consume(1);
+        let mut cursor = input.cursor();
+        cursor.advance(3);
+        assert_eq!(cursor.chunk(), b"def");
+        assert!(cursor.try_get_u64().is_err());
+        assert_eq!(cursor.position(), 3);
+        assert_eq!(cursor.remaining(), 5);
+        assert_eq!(cursor.get_u8(), b'd');
+        let mut slices = [IoSlice::new(&[]); 3];
+        assert_eq!(cursor.chunks_vectored(&mut slices[..1]), 1);
+        assert_eq!(cursor.chunks_vectored(&mut slices), 2);
+        assert_eq!(&*slices[0], b"ef");
+        assert_eq!(&*slices[1], b"gh");
+        let mut output = [0; 4];
+        cursor.copy_to_slice(&mut output);
+        assert_eq!(&output, b"efgh");
+        assert_eq!(cursor.chunks_vectored(&mut [IoSlice::new(&[])]), 0);
+        let consumed = cursor.position();
+        input.consume(consumed);
+        assert!(input.is_empty());
+    }
+
+    #[test]
+    fn empty_cursor_stays_exhausted() {
+        let input = IoBuf::new();
+        let mut cursor = input.cursor();
+        cursor.advance(0);
+        assert!(cursor.chunk().is_empty());
+        assert_eq!(cursor.position(), 0);
+        assert!(cursor.try_get_u8().is_err());
+        assert_eq!(cursor.remaining(), 0);
+    }
+
+    #[test]
+    fn peeking_across_blocks_preserves_input() {
+        let mut builder = IoBufBuilder::new();
+        builder.put_slice(b"abcd");
+        let data = builder.finish();
+        let mut joined = data.clone();
+        joined.append(&data);
+        assert_eq!(joined.peek(), Some(*b"abcdab"));
+        let mut dst = [0; 6];
+        assert_eq!(joined.copy_prefix_into(&mut dst), 6);
+        assert_eq!(&dst, b"abcdab");
+        let mut long = [b'!'; 9];
+        assert_eq!(joined.copy_prefix_into(&mut long), 8);
+        assert_eq!(&long, b"abcdabcd!");
+        assert_eq!(joined.peek::<9>(), None);
+        assert_eq!(joined.len(), 8);
     }
 
     #[test]

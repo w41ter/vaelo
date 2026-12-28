@@ -2,7 +2,6 @@
 
 //! Zero-copy HTTP/2 frame envelope.
 
-use bytes::Buf;
 #[cfg(test)]
 use bytes::BufMut;
 
@@ -147,28 +146,8 @@ pub(crate) struct Frame {
 }
 
 pub(crate) fn decode(input: &mut IoBuf, max_frame_size: u32) -> Result<Option<Frame>, H2Error> {
-    if input.len() < FRAME_HEADER_LEN {
-        return Ok(None);
-    }
-
-    let mut scratch;
-    let header = if let Some(header) = input.chunk().first_chunk::<FRAME_HEADER_LEN>() {
-        header
-    } else {
-        scratch = [0; FRAME_HEADER_LEN];
-        let mut copied = 0;
-        for chunk in input.chunks() {
-            let count = (FRAME_HEADER_LEN - copied).min(chunk.len());
-            scratch[copied..copied + count].copy_from_slice(&chunk[..count]);
-            copied += count;
-            if copied == FRAME_HEADER_LEN {
-                break;
-            }
-        }
-        &scratch
-    };
-
-    let header = FrameHeader::parse(header);
+    let Some(bytes) = input.peek::<FRAME_HEADER_LEN>() else { return Ok(None) };
+    let header = FrameHeader::parse(&bytes);
     let length = header.length;
     if length > max_frame_size || length > MAX_FRAME_SIZE {
         return Err(H2Error::Connection(ConnectionError::new(
@@ -204,8 +183,7 @@ pub(crate) fn encode(mut frame: Frame) -> Result<IoBuf, H2Error> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(test)]
-    use bytes::BufMut;
+    use bytes::Buf;
 
     use super::*;
 
