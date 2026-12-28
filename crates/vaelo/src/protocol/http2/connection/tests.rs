@@ -187,13 +187,7 @@ async fn releasing_next_wire_stream_does_not_publish_duplicates() {
         .unwrap();
     let connection = H2Connection::new(ConnectionRole::Client, socket);
 
-    while connection
-        .writer_owned
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        tokio::task::yield_now().await;
-    }
+    assert!(!connection.writer_owned.swap(true, Ordering::AcqRel));
     let stream = connection
         .new_stream_shared(StreamId::new(1).unwrap(), INITIAL_WINDOW_SIZE as u32)
         .unwrap();
@@ -616,18 +610,18 @@ async fn server_reader_dispatches_buffered_request_before_reading_socket() {
     input.extend(flatten(&frame::encode(Settings::default().frame(false)).unwrap()));
     input.extend(request(1));
     let second = request(3);
+    // Keep the entire second request on the socket. The first byte is
+    // enough to make it readable even if TCP delivers the rest in fragments.
     peer.write_all(&second).await.unwrap();
-    // Readiness alone does not guarantee a full request is queued. Check the
-    // precondition for combining buffered and socket frames without consuming it.
-    let mut peeked = vec![0; second.len()];
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while server.peek(&mut peeked).await.unwrap() < second.len() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(peeked, second);
+    let mut peeked = [0];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), server.peek(&mut peeked))
+            .await
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    assert_eq!(peeked, [second[0]]);
     let socket = TcpSocket::resource_pool()
         .acquire_with_init(|| TcpSocket::new(TcpTransport::new(server)))
         .unwrap();
@@ -808,13 +802,7 @@ async fn endpoint_drop_keeps_queued_end_stream_when_peer_finishes_during_the_sam
         peer.read_exact(&mut handshake).await.unwrap();
         assert_eq!(read_wire_frame(&mut peer).await.header.kind, FrameKind::Headers);
 
-        while connection
-            .writer_owned
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            tokio::task::yield_now().await;
-        }
+        assert!(!connection.writer_owned.swap(true, Ordering::AcqRel));
         let cancel = send.cancel_handle();
         send.send_data(payload(b"final data"), true).ok().unwrap();
         drop(send);

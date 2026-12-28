@@ -7,7 +7,7 @@ use log::{Level, LevelFilter, Log, Metadata, Record};
 use vaelo::__private::{AcceptedTcpSocket, Acceptor, Server};
 use vaelo::{Error, Result};
 
-struct TestLogger(Mutex<Vec<(Level, String, String)>>);
+struct TestLogger(Mutex<Vec<(Level, String, String)>>, tokio::sync::Notify);
 
 impl Log for TestLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
@@ -21,13 +21,14 @@ impl Log for TestLogger {
                 record.target().to_owned(),
                 record.args().to_string(),
             ));
+            self.1.notify_one();
         }
     }
 
     fn flush(&self) {}
 }
 
-static LOGGER: TestLogger = TestLogger(Mutex::new(Vec::new()));
+static LOGGER: TestLogger = TestLogger(Mutex::new(Vec::new()), tokio::sync::Notify::const_new());
 
 struct RejectAcceptor {
     exhausted: bool,
@@ -76,7 +77,7 @@ async fn background_errors_and_listener_transitions_reach_application_logger() {
             if found && system_failure {
                 break;
             }
-            tokio::task::yield_now().await;
+            LOGGER.1.notified().await;
         }
     })
     .await

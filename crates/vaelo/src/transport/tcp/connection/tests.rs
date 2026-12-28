@@ -115,6 +115,29 @@ async fn close_while_connecting_rejects_late_successful_socket() {
     assert_eq!(completion.status.as_ref().map(Status::code), Some(StatusCode::Unavailable));
 }
 
+// Keep the I/O future on its own task so only its waker can resume it
+// after the test invalidates the socket.
+async fn spawn_pending<T: Send + 'static>(
+    io: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let (pending, ready) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let mut io = std::pin::pin!(io);
+        let mut pending = Some(pending);
+        std::future::poll_fn(|cx| {
+            let result = io.as_mut().poll(cx);
+            if let Some(signal) = pending.take() {
+                assert!(result.is_pending());
+                signal.send(()).unwrap();
+            }
+            result
+        })
+        .await
+    });
+    ready.await.unwrap();
+    task
+}
+
 #[tokio::test]
 async fn socket_invalidation_wakes_reader_fails_pending_and_closes_accepted_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -127,14 +150,11 @@ async fn socket_invalidation_wakes_reader_fails_pending_and_closes_accepted_conn
     let (pending_context, pending_token) = call_context();
     assert!(socket.register_pending(pending_context).is_ok());
 
-    let reader = tokio::spawn({
+    let reader = spawn_pending({
         let socket = socket.clone();
-        async move {
-            let mut input = IoBuf::new();
-            socket.read_more(&mut input).await
-        }
-    });
-    tokio::task::yield_now().await;
+        async move { socket.read_more(&mut IoBuf::new()).await }
+    })
+    .await;
 
     let status = Status::new(StatusCode::Unavailable, "read side reset");
     let actual = connection.invalidate(socket, status.clone());
@@ -180,11 +200,11 @@ async fn socket_invalidation_wakes_writer_waiting_for_capacity() {
     }
     assert!(blocked, "socket send buffer did not become full");
 
-    let writer = tokio::spawn({
+    let writer = spawn_pending({
         let socket = socket.clone();
         async move { socket.transport().writable().await }
-    });
-    tokio::task::yield_now().await;
+    })
+    .await;
 
     connection.invalidate(socket, Status::new(StatusCode::Unavailable, "read side failed"));
     tokio::time::timeout(TEST_TIMEOUT, writer).await.unwrap().unwrap().unwrap();

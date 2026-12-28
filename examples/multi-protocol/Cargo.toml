@@ -10,7 +10,7 @@ bytes = { workspace = true }
 http = { workspace = true }
 prost = { workspace = true }
 vaelo = { workspace = true }
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }

@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::codec::CompressionEncoding;
@@ -279,8 +279,8 @@ async fn check_vaelo_bidi_streaming_client_to_tonic_server(
 struct TonicServerHandle {
     address: SocketAddr,
     accepted_connections: Arc<AtomicUsize>,
-    deadlines_seen: Arc<AtomicUsize>,
-    cancellations_seen: Arc<AtomicUsize>,
+    deadlines_seen: watch::Sender<usize>,
+    cancellations_seen: watch::Sender<usize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -300,8 +300,8 @@ fn start_tonic_server_with_listener(
 ) -> Result<TonicServerHandle, Box<dyn std::error::Error>> {
     let address = listener.local_addr()?;
     let accepted_connections = Arc::new(AtomicUsize::new(0));
-    let deadlines_seen = Arc::new(AtomicUsize::new(0));
-    let cancellations_seen = Arc::new(AtomicUsize::new(0));
+    let deadlines_seen = watch::Sender::new(0);
+    let cancellations_seen = watch::Sender::new(0);
     let incoming = CountingIncoming {
         inner: tokio_stream::wrappers::TcpListenerStream::new(listener),
         accepted_connections: accepted_connections.clone(),
@@ -351,8 +351,8 @@ impl tokio_stream::Stream for CountingIncoming {
 }
 
 struct TonicEchoService {
-    deadlines_seen: Arc<AtomicUsize>,
-    cancellations_seen: Arc<AtomicUsize>,
+    deadlines_seen: watch::Sender<usize>,
+    cancellations_seen: watch::Sender<usize>,
 }
 
 #[tonic::async_trait]
@@ -368,7 +368,7 @@ impl EchoService for TonicEchoService {
         let payload = request.into_inner().payload;
         if payload == DEADLINE_PAYLOAD {
             if request_metadata.get("grpc-timeout").is_some() {
-                self.deadlines_seen.fetch_add(1, Ordering::Relaxed);
+                self.deadlines_seen.send_modify(|count| *count += 1);
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -445,7 +445,7 @@ impl EchoService for TonicEchoService {
             if payload == LONG_STREAM_PAYLOAD {
                 if sender.send(Ok(EchoResponse { payload })).await.is_ok() {
                     sender.closed().await;
-                    cancellations_seen.fetch_add(1, Ordering::Relaxed);
+                    cancellations_seen.send_modify(|count| *count += 1);
                 }
                 return;
             }
@@ -521,8 +521,8 @@ struct VaeloServerHandle {
     server: Server,
     address: SocketAddr,
     seen_remotes: Arc<Mutex<HashSet<SocketAddr>>>,
-    deadlines_seen: Arc<AtomicUsize>,
-    cancellations_seen: Arc<AtomicUsize>,
+    deadlines_seen: watch::Sender<usize>,
+    cancellations_seen: watch::Sender<usize>,
 }
 
 async fn start_vaelo_server() -> Result<VaeloServerHandle, Box<dyn std::error::Error>> {
@@ -533,8 +533,8 @@ async fn start_vaelo_server_with_options(
     grpc_options: GrpcOptions,
 ) -> Result<VaeloServerHandle, Box<dyn std::error::Error>> {
     let seen_remotes = Arc::new(Mutex::new(HashSet::new()));
-    let deadlines_seen = Arc::new(AtomicUsize::new(0));
-    let cancellations_seen = Arc::new(AtomicUsize::new(0));
+    let deadlines_seen = watch::Sender::new(0);
+    let cancellations_seen = watch::Sender::new(0);
     let services = ServiceRegistryBuilder::default()
         .add_service(VaeloEchoService {
             seen_remotes: seen_remotes.clone(),
@@ -554,13 +554,13 @@ async fn start_vaelo_server_with_options(
 #[derive(Clone)]
 struct VaeloEchoService {
     seen_remotes: Arc<Mutex<HashSet<SocketAddr>>>,
-    deadlines_seen: Arc<AtomicUsize>,
-    cancellations_seen: Arc<AtomicUsize>,
+    deadlines_seen: watch::Sender<usize>,
+    cancellations_seen: watch::Sender<usize>,
 }
 
 struct CancellationObservedStream {
     first: Option<EchoResponse>,
-    cancellations_seen: Arc<AtomicUsize>,
+    cancellations_seen: watch::Sender<usize>,
 }
 
 impl tokio_stream::Stream for CancellationObservedStream {
@@ -576,7 +576,7 @@ impl tokio_stream::Stream for CancellationObservedStream {
 
 impl Drop for CancellationObservedStream {
     fn drop(&mut self) {
-        self.cancellations_seen.fetch_add(1, Ordering::Relaxed);
+        self.cancellations_seen.send_modify(|count| *count += 1);
     }
 }
 
@@ -591,7 +591,7 @@ impl VaeloEchoService {
         let payload = request.payload;
         if payload == DEADLINE_PAYLOAD {
             assert!(context.deadline().is_some(), "tonic deadline must reach vaelo service");
-            self.deadlines_seen.fetch_add(1, Ordering::Relaxed);
+            self.deadlines_seen.send_modify(|count| *count += 1);
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         if payload == ERROR_PAYLOAD {
@@ -778,11 +778,11 @@ impl RegisterService for VaeloEchoService {
 
 async fn check_stream_cancellation_preserves_connections(
     tonic_address: SocketAddr,
-    tonic_cancellations_seen: &AtomicUsize,
+    tonic_cancellations_seen: &watch::Sender<usize>,
     vaelo_address: SocketAddr,
-    vaelo_cancellations_seen: &AtomicUsize,
+    vaelo_cancellations_seen: &watch::Sender<usize>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let before = tonic_cancellations_seen.load(Ordering::Relaxed);
+    let before = *tonic_cancellations_seen.borrow();
     let channel = grpc_channel(tonic_address);
     let response = channel
         .server_streaming::<_, EchoResponse>(
@@ -804,7 +804,7 @@ async fn check_stream_cancellation_preserves_connections(
         .await?;
     assert_eq!(response.payload, b"after tonic stream cancellation");
 
-    let before = vaelo_cancellations_seen.load(Ordering::Relaxed);
+    let before = *vaelo_cancellations_seen.borrow();
     let channel = tonic_channel(vaelo_address).await?;
     let response = EchoServiceClient::new(channel.clone())
         .expand(EchoRequest { payload: LONG_STREAM_PAYLOAD.to_vec() })
@@ -858,15 +858,14 @@ async fn check_slow_consumers_bidirectional(
 }
 
 async fn wait_for_counter(
-    counter: &AtomicUsize,
+    counter: &watch::Sender<usize>,
     expected: usize,
 ) -> Result<(), tokio::time::error::Elapsed> {
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while counter.load(Ordering::Relaxed) < expected {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
+    let mut observed = counter.subscribe();
+    tokio::time::timeout(Duration::from_secs(2), observed.wait_for(|count| *count >= expected))
+        .await?
+        .expect("counter sender is still alive");
+    Ok(())
 }
 
 async fn check_empty_messages_and_streams(
@@ -1061,11 +1060,11 @@ async fn check_message_size_limits(
 
 async fn check_deadlines_bidirectional(
     tonic_address: SocketAddr,
-    tonic_deadlines_seen: &AtomicUsize,
+    tonic_deadlines_seen: &watch::Sender<usize>,
     vaelo_address: SocketAddr,
-    vaelo_deadlines_seen: &AtomicUsize,
+    vaelo_deadlines_seen: &watch::Sender<usize>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let before = tonic_deadlines_seen.load(Ordering::Relaxed);
+    let before = *tonic_deadlines_seen.borrow();
     let error = match grpc_channel(tonic_address)
         .call::<_, EchoResponse>(
             &ECHO_METHOD,
@@ -1085,15 +1084,11 @@ async fn check_deadlines_bidirectional(
             )),
         "unexpected vaelo deadline error: {error:?}"
     );
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while tonic_deadlines_seen.load(Ordering::Relaxed) == before {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("tonic server must observe vaelo grpc-timeout metadata");
+    wait_for_counter(tonic_deadlines_seen, before + 1)
+        .await
+        .expect("tonic server must observe vaelo grpc-timeout metadata");
 
-    let before = vaelo_deadlines_seen.load(Ordering::Relaxed);
+    let before = *vaelo_deadlines_seen.borrow();
     let channel = tonic_channel(vaelo_address).await?;
     let mut request = TonicRequest::new(EchoRequest { payload: DEADLINE_PAYLOAD.to_vec() });
     request.set_timeout(Duration::from_millis(40));
@@ -1102,7 +1097,7 @@ async fn check_deadlines_bidirectional(
         .await
         .expect_err("vaelo server must enforce tonic deadline");
     assert!(matches!(error.code(), TonicCode::Cancelled | TonicCode::DeadlineExceeded));
-    assert_eq!(vaelo_deadlines_seen.load(Ordering::Relaxed), before + 1);
+    assert_eq!(*vaelo_deadlines_seen.borrow(), before + 1);
     let response = EchoServiceClient::new(channel)
         .echo(EchoRequest { payload: b"after deadline".to_vec() })
         .await?;

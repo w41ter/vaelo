@@ -274,24 +274,29 @@ mod tests {
         const THREADS: usize = 4;
         const ITEMS: usize = 4_000;
         let list = std::sync::Arc::new(IntrusiveForwardList::<Ready>::new());
+        let (progress, batches) = std::sync::mpsc::channel();
         let mut workers = Vec::new();
         for thread in 0..THREADS {
             let list = list.clone();
+            let progress = progress.clone();
             workers.push(std::thread::spawn(move || {
                 let mut owners = Vec::new();
                 for index in 0..ITEMS {
                     let node = entry(thread * ITEMS + index);
                     list.push(node.clone());
                     owners.push(node);
+                    if index % 128 == 127 {
+                        progress.send(()).unwrap();
+                    }
                 }
                 owners
             }));
         }
 
+        drop(progress);
         let mut taken = 0;
-        while workers.iter().any(|worker| !worker.is_finished()) {
+        for () in batches {
             taken += list.take().count();
-            std::thread::yield_now();
         }
         let owners: Vec<_> = workers
             .into_iter()

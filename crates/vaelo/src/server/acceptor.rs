@@ -403,12 +403,12 @@ fn spawn_accept_continuation(
             Ok(accepted) => accepted,
             Err(error) => {
                 log::error!("TCP accept failed: local={:?}, error={error}", listener.local_addr());
-                // Accept errors are normally transient process/resource
-                // pressure. Yield before reinstalling the continuation so one
-                // broken listener cannot spin on a Tokio worker.
-                tokio::task::yield_now().await;
-                if !cancellation.is_cancelled() {
-                    spawn_accept_continuation(listener, options, acceptor, cancellation);
+                // Back off on persistent resource exhaustion without delaying shutdown.
+                tokio::select! {
+                    _ = cancellation.cancelled() => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                        spawn_accept_continuation(listener, options, acceptor, cancellation);
+                    }
                 }
                 return;
             }

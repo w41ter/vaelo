@@ -340,11 +340,12 @@ impl TcpConnection {
             Self::ensure_connected_then_write(connection, request);
             return;
         }
-        sample.event(ProfileEvent::TransportSubmitQueued, 1);
-        rpc_variables::transport().write_queued();
-
+        // The writer may already be waiting for this link. Publish it before
+        // recording metrics so instrumentation cannot delay the queue.
         request.set_next_raw(previous);
         std::mem::forget(request);
+        sample.event(ProfileEvent::TransportSubmitQueued, 1);
+        rpc_variables::transport().write_queued();
     }
 
     pub(crate) fn current_socket(&self) -> Option<Resource<TcpSocket>> {

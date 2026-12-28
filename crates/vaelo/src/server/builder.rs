@@ -390,7 +390,6 @@ impl ServerHandle {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use bytes::BufMut;
@@ -658,7 +657,7 @@ mod tests {
 
     #[tokio::test]
     async fn http2_start_detach_submits_without_polling_the_handle() {
-        let calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(tokio::sync::Notify::new());
         let observed = calls.clone();
         let server = ServerBuilder::new()
             .rpc_protocols([])
@@ -666,7 +665,7 @@ mod tests {
             .route(http::Method::POST, "/detached", move |_request| {
                 let observed = observed.clone();
                 async move {
-                    observed.fetch_add(1, Ordering::Release);
+                    observed.notify_one();
                     Ok(http::Response::new(http::Empty::new()))
                 }
             })
@@ -680,13 +679,7 @@ mod tests {
         let request = ::http::Request::post("/detached").body(http::Empty::new()).unwrap();
 
         client.request(request).start().detach();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while calls.load(Ordering::Acquire) == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), calls.notified()).await.unwrap();
 
         handle.shutdown();
         tokio::time::timeout(Duration::from_secs(2), serving).await.unwrap().unwrap().unwrap();

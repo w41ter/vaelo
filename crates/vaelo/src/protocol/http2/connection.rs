@@ -1129,15 +1129,7 @@ impl H2Connection {
                 .is_ok()
         {
             let connection = self.resource().expect("live connection");
-            self.runtime.spawn(async move {
-                // Give a small multiplexed batch a turn for other producers to
-                // join it. An existing backlog is enough work to start now.
-                if connection.multiplexed.load(Ordering::Relaxed) && connection.commands.len() < 16
-                {
-                    tokio::task::yield_now().await;
-                }
-                Self::drive_owned(connection)
-            });
+            self.runtime.spawn(async move { Self::drive_owned(connection) });
         }
     }
 

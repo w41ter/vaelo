@@ -276,6 +276,8 @@ struct RouteSnapshot {
 /// Read-mostly endpoint table. Updates publish a complete discovery snapshot;
 /// picks pin one immutable table and perform a single relaxed increment.
 pub(crate) struct DynamicRoute {
+    #[cfg(test)]
+    pub(super) published: tokio::sync::Notify,
     snapshot: Atomic<RouteSnapshot>,
     next: AtomicU64,
 }
@@ -283,6 +285,8 @@ pub(crate) struct DynamicRoute {
 impl DynamicRoute {
     pub(crate) fn new() -> Self {
         Self {
+            #[cfg(test)]
+            published: tokio::sync::Notify::new(),
             snapshot: Atomic::new(RouteSnapshot { endpoints: Box::new([]) }),
             next: AtomicU64::new(0),
         }
@@ -290,6 +294,8 @@ impl DynamicRoute {
 
     pub(crate) fn publish(&self, snapshot: EndpointSnapshot) {
         self.replace(snapshot.endpoints);
+        #[cfg(test)]
+        self.published.notify_one();
     }
 
     pub(crate) fn expire(&self) {

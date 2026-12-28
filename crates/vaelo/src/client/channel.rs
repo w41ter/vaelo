@@ -589,16 +589,13 @@ mod tests {
     }
 
     async fn wait_for_endpoint(channel: &RpcChannel) -> Endpoint {
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                if let Ok(endpoint) = channel.pick_endpoint() {
-                    return endpoint;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap()
+        let Route::Dynamic(target) = &channel.inner.target else {
+            panic!("expected dynamic route")
+        };
+        tokio::time::timeout(Duration::from_secs(1), target.route.published.notified())
+            .await
+            .unwrap();
+        channel.pick_endpoint().unwrap()
     }
 
     #[test]

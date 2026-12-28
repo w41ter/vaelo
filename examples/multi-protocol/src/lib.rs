@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::LazyLock;
 
 use bytes::BufMut;
 use http::{Method, StatusCode as HttpStatusCode};
 use prost::Message;
+use tokio::sync::watch;
 use vaelo::__private::{
     BuiltinServices, HttpRegistry, HttpRequest, HttpResponse, Idempotency, MethodDescriptor,
     MethodKind, ProtocolSet, RegisterService, RpcAcceptor, Server, ServiceRegistryBuilder,
@@ -16,7 +17,7 @@ use vaelo::{ConnectionMode, IoBuf, IoBufBuilder, Request, Response, RpcChannel, 
 pub static ECHO_METHOD: MethodDescriptor =
     MethodDescriptor::new("demo.EchoService", "Echo", MethodKind::Unary, Idempotency::Idempotent);
 
-static DETACHED_CALLS: AtomicUsize = AtomicUsize::new(0);
+static DETACHED_CALLS: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::Sender::new(0));
 
 #[derive(Clone, PartialEq, Message)]
 pub struct EchoRequest {
@@ -37,7 +38,7 @@ impl EchoService {
     async fn echo(&self, request: Request<EchoRequest>) -> Result<Response<EchoResponse>, Status> {
         let request = request.into_inner();
         if request.message.starts_with("detached-probe-") {
-            DETACHED_CALLS.fetch_add(1, Ordering::Release);
+            DETACHED_CALLS.send_modify(|count| *count += 1);
         }
         Ok(Response::new(EchoResponse { message: request.message }))
     }
@@ -45,7 +46,12 @@ impl EchoService {
 
 #[doc(hidden)]
 pub fn detached_call_count() -> usize {
-    DETACHED_CALLS.load(Ordering::Acquire)
+    *DETACHED_CALLS.borrow()
+}
+
+#[doc(hidden)]
+pub async fn wait_for_detached_calls(expected: usize) {
+    DETACHED_CALLS.subscribe().wait_for(|count| *count >= expected).await.unwrap();
 }
 
 impl RegisterService for EchoService {

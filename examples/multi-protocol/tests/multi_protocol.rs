@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use demo::{
     ECHO_METHOD, EchoRequest, EchoResponse, brpc_echo, collect_iobuf, detached_call_count,
-    http_echo_client, http_get, start_server,
+    http_echo_client, http_get, start_server, wait_for_detached_calls,
 };
 use vaelo::http::{BodyExt, Frame};
 use vaelo::{IoBufBuilder, RpcChannel};
@@ -175,13 +175,7 @@ async fn rpc_is_submitted_even_when_response_handle_is_dropped() {
     .start()
     .detach();
 
-    tokio::time::timeout(TEST_TIMEOUT, async {
-        while detached_call_count() < before + 2 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, wait_for_detached_calls(before + 2)).await.unwrap();
     server.shutdown();
 }
 
@@ -242,17 +236,14 @@ async fn chunked_response_is_delivered_incrementally_with_trailers() {
     );
     let response = tokio::spawn(async move { call.await });
     head_received.await.unwrap();
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while !response.is_finished() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("response headers should complete before its body");
-    assert!(response.is_finished(), "response headers should complete before its body");
+    let response = tokio::time::timeout(Duration::from_secs(1), response)
+        .await
+        .expect("response headers should complete before its body")
+        .unwrap()
+        .unwrap();
     continue_body.send(()).unwrap();
 
-    let mut body = response.await.unwrap().unwrap().into_body();
+    let mut body = response.into_body();
     let mut bytes = Vec::new();
     let mut trailer_seen = false;
     while let Some(frame) = body.frame().await {
